@@ -48,6 +48,7 @@ type faceSampleRepo interface {
 type referenceStorage interface {
 	SaveReferencePhoto(ctx context.Context, kind string, id uuid.UUID, data []byte) (string, error)
 	ReadStoredFile(ctx context.Context, storedPath string) ([]byte, int64, error)
+	DeleteStoredFile(ctx context.Context, storedPath string) error
 }
 
 // FaceIntegrationHandler отдаёт распознавание и датасет тем сервисам,
@@ -504,9 +505,11 @@ func (h *FaceIntegrationHandler) ingestSamples(ctx context.Context, face domain.
 
 	if len(accepted) > 0 && !dryRun {
 		if replace {
-			if _, err := h.repo.DeleteAllFaceSamples(ctx, face.ID); err != nil {
+			removed, err := h.repo.DeleteAllFaceSamples(ctx, face.ID)
+			if err != nil {
 				return nil, nil, http.StatusInternalServerError, err.Error()
 			}
+			deleteSampleFiles(ctx, h.storage, removed)
 		}
 		for _, s := range accepted {
 			if err := h.repo.AddFaceSample(ctx, face.ID, &s); err != nil {
@@ -605,10 +608,12 @@ func (h *FaceIntegrationHandler) DeleteEnrollment(w http.ResponseWriter, r *http
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "face not found"})
 		return
 	}
-	if _, err := h.repo.DeleteAllFaceSamples(r.Context(), face.ID); err != nil {
+	removed, err := h.repo.DeleteAllFaceSamples(r.Context(), face.ID)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	deleteSampleFiles(r.Context(), h.storage, removed)
 	if err := h.repo.SetRepresentativeEmbedding(r.Context(), face.ID, nil); err != nil {
 		log.Warn().Err(err).Msg("интеграция лиц: не удалось очистить репрезентативный вектор")
 	}
@@ -632,9 +637,18 @@ func (h *FaceIntegrationHandler) DeleteSample(w http.ResponseWriter, r *http.Req
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid sample id"})
 		return
 	}
+	// Файл нужен ДО удаления строки: после него путь уже неоткуда взять.
+	sample, _ := h.repo.GetFaceSample(r.Context(), faceID, sampleID)
 	if err := h.repo.DeleteFaceSample(r.Context(), faceID, sampleID); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "sample not found"})
 		return
+	}
+	if sample != nil && h.storage != nil {
+		for _, path := range []string{sample.PhotoPath, sample.ThumbPath} {
+			if err := h.storage.DeleteStoredFile(r.Context(), path); err != nil {
+				log.Warn().Err(err).Str("path", path).Msg("интеграция лиц: не удалось удалить файл сэмпла")
+			}
+		}
 	}
 	remaining, err := h.repo.ListFaceSamples(r.Context(), faceID, true)
 	if err == nil {
@@ -757,6 +771,26 @@ func (h *FaceIntegrationHandler) AddSampleFromEvent(w http.ResponseWriter, r *ht
 		h.recognize.InvalidateFaces()
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"accepted": 1, "sample": s})
+}
+
+// deleteSampleFiles убирает с диска снимки удалённых сэмплов.
+//
+// Ошибка только журналируется: строка уже удалена из базы, и отказ диска
+// не должен превращать выполненное удаление в ошибку ответа.
+func deleteSampleFiles(ctx context.Context, st referenceStorage, samples []domain.FaceSample) {
+	if st == nil {
+		return
+	}
+	for _, s := range samples {
+		for _, path := range []string{s.PhotoPath, s.ThumbPath} {
+			if path == "" {
+				continue
+			}
+			if err := st.DeleteStoredFile(ctx, path); err != nil {
+				log.Warn().Err(err).Str("path", path).Msg("интеграция лиц: не удалось удалить файл сэмпла")
+			}
+		}
+	}
 }
 
 // cropJPEG вырезает лицо для миниатюры: в карточке должен быть человек,

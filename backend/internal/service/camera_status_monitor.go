@@ -213,9 +213,11 @@ func (m *CameraStatusMonitor) pruneOrphanPaths(ctx context.Context, paths map[st
 
 		log.Info().Str("path", name).Msg("removing orphan go2rtc path")
 		if err := m.deletePath(ctx, name); err != nil {
-			// Помечаем, чтобы не спамить попытками каждые 15 секунд.
+			// Помечаем, чтобы не спамить попытками каждые 15 секунд:
+			// именно «больше не пробуем», а не «попробуем позже» — прежний
+			// текст обещал повтор, которого не будет.
 			m.pruning[name] = true
-			log.Warn().Err(err).Str("path", name).Msg("failed to remove orphan path, will retry later")
+			log.Warn().Err(err).Str("path", name).Msg("failed to remove orphan path; giving up on it")
 			continue
 		}
 		delete(m.pruning, name)

@@ -24,10 +24,14 @@ type RecognitionService struct {
 
 	cacheTTL time.Duration
 
-	mu       sync.RWMutex
-	faces    []faceEntry
-	plates   map[string]domain.KnownPlate
-	facesAt  time.Time
+	mu      sync.RWMutex
+	faces   []faceEntry
+	plates  map[string]domain.KnownPlate
+	facesAt time.Time
+	// facesGen растёт при каждой инвалидации. Чтение БД занимает время, и
+	// без поколения refresh, начатый ДО записи сэмпла, отметил бы кэш свежим
+	// уже ПОСЛЕ неё — новый кадр остался бы невидим до истечения TTL.
+	facesGen uint64
 	platesAt time.Time
 }
 
@@ -182,6 +186,7 @@ func (s *RecognitionService) MatchFaceScores(embedding []float32) map[string]flo
 // при этом проходит на старых данных и выглядит как рабочая.
 func (s *RecognitionService) InvalidateFaces() {
 	s.mu.Lock()
+	s.facesGen++
 	s.facesAt = time.Time{}
 	s.mu.Unlock()
 }
@@ -241,6 +246,12 @@ func (s *RecognitionService) refreshFaces() []faceEntry {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	// Поколение запоминается ДО чтения: если за время чтения кэш
+	// инвалидировали (записали сэмпл), результат уже устарел.
+	s.mu.RLock()
+	gen := s.facesGen
+	s.mu.RUnlock()
+
 	faces, err := s.repo.ListFaces(ctx, false)
 	if err != nil {
 		log.Warn().Err(err).Msg("не удалось обновить кэш лиц")
@@ -288,6 +299,12 @@ func (s *RecognitionService) refreshFaces() []faceEntry {
 	}
 
 	s.mu.Lock()
+	if s.facesGen != gen {
+		// Пока читали, кэш инвалидировали: не отмечаем его свежим, следующий
+		// запрос перечитает БД и увидит только что записанный сэмпл.
+		s.mu.Unlock()
+		return entries
+	}
 	s.faces = entries
 	s.facesAt = time.Now()
 	s.mu.Unlock()

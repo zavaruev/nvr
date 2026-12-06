@@ -56,9 +56,10 @@ func (r *batchRepo) GetFaceSample(context.Context, uuid.UUID, uuid.UUID) (*domai
 }
 func (r *batchRepo) DeleteFaceSample(context.Context, uuid.UUID, uuid.UUID) error { return nil }
 func (r *batchRepo) DeleteAllFaceSamples(context.Context, uuid.UUID) ([]domain.FaceSample, error) {
+	removed := r.samples
 	r.samples = nil
 	r.embeddings = map[string][][]float32{}
-	return nil, nil
+	return removed, nil
 }
 func (r *batchRepo) FaceSampleEmbeddings(context.Context) (map[string][][]float32, error) {
 	return r.embeddings, nil
@@ -81,13 +82,19 @@ func (r *batchRepo) GetRecognitionSettings(context.Context) (*domain.Recognition
 	return &domain.RecognitionSettings{Faces: domain.FaceRecognitionSettings{Enabled: true, Threshold: 0.35}}, nil
 }
 
-type storageStub struct{}
+type storageStub struct {
+	deleted []string
+}
 
-func (storageStub) SaveReferencePhoto(_ context.Context, _ string, id uuid.UUID, _ []byte) (string, error) {
+func (*storageStub) SaveReferencePhoto(_ context.Context, _ string, id uuid.UUID, _ []byte) (string, error) {
 	return "local:/tmp/" + id.String() + ".jpg", nil
 }
-func (storageStub) ReadStoredFile(context.Context, string) ([]byte, int64, error) {
+func (*storageStub) ReadStoredFile(context.Context, string) ([]byte, int64, error) {
 	return nil, 0, errors.New("not found")
+}
+func (s *storageStub) DeleteStoredFile(_ context.Context, path string) error {
+	s.deleted = append(s.deleted, path)
+	return nil
 }
 
 func filesRequest(t *testing.T, target string, count int, fields map[string]string) *http.Request {
@@ -151,7 +158,7 @@ func TestTwoDistinctFramesInOneBatchAreBothAccepted(t *testing.T) {
 	analyzer := &seqAnalyzer{replies: []domain.FaceAnalyzeReply{
 		probeReply(1, 0, 0), probeReply(0, 1, 0),
 	}}
-	h := NewFaceIntegrationHandler(repo, analyzer, nil, storageStub{})
+	h := NewFaceIntegrationHandler(repo, analyzer, nil, &storageStub{})
 	r := newBatchRouter(h)
 	target := "/api/v1/integration/faces/" + id.String() + "/samples"
 	w := httptest.NewRecorder()
@@ -168,6 +175,33 @@ func TestTwoDistinctFramesInOneBatchAreBothAccepted(t *testing.T) {
 	}
 }
 
+// Заменённые сэмплы уходят не только из базы, но и с диска: иначе снимки
+// копятся годами и их уже не видно ни в одной карточке.
+func TestReplaceDeletesTheOldSampleFiles(t *testing.T) {
+	id := uuid.New()
+	repo := &batchRepo{
+		face: domain.KnownFace{ID: id, Name: "Аня", Enabled: true},
+		samples: []domain.FaceSample{{
+			ID: uuid.New(), FaceID: id,
+			PhotoPath: "local:/old.jpg", ThumbPath: "local:/old_thumb.jpg",
+		}},
+		embeddings: map[string][][]float32{},
+	}
+	st := &storageStub{}
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: probeReply(1, 0, 0)}, nil, st)
+	r := newBatchRouter(h)
+	target := "/api/v1/integration/faces/" + id.String() + "/samples?replace=true"
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, filesRequest(t, target, 1, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	joined := strings.Join(st.deleted, ",")
+	if !strings.Contains(joined, "old.jpg") || !strings.Contains(joined, "old_thumb.jpg") {
+		t.Fatalf("old sample files must be deleted, deleted=%v", st.deleted)
+	}
+}
+
 // Полная галерея не должна навсегда блокировать replace: лимит считается
 // без кадров, которые replace всё равно удалит.
 func TestReplaceCanRebuildAFullGallery(t *testing.T) {
@@ -181,7 +215,7 @@ func TestReplaceCanRebuildAFullGallery(t *testing.T) {
 		},
 		embeddings: map[string][][]float32{},
 	}
-	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: probeReply(0, 0, 1)}, nil, storageStub{})
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: probeReply(0, 0, 1)}, nil, &storageStub{})
 	r := newBatchRouter(h)
 	target := "/api/v1/integration/faces/" + id.String() + "/samples?replace=true"
 	w := httptest.NewRecorder()
@@ -226,7 +260,7 @@ func TestADuplicateInTheSameBatchIsRejectedAfterTheFirstWrite(t *testing.T) {
 		Embedding: []float32{1, 0, 0}, Bbox: [4]int{1, 2, 70, 72},
 		DetScore: 0.9, FaceSize: 70, BlurScore: 40, Brightness: 120,
 	}}}
-	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: reply}, svc, storageStub{})
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: reply}, svc, &storageStub{})
 	r := newBatchRouter(h)
 	target := "/api/v1/integration/faces/" + id.String() + "/samples"
 	w := httptest.NewRecorder()

@@ -83,6 +83,42 @@ func TestMatchScoresListsEveryoneEvenWithNonPositiveSimilarity(t *testing.T) {
 	}
 }
 
+// refreshFaces, который прочитал БД ДО записи нового сэмпла, не должен
+// отметить кэш свежим ПОСЛЕ инвалидации: иначе новый кадр невидим 30 с.
+// Гонка воспроизводится детерминированно: заглушка вызывает InvalidateFaces
+// прямо во время чтения.
+type racingRepo struct {
+	faceSampleRepoStub
+	svc   *RecognitionService
+	calls int
+}
+
+func (r *racingRepo) FaceEmbeddings(context.Context) (map[string][]float32, error) {
+	r.calls++
+	return nil, nil
+}
+
+func (r *racingRepo) FaceSampleEmbeddings(context.Context) (map[string][][]float32, error) {
+	if r.svc != nil {
+		r.svc.InvalidateFaces()
+		r.svc = nil // один раз: дальше читаем спокойно
+	}
+	return nil, nil
+}
+
+func TestARefreshThatRacedAnInvalidationIsNotMarkedFresh(t *testing.T) {
+	repo := &racingRepo{}
+	svc := NewRecognitionService(repo)
+	repo.svc = svc
+
+	svc.MatchFace(context.Background(), []float32{1, 0, 0}) // первый refresh, во время него инвалидация
+	svc.MatchFace(context.Background(), []float32{1, 0, 0}) // должен перечитать БД
+
+	if repo.calls < 2 {
+		t.Fatalf("a refresh racing an invalidation must not mark the cache fresh; reads=%d", repo.calls)
+	}
+}
+
 func TestInvalidateFacesMakesANewSampleVisibleImmediately(t *testing.T) {
 	id := uuid.New()
 	repo := &faceSampleRepoStub{

@@ -221,7 +221,7 @@ func TestHealthListsPeopleWithBiometrics(t *testing.T) {
 
 func TestEnrollCreatesThePersonThenAddsSamples(t *testing.T) {
 	repo := &sampleRepoStub{}
-	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: goodReply()}, nil, storageStub{})
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: goodReply()}, nil, &storageStub{})
 	r := newRouter("secret", h)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, filesRequest(t, "/api/v1/integration/faces/enroll",
@@ -250,7 +250,7 @@ func TestEnrollCreatesThePersonThenAddsSamples(t *testing.T) {
 func TestEnrollReusesAnExistingPerson(t *testing.T) {
 	existing := domain.KnownFace{ID: uuid.New(), Name: "Аня", Enabled: true}
 	repo := &sampleRepoStub{byName: &existing}
-	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: goodReply()}, nil, storageStub{})
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: goodReply()}, nil, &storageStub{})
 	r := newRouter("secret", h)
 	w := httptest.NewRecorder()
 	r.ServeHTTP(w, filesRequest(t, "/api/v1/integration/faces/enroll",

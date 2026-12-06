@@ -170,6 +170,31 @@ func (s *StorageService) SaveReferencePhoto(ctx context.Context, kind string, id
 	}
 }
 
+// DeleteStoredFile удаляет файл по сохранённому пути.
+//
+// Нужен, когда удаляют сэмпл лица: строка в базе без файла безвредна, а файл
+// без строки копится на диске годами и в карточке уже не виден. Ошибка
+// возвращается, но вызывающий её только журналирует: удаление строки важнее.
+func (s *StorageService) DeleteStoredFile(ctx context.Context, storedPath string) error {
+	if storedPath == "" {
+		return nil
+	}
+	if strings.HasPrefix(storedPath, "local:") {
+		path := strings.TrimPrefix(storedPath, "local:")
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if strings.HasPrefix(storedPath, "minio:") {
+		if s.videoRepo == nil {
+			return fmt.Errorf("minio недоступен")
+		}
+		return s.videoRepo.Delete(ctx, strings.TrimPrefix(storedPath, "minio:"))
+	}
+	return fmt.Errorf("неизвестный формат пути: %s", storedPath)
+}
+
 // ReadStoredFile отдаёт содержимое файла по сохранённому пути
 // (`minio:<key>` или `local:<abspath>`). Нужен для показа эталонных снимков
 // через бэкенд: presigned-ссылка MinIO привязана к Host и не работает извне.
