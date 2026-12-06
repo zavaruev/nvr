@@ -118,21 +118,35 @@ func (r *AudioRepo) ListWithMicrophone(ctx context.Context) ([]domain.AudioSetti
 }
 
 // UpdateSettings применяет частичное обновление настроек звука.
+//
+// Сначала строка настроек гарантируется вставкой, и только потом обновляется.
+// Одним INSERT ... ON CONFLICT DO UPDATE этого сделать нельзя: на камере без
+// строки срабатывает ветка INSERT, а она вставляет только camera_id — присланные
+// значения теряются, и первый PATCH молча остаётся с умолчаниями (на живой
+// камере: {"speaker_enabled": true} отвечал 200, а чтение возвращало false).
+// Отдельный UPDATE читает значения после вставки и COALESCE применяет их к ним.
 func (r *AudioRepo) UpdateSettings(ctx context.Context, cameraID uuid.UUID, req domain.UpdateAudioSettingsRequest) (*domain.AudioSettings, error) {
+	if _, err := r.db.Exec(ctx,
+		`INSERT INTO audio_settings (camera_id) VALUES ($1) ON CONFLICT (camera_id) DO NOTHING`,
+		cameraID,
+	); err != nil {
+		return nil, fmt.Errorf("create audio settings: %w", err)
+	}
+
 	const q = `
-		INSERT INTO audio_settings (camera_id) VALUES ($1)
-		ON CONFLICT (camera_id) DO UPDATE SET
-			has_microphone  = COALESCE($2, audio_settings.has_microphone),
-			enabled         = COALESCE($3, audio_settings.enabled),
-			volume          = COALESCE($4, audio_settings.volume),
-			source_codec    = COALESCE($5, audio_settings.source_codec),
-			transcode       = COALESCE($6, audio_settings.transcode),
-			detect_audio    = COALESCE($7, audio_settings.detect_audio),
-			audio_events    = COALESCE($8, audio_settings.audio_events),
-			audio_threshold = COALESCE($9, audio_settings.audio_threshold),
-			speaker_enabled = COALESCE($10, audio_settings.speaker_enabled),
-			speaker_codec   = COALESCE($11, audio_settings.speaker_codec),
+		UPDATE audio_settings SET
+			has_microphone  = COALESCE($2, has_microphone),
+			enabled         = COALESCE($3, enabled),
+			volume          = COALESCE($4, volume),
+			source_codec    = COALESCE($5, source_codec),
+			transcode       = COALESCE($6, transcode),
+			detect_audio    = COALESCE($7, detect_audio),
+			audio_events    = COALESCE($8, audio_events),
+			audio_threshold = COALESCE($9, audio_threshold),
+			speaker_enabled = COALESCE($10, speaker_enabled),
+			speaker_codec   = COALESCE($11, speaker_codec),
 			updated_at      = now()
+		WHERE camera_id = $1
 		RETURNING camera_id, has_microphone, enabled, volume, source_codec,
 		          transcode, detect_audio, audio_events, audio_threshold,
 		          speaker_enabled, speaker_codec, updated_at`
