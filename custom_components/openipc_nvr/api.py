@@ -287,11 +287,30 @@ class NvrApiClient:
         Ошибку не поднимаем — отсутствие кадра не должно ломать обновление
         сущности, и вызывающий код сам решит, что показать.
         """
+        # Токен идёт в адресе, а не заголовком: маршрут снимка стоит вне
+        # JWT-группы (кадр вставляется тегом <img>, а он не умеет слать
+        # Authorization) и читает только ?jwt= или ?token=.
+        if self._token is None:
+            await self.authenticate()
         try:
             data = await self._request(
-                "GET", f"/api/v1/cameras/{camera_id}/snapshot"
+                "GET",
+                f"/api/v1/cameras/{camera_id}/snapshot?jwt={self._token}",
+                retry_on_401=False,
             )
-        except (NvrConnectionError, NvrAuthError):
+        except NvrAuthError:
+            # Токен истёк между обновлениями координатора: входим и пробуем раз.
+            self._token = None
+            try:
+                await self.authenticate()
+                data = await self._request(
+                    "GET",
+                    f"/api/v1/cameras/{camera_id}/snapshot?jwt={self._token}",
+                    retry_on_401=False,
+                )
+            except (NvrConnectionError, NvrAuthError):
+                return None
+        except NvrConnectionError:
             return None
         return data if isinstance(data, bytes) else None
 
@@ -302,11 +321,27 @@ class NvrApiClient:
         именно тот, что относится к событию. Камеру за это время могло
         повернуть или закрыть, и текущий кадр показывал бы не то.
         """
+        # Тот же приём, что и у снимка камеры: токен в адресе, маршрут вне JWT.
+        if self._token is None:
+            await self.authenticate()
         try:
             data = await self._request(
-                "GET", f"/api/v1/events/{event_id}/snapshot"
+                "GET",
+                f"/api/v1/events/{event_id}/snapshot?jwt={self._token}",
+                retry_on_401=False,
             )
-        except (NvrConnectionError, NvrAuthError):
+        except NvrAuthError:
+            self._token = None
+            try:
+                await self.authenticate()
+                data = await self._request(
+                    "GET",
+                    f"/api/v1/events/{event_id}/snapshot?jwt={self._token}",
+                    retry_on_401=False,
+                )
+            except (NvrConnectionError, NvrAuthError):
+                return None
+        except NvrConnectionError:
             return None
         return data if isinstance(data, bytes) else None
 
