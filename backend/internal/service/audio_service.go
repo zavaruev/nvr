@@ -265,12 +265,56 @@ func (s *AudioService) IsTranscoding(cameraID uuid.UUID) bool {
 // --- Двусторонняя связь: передача звука на динамик камеры ---
 
 // TalkSession — активная передача звука оператора на камеру.
+//
+// Публикатор (ffmpeg) может умереть сам: go2rtc перезапустился или камера
+// закрыла канал. Сессия переживает это и поднимает его заново, пока клиент
+// ещё говорит: иначе порции звука летят в никуда, а клиент об этом молчит.
 type TalkSession struct {
 	cameraID uuid.UUID
+	// args — команда публикатора: при перезапуске запускается та же самая.
+	args    []string
+	ctx     context.Context
+	cancel  context.CancelFunc
+	started time.Time
+
+	mu       sync.Mutex
 	cmd      *exec.Cmd
 	stdin    io.WriteCloser
-	cancel   context.CancelFunc
-	started  time.Time
+	restarts int
+}
+
+// write отправляет порцию PCM в текущий публикатор.
+func (t *TalkSession) write(pcm []byte) error {
+	t.mu.Lock()
+	stdin := t.stdin
+	t.mu.Unlock()
+	if stdin == nil {
+		return fmt.Errorf("передача звука на камеру не запущена")
+	}
+	_, err := stdin.Write(pcm)
+	return err
+}
+
+const (
+	// maxTalkRestarts ограничивает восстановление: камера, которая не
+	// принимает звук, не должна держать бесконечные ffmpeg.
+	maxTalkRestarts = 3
+	// talkRestartDelay даёт go2rtc время подняться после перезапуска.
+	talkRestartDelay = 500 * time.Millisecond
+)
+
+// talkRestartDecision решает, поднимать ли публикатор заново.
+//
+// Вынесено в чистую функцию: ветку легко проверить тестом, а ошибка
+// в ней (перезапуск остановленной сессии) была бы невидимой.
+func talkRestartDecision(current, session *TalkSession, present bool) (attempt int, restart bool) {
+	if !present || current != session {
+		return 0, false // сессию остановили или заменили
+	}
+	session.mu.Lock()
+	attempt = session.restarts
+	session.mu.Unlock()
+	return attempt, attempt < maxTalkRestarts
 }
 
 // SupportsBackchannel проверяет, умеет ли камера принимать звук.
@@ -521,24 +565,15 @@ func (s *AudioService) StartTalk(cameraID uuid.UUID, sampleRate int, codec strin
 	)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		cancel()
-		return nil, fmt.Errorf("stdin для динамика: %w", err)
-	}
-	stderr := &strings.Builder{}
-	cmd.Stderr = stderr
-
-	if err := cmd.Start(); err != nil {
-		cancel()
-		return nil, fmt.Errorf("запустить передачу звука на камеру: %w", err)
-	}
 
 	session := &TalkSession{
-		cameraID: cameraID, cmd: cmd, stdin: stdin,
-		cancel: cancel, started: time.Now(),
+		cameraID: cameraID, args: args,
+		ctx: ctx, cancel: cancel, started: time.Now(),
+	}
+	cmd, stderr, err := startTalkProcess(session)
+	if err != nil {
+		cancel()
+		return nil, err
 	}
 
 	s.mu.Lock()
@@ -548,37 +583,88 @@ func (s *AudioService) StartTalk(cameraID uuid.UUID, sampleRate int, codec strin
 	log.Info().Str("camera_id", key[:8]).Str("codec", codec).
 		Msg("передача звука на камеру начата")
 
-	go s.watchTalk(ctx, session, stderr)
+	go s.watchTalk(session, cmd, stderr)
 	return session, nil
 }
 
-// watchTalk ждёт завершения ffmpeg и освобождает ресурсы.
-func (s *AudioService) watchTalk(ctx context.Context, session *TalkSession, stderr *strings.Builder) {
-	key := session.cameraID.String()
-	err := session.cmd.Wait()
+// startTalkProcess запускает ffmpeg сессии.
+//
+// Отдельная функция, потому что тот же запуск нужен при восстановлении
+// после обрыва публикатора; возвращает процесс и его stderr для журнала.
+func startTalkProcess(session *TalkSession) (*exec.Cmd, *strings.Builder, error) {
+	cmd := exec.CommandContext(session.ctx, "ffmpeg", session.args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, fmt.Errorf("stdin для динамика: %w", err)
+	}
+	stderr := &strings.Builder{}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return nil, nil, fmt.Errorf("запустить передачу звука на камеру: %w", err)
+	}
+	session.mu.Lock()
+	session.cmd = cmd
+	session.stdin = stdin
+	session.mu.Unlock()
+	return cmd, stderr, nil
+}
 
+// watchTalk ждёт завершения ffmpeg и, если сессия ещё нужна, поднимает его.
+func (s *AudioService) watchTalk(session *TalkSession, cmd *exec.Cmd, stderr *strings.Builder) {
+	key := session.cameraID.String()
+	err := cmd.Wait()
+
+	if session.ctx.Err() != nil {
+		// Остановили сами — это не ошибка.
+		s.dropTalk(key, session)
+		return
+	}
+
+	s.mu.Lock()
+	cur, ok := s.talks[key]
+	s.mu.Unlock()
+
+	attempt, restart := talkRestartDecision(cur, session, ok)
+	if !restart {
+		s.dropTalk(key, session)
+		// Быстрое падение обычно означает, что камера не принимает обратный
+		// канал: тогда ffmpeg получил отказ на публикацию в _talk.
+		msg := strings.TrimSpace(stderr.String())
+		if len(msg) > 200 {
+			msg = msg[:200] + "..."
+		}
+		log.Warn().Err(err).Str("camera_id", key[:8]).
+			Dur("elapsed", time.Since(session.started)).
+			Str("ffmpeg", msg).
+			Msg("передача звука на камеру завершилась")
+		return
+	}
+
+	session.mu.Lock()
+	session.restarts++
+	session.mu.Unlock()
+	log.Warn().Err(err).Str("camera_id", key[:8]).
+		Int("attempt", attempt+1).
+		Msg("публикатор разговора упал, перезапускаю")
+
+	time.Sleep(talkRestartDelay)
+	newCmd, newStderr, restartErr := startTalkProcess(session)
+	if restartErr != nil {
+		s.dropTalk(key, session)
+		log.Warn().Err(restartErr).Str("camera_id", key[:8]).
+			Msg("не удалось перезапустить публикатор разговора")
+		return
+	}
+	go s.watchTalk(session, newCmd, newStderr)
+}
+
+// dropTalk убирает сессию, если она всё ещё текущая.
+func (s *AudioService) dropTalk(key string, session *TalkSession) {
 	s.mu.Lock()
 	if cur, ok := s.talks[key]; ok && cur == session {
 		delete(s.talks, key)
 	}
 	s.mu.Unlock()
-
-	select {
-	case <-ctx.Done():
-		return // остановили сами — это не ошибка
-	default:
-	}
-
-	// Быстрое падение обычно означает, что камера не принимает обратный
-	// канал: тогда ffmpeg получил отказ на публикацию в _talk.
-	msg := strings.TrimSpace(stderr.String())
-	if len(msg) > 200 {
-		msg = msg[:200] + "..."
-	}
-	log.Warn().Err(err).Str("camera_id", key[:8]).
-		Dur("elapsed", time.Since(session.started)).
-		Str("ffmpeg", msg).
-		Msg("передача звука на камеру завершилась")
 }
 
 // WriteTalk отправляет порцию звука оператора в активную сессию.
@@ -590,8 +676,7 @@ func (s *AudioService) WriteTalk(cameraID uuid.UUID, pcm []byte) error {
 	if !ok {
 		return fmt.Errorf("передача звука на камеру не запущена")
 	}
-	_, err := session.stdin.Write(pcm)
-	return err
+	return session.write(pcm)
 }
 
 // StopTalk завершает передачу звука на камеру.
