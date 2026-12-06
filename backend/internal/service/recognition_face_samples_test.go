@@ -62,6 +62,27 @@ func TestMatchFaceSkipsADifferentDimension(t *testing.T) {
 	}
 }
 
+// Человек с нулевой или отрицательной близостью обязан остаться в списке.
+// Раньше ключ создавался только при значении больше нуля, и он молча
+// пропадал из similarities — выглядело так, будто его нет в справочнике.
+func TestMatchScoresListsEveryoneEvenWithNonPositiveSimilarity(t *testing.T) {
+	id := uuid.New()
+	repo := &faceSampleRepoStub{
+		faces:   []domain.KnownFace{{ID: id, Name: "Аня", Enabled: true}},
+		samples: map[string][][]float32{id.String(): {{1, 0, 0}}},
+	}
+	svc := NewRecognitionService(repo)
+
+	scores := svc.MatchFaceScores([]float32{0, 1, 0})
+	score, ok := scores["Аня"]
+	if !ok {
+		t.Fatalf("a known person is missing from similarities: %v", scores)
+	}
+	if score != 0 {
+		t.Fatalf("expected an orthogonal score of 0, got %v", score)
+	}
+}
+
 func TestInvalidateFacesMakesANewSampleVisibleImmediately(t *testing.T) {
 	id := uuid.New()
 	repo := &faceSampleRepoStub{

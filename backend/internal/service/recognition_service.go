@@ -166,7 +166,9 @@ func (s *RecognitionService) MatchFaceScores(embedding []float32) map[string]flo
 			continue
 		}
 		sim := cosineSimilarity(embedding, targetNorm, e.embedding, e.norm)
-		if sim > out[e.name] {
+		// Ключ создаётся и при нуле/минусе: отсутствие имени в списке
+		// читалось бы как «человека нет в справочнике».
+		if cur, ok := out[e.name]; !ok || sim > cur {
 			out[e.name] = sim
 		}
 	}
