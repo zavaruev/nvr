@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -41,6 +42,9 @@ type AudioService struct {
 	// mediaMTXHost — RTSP-хост go2rtc. Из него берётся звук камеры
 	// при перекодировании.
 	mediaMTXHost string
+	// rtspBase — «хост:порт» RTSP go2rtc. Порт берётся из GO2RTC_RTSP_BASE:
+	// зашитый 8554 на стенде не слушает, и разговор уходил в никуда.
+	rtspBase string
 	// Каталог для временных файлов аудиофрагментов.
 	clipDir string
 	// ensurePath регистрирует путь-приёмник в go2rtc перед публикацией.
@@ -82,13 +86,34 @@ func NewAudioService(mediaAPI, mediaServerHost, clipDir string) *AudioService {
 	if !strings.HasPrefix(mediaAPI, "http://") && !strings.HasPrefix(mediaAPI, "https://") {
 		mediaAPI = "http://" + mediaAPI
 	}
+	host := rtspHost(mediaServerHost)
 	return &AudioService{
 		mediaAPI:     strings.TrimSuffix(mediaAPI, "/"),
-		mediaMTXHost: rtspHost(mediaServerHost),
+		mediaMTXHost: host,
+		rtspBase:     host + ":" + rtspPort(),
 		clipDir:      clipDir,
 		streams:      make(map[string]*audioStream),
 		talks:        make(map[string]*TalkSession),
 	}
+}
+
+// rtspPort возвращает порт RTSP go2rtc из GO2RTC_RTSP_BASE.
+//
+// Пусто или не разобралось — историческое значение 8554, чтобы установка
+// без переменной работала как раньше.
+func rtspPort() string {
+	base := strings.TrimSpace(os.Getenv("GO2RTC_RTSP_BASE"))
+	if base == "" {
+		return "8554"
+	}
+	if !strings.Contains(base, "://") {
+		base = "rtsp://" + base
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Port() == "" {
+		return "8554"
+	}
+	return u.Port()
 }
 
 // rtspHost приводит адрес go2rtc к виду «хост» без порта и схемы.
@@ -168,7 +193,7 @@ func (s *AudioService) StartTranscode(cameraID uuid.UUID, sourcePath string, bit
 	// не нужен отдельный процесс и не нужен путь-приёмник (публикация
 	// в неизвестный поток go2rtc отклоняет). Сам go2rtc запускает ffmpeg
 	// только когда звук кто-то слушает, а не постоянно в фоне.
-	src := fmt.Sprintf("rtsp://%s:8554/%s", s.mediaMTXHost, sourcePath)
+	src := fmt.Sprintf("rtsp://%s/%s", s.rtspBase, sourcePath)
 
 	// Параметры передаём в строке запроса: при передаче в теле go2rtc
 	// отвечает 200 и пустым объектом, поток при этом не создаётся.
@@ -467,7 +492,7 @@ func (s *AudioService) StartTalk(cameraID uuid.UUID, sampleRate int, codec strin
 		}
 	}
 
-	dst := fmt.Sprintf("rtsp://%s:8554/%s", s.mediaMTXHost, TalkStreamName(cameraID))
+	dst := fmt.Sprintf("rtsp://%s/%s", s.rtspBase, TalkStreamName(cameraID))
 
 	// Формат сжатия выбираем по возможностям камеры: G.711 понимают почти
 	// все, AAC даёт лучшее качество, но поддерживается реже.
@@ -642,7 +667,7 @@ func (s *AudioService) AudioCodecInPath(sourcePath string) string {
 	if sourcePath == "" {
 		return ""
 	}
-	url := fmt.Sprintf("rtsp://%s:8554/%s", s.mediaMTXHost, sourcePath)
+	url := fmt.Sprintf("rtsp://%s/%s", s.rtspBase, sourcePath)
 	return DetectCodec(url)
 }
 
