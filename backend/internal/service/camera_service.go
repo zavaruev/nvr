@@ -42,8 +42,8 @@ type CameraService struct {
 	// Пустое значение означает TCP (см. WithTransport).
 	srcTransport string
 	client       *http.Client
-	ssh        *CameraSSH
-	ptz        *PTZServiceClient
+	ssh          *CameraSSH
+	ptz          *PTZServiceClient
 	// externalRTSP публикует потоки под внешними адресами для сторонних
 	// систем. Может быть nil, если внешний доступ не настроен.
 	externalRTSP *ExternalRTSPService
@@ -68,9 +68,9 @@ func NewCameraService(repo *postgres.CameraRepo, mediaAPI string) *CameraService
 		repo:         repo,
 		srcTransport: "tcp",
 		mediaAPI:     strings.TrimSuffix(mediaAPI, "/"),
-		client:   &http.Client{Timeout: 5 * time.Second},
-		ssh:      NewCameraSSH(),
-		ptz:      NewPTZServiceClient(),
+		client:       &http.Client{Timeout: 5 * time.Second},
+		ssh:          NewCameraSSH(),
+		ptz:          NewPTZServiceClient(),
 	}
 	svc.warnedNoCreds.seen = make(map[string]bool)
 	return svc
@@ -472,6 +472,29 @@ func (s *CameraService) StreamURLForRecord(ctx context.Context, cameraID uuid.UU
 	return EmbedCredentials(source, username, password), nil
 }
 
+// CameraSourceURL возвращает RTSP-адрес самой камеры с учётными данными.
+//
+// Нужен там, где спрашивают о ВОЗМОЖНОСТЯХ камеры, а не о потоке: go2rtc
+// в своём SDP не объявляет обратный аудиоканал, даже если камера его умеет
+// (проверено 06.12.2026: DESCRIBE к go2rtc с Require: backchannel вернул
+// только recvonly, а к камере напрямую — sendonly audio-backchannel).
+// Поэтому ответ «камера не принимает звук» по go2rtc-адресу был бы ложным.
+func (s *CameraService) CameraSourceURL(ctx context.Context, cameraID uuid.UUID) (string, error) {
+	cam, err := s.repo.GetByID(ctx, cameraID)
+	if err != nil {
+		return "", err
+	}
+	source := cam.MainStream
+	if source == "" {
+		source = cam.RTSPUrl
+	}
+	if source == "" {
+		return "", fmt.Errorf("у камеры не задан основной поток")
+	}
+	username, password := credentialsFromSettings(cam.Settings)
+	return EmbedCredentials(source, username, password), nil
+}
+
 func (s *CameraService) Create(ctx context.Context, req domain.CreateCameraRequest) (*domain.Camera, error) {
 	cam := &domain.Camera{
 		ID:         uuid.New(),
@@ -485,7 +508,7 @@ func (s *CameraService) Create(ctx context.Context, req domain.CreateCameraReque
 		Status:     "offline",
 		// Новая камера всегда включена: заводят её именно для того, чтобы
 		// смотреть. Выключение — отдельное действие в карточке.
-		Enabled:   true,
+		Enabled: true,
 		// Наложение по умолчанию: имя, время и рамки в левом верхнем углу.
 		// Настраивается потом в карточке камеры.
 		OSD:       domain.DefaultCameraOSD(),

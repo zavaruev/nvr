@@ -415,6 +415,14 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		}
 		return url
 	})
+	// Обратный канал спрашиваем у самой камеры: go2rtc его в SDP не объявляет.
+	audioH.WithTalkSource(func(cameraID uuid.UUID) string {
+		url, err := cfg.CameraSvc.CameraSourceURL(context.Background(), cameraID)
+		if err != nil {
+			return ""
+		}
+		return url
+	})
 
 	// Health check.
 	//
