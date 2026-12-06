@@ -332,11 +332,13 @@ func main() {
 			recordingID, clip.CameraID,
 			clip.StartTime, clipEnd,
 			clip.Path, clip.Size, clip.Resolution, clip.Codec,
-			triggerTypeOrDefault(clip.TriggerType), clip.TriggerDetail, triggersJSON,
+			triggerTypeOrDefault(clip.TriggerType), clip.TriggerDetail,
 			// event_triggered — «запись вызвана событием». У фрагмента
 			// непрерывной записи это не так, и архив не должен помечать его
-			// как реакцию на тревогу.
-			clip.TriggerType != domain.TriggerAlways); err != nil {
+			// как реакцию на тревогу. Порядок аргументов совпадает с $11/$12
+			// в запросе: булево раньше JSON. Перепутанный порядок ронял
+			// каждую событийную запись (boolean получал jsonb-список).
+			clip.TriggerType != domain.TriggerAlways, triggersJSON); err != nil {
 			log.Error().Err(err).Str("camera_id", clip.CameraID.String()[:8]).
 				Msg("не удалось сохранить запись в БД")
 			return
