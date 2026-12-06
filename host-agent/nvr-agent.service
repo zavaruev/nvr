@@ -43,7 +43,10 @@ ProtectSystem=full
 # systemd считает службу сломанной, если каталога нет. netplan есть
 # в Ubuntu и Astra, но не в Debian; chrony ставится не везде;
 # файла /etc/timezone в новых системах может не быть.
-ReadWritePaths=/var/lib/nvr-agent /run/nvr-agent -/etc/netplan /etc/systemd -/etc/chrony
+# /etc/chrony.conf нужен Arch: там нет каталога /etc/chrony, и настройки
+# времени пишутся в основной файл. Без этого пути запись падала с
+# «Read-only file system» при ProtectSystem=full.
+ReadWritePaths=/var/lib/nvr-agent /run/nvr-agent -/etc/netplan /etc/systemd -/etc/chrony -/etc/chrony.conf
 ReadOnlyPaths=-/etc/timezone
 
 # Сокет лежит в постоянном каталоге, который монтируется в контейнер
