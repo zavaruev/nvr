@@ -94,6 +94,9 @@ class NvrApiClient:
 
         headers = {"Authorization": f"Bearer {self._token}"}
         url = f"{self.base_url}{path}"
+        # В тексте ошибки путь печатается без query-строки: в неё попадает
+        # токен (?jwt=), а исключение может залогировать вызывающий.
+        log_path = path.split("?", 1)[0]
 
         try:
             async with self._session.request(
@@ -112,13 +115,13 @@ class NvrApiClient:
                 if resp.status >= 400:
                     body = await resp.text()
                     raise NvrConnectionError(
-                        f"{method} {path} — код {resp.status}: {body[:200]}"
+                        f"{method} {log_path} — код {resp.status}: {body[:200]}"
                     )
                 if resp.content_type == "application/json":
                     return await resp.json()
                 return await resp.read()
         except aiohttp.ClientError as err:
-            raise NvrConnectionError(f"запрос {path} не удался: {err}") from err
+            raise NvrConnectionError(f"запрос {log_path} не удался: {err}") from err
 
     # --- Чтение ---
 
@@ -279,6 +282,34 @@ class NvrApiClient:
     async def reboot_camera(self, camera_id: str) -> None:
         await self._request("POST", f"/api/v1/cameras/{camera_id}/reboot", json={})
 
+    async def _snapshot(self, path: str) -> bytes | None:
+        """Запрашивает кадр по адресу, который принимает токен в query.
+
+        Маршруты снимков стоят вне JWT-группы (кадр вставляется тегом <img>,
+        а он не умеет слать заголовок Authorization) и читают только ?jwt=
+        или ?token=. Поэтому токен идёт в адресе, а при 401 пробуем ещё раз
+        с новым: он мог истечь между обновлениями координатора.
+
+        Ошибку не поднимаем: отсутствие кадра не должно ломать обновление
+        сущности, и вызывающий код сам решит, что показать.
+        """
+        for attempt in (1, 2):
+            try:
+                if self._token is None:
+                    await self.authenticate()
+                data = await self._request(
+                    "GET", f"{path}?jwt={self._token}", retry_on_401=False
+                )
+            except NvrAuthError:
+                self._token = None
+                if attempt == 2:
+                    return None
+                continue
+            except NvrConnectionError:
+                return None
+            return data if isinstance(data, bytes) else None
+        return None
+
     async def grab_snapshot(self, camera_id: str) -> bytes | None:
         """Забирает снимок камеры.
 
@@ -287,32 +318,7 @@ class NvrApiClient:
         Ошибку не поднимаем — отсутствие кадра не должно ломать обновление
         сущности, и вызывающий код сам решит, что показать.
         """
-        # Токен идёт в адресе, а не заголовком: маршрут снимка стоит вне
-        # JWT-группы (кадр вставляется тегом <img>, а он не умеет слать
-        # Authorization) и читает только ?jwt= или ?token=.
-        if self._token is None:
-            await self.authenticate()
-        try:
-            data = await self._request(
-                "GET",
-                f"/api/v1/cameras/{camera_id}/snapshot?jwt={self._token}",
-                retry_on_401=False,
-            )
-        except NvrAuthError:
-            # Токен истёк между обновлениями координатора: входим и пробуем раз.
-            self._token = None
-            try:
-                await self.authenticate()
-                data = await self._request(
-                    "GET",
-                    f"/api/v1/cameras/{camera_id}/snapshot?jwt={self._token}",
-                    retry_on_401=False,
-                )
-            except (NvrConnectionError, NvrAuthError):
-                return None
-        except NvrConnectionError:
-            return None
-        return data if isinstance(data, bytes) else None
+        return await self._snapshot(f"/api/v1/cameras/{camera_id}/snapshot")
 
     async def grab_event_snapshot(self, event_id: str) -> bytes | None:
         """Забирает кадр, сохранённый при событии.
@@ -321,29 +327,7 @@ class NvrApiClient:
         именно тот, что относится к событию. Камеру за это время могло
         повернуть или закрыть, и текущий кадр показывал бы не то.
         """
-        # Тот же приём, что и у снимка камеры: токен в адресе, маршрут вне JWT.
-        if self._token is None:
-            await self.authenticate()
-        try:
-            data = await self._request(
-                "GET",
-                f"/api/v1/events/{event_id}/snapshot?jwt={self._token}",
-                retry_on_401=False,
-            )
-        except NvrAuthError:
-            self._token = None
-            try:
-                await self.authenticate()
-                data = await self._request(
-                    "GET",
-                    f"/api/v1/events/{event_id}/snapshot?jwt={self._token}",
-                    retry_on_401=False,
-                )
-            except (NvrConnectionError, NvrAuthError):
-                return None
-        except NvrConnectionError:
-            return None
-        return data if isinstance(data, bytes) else None
+        return await self._snapshot(f"/api/v1/events/{event_id}/snapshot")
 
     # --- Адреса потоков ---
 
