@@ -146,10 +146,29 @@ func (r *DetectionSettingsRepo) ListEnabled(ctx context.Context) ([]domain.Detec
 // Update применяет частичное обновление и возвращает итоговые настройки.
 // Поля-указатели со значением nil означают «не менять».
 func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, req domain.UpdateDetectionSettingsRequest) (*domain.DetectionSettings, error) {
+	// Строка гарантируется до UPDATE, а не создаётся им самим.
+	//
+	// Раньше это был один INSERT ... ON CONFLICT DO UPDATE: на камере без
+	// строки он создавал её из одного camera_id, и переданные значения
+	// терялись без ошибки (на живом стенде: ответ {"enabled":false} сразу
+	// после запроса {"enabled":true}). Два шага в одной транзакции дают
+	// ровно то, что обещал PATCH: «не переданное» остаётся прежним,
+	// «переданное» применяется и на свежей строке.
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("update detection settings: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO detection_settings (camera_id) VALUES ($1)
+		ON CONFLICT (camera_id) DO NOTHING`, cameraID); err != nil {
+		return nil, fmt.Errorf("update detection settings: %w", err)
+	}
+
 	// COALESCE: если параметр NULL — оставляем текущее значение.
 	const q = `
-		INSERT INTO detection_settings (camera_id) VALUES ($1)
-		ON CONFLICT (camera_id) DO UPDATE SET
+		UPDATE detection_settings SET
 			enabled        = COALESCE($2, detection_settings.enabled),
 			object_classes = COALESCE($3, detection_settings.object_classes),
 			min_confidence = COALESCE($4, detection_settings.min_confidence),
@@ -176,6 +195,7 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 			face_requires_person = COALESCE($24, detection_settings.face_requires_person),
 			class_thresholds     = COALESCE($25::jsonb, detection_settings.class_thresholds),
 			updated_at     = now()
+		WHERE camera_id = $1
 		RETURNING camera_id, enabled, object_classes, min_confidence, detect_types,
 		          zone, ignore_zones, line, line_direction, save_snapshots, record_mode,
 		          prebuffer_sec, postbuffer_sec, cooldown_sec,
@@ -219,7 +239,7 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 
 	var s domain.DetectionSettings
 	var zoneRaw, ignoreZonesRaw, lineRaw, plateZoneRaw, classThresholdsRaw []byte
-	err := r.db.QueryRow(ctx, q,
+	err = tx.QueryRow(ctx, q,
 		cameraID, req.Enabled, req.ObjectClasses, req.MinConfidence, req.DetectTypes,
 		zoneJSON, lineJSON, req.LineDirection, req.SaveSnapshots, req.RecordMode,
 		req.PrebufferSec, req.PostbufferSec, req.CooldownSec,
@@ -237,6 +257,10 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 		&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw, &s.UpdatedAt,
 	)
 	if err != nil {
+		return nil, fmt.Errorf("update detection settings: %w", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("update detection settings: %w", err)
 	}
 
