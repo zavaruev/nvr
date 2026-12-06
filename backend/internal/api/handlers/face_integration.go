@@ -31,6 +31,9 @@ type FaceAnalyzer interface {
 // не поднимая PostgreSQL.
 type faceSampleRepo interface {
 	GetFace(ctx context.Context, id uuid.UUID) (*domain.KnownFace, error)
+	GetFaceByName(ctx context.Context, name string) (*domain.KnownFace, error)
+	CreateFace(ctx context.Context, f *domain.KnownFace, embedding []float32) error
+	ListFaces(ctx context.Context, withDisabled bool) ([]domain.KnownFace, error)
 	AddFaceSample(ctx context.Context, faceID uuid.UUID, s *domain.FaceSample) error
 	ListFaceSamples(ctx context.Context, faceID uuid.UUID, withEmbedding bool) ([]domain.FaceSample, error)
 	GetFaceSample(ctx context.Context, faceID, id uuid.UUID) (*domain.FaceSample, error)
@@ -276,10 +279,39 @@ func (h *FaceIntegrationHandler) AddSamples(w http.ResponseWriter, r *http.Reque
 		source = "enrollment"
 	}
 
-	existing, err := h.repo.ListFaceSamples(r.Context(), id, true)
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	accepted, rejected, status, errMsg := h.ingestSamples(
+		r.Context(), *face, formFiles(r), source, replace, dryRun)
+	if status != 0 {
+		writeJSON(w, status, map[string]string{"error": errMsg})
 		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"accepted": len(accepted), "rejected": rejected,
+		"samples": accepted, "dry_run": dryRun, "replace": replace,
+	})
+}
+
+// formFiles собирает кадры запроса под обоими именами.
+//
+// Оба имени допустимы: enroll шлёт "files", а однокадровый вызов — "file".
+// Без второго имени запрос выглядит успешным с нулём сэмплов, и оператор
+// видит пустую галерею без ошибки.
+func formFiles(r *http.Request) []*multipart.FileHeader {
+	out := append([]*multipart.FileHeader{}, r.MultipartForm.File["files"]...)
+	return append(out, r.MultipartForm.File["file"]...)
+}
+
+// ingestSamples принимает кадры в датасет человека и возвращает результат.
+//
+// status != 0 означает отказ сервиса (анализатор недоступен, ошибка БД):
+// тогда вызывающий отвечает ошибкой, а не пустым успехом.
+func (h *FaceIntegrationHandler) ingestSamples(ctx context.Context, face domain.KnownFace,
+	files []*multipart.FileHeader, source string, replace, dryRun bool) (
+	[]domain.FaceSample, []map[string]string, int, string) {
+
+	existing, err := h.repo.ListFaceSamples(ctx, face.ID, true)
+	if err != nil {
+		return nil, nil, http.StatusInternalServerError, err.Error()
 	}
 	// replace удаляет старый датасет только после того, как все новые кадры
 	// прошли ворота. Раньше удаление шло первым, и сбой анализатора оставлял
@@ -291,12 +323,7 @@ func (h *FaceIntegrationHandler) AddSamples(w http.ResponseWriter, r *http.Reque
 	stagedScores := make(map[string]float64)
 	var lastEmb []float32
 
-	// Оба имени поля допустимы: enroll шлёт "files", а однокадровый
-	// вызов — "file". Без второго имени запрос выглядит успешным с нулём
-	// сэмплов, и оператор видит пустую галерею без ошибки.
-	formFiles := append([]*multipart.FileHeader{}, r.MultipartForm.File["files"]...)
-	formFiles = append(formFiles, r.MultipartForm.File["file"]...)
-	for _, fh := range formFiles {
+	for _, fh := range files {
 		file, err := fh.Open()
 		if err != nil {
 			rejected = append(rejected, map[string]string{"name": fh.Filename, "reason": "cannot read file"})
@@ -310,14 +337,12 @@ func (h *FaceIntegrationHandler) AddSamples(w http.ResponseWriter, r *http.Reque
 			continue
 		}
 		if h.analyzer == nil {
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "face recognition is not ready"})
-			return
+			return nil, nil, http.StatusServiceUnavailable, "face recognition is not ready"
 		}
-		reply, err := h.analyzer.Analyze(r.Context(), raw.Bytes())
+		reply, err := h.analyzer.Analyze(ctx, raw.Bytes())
 		if err != nil {
 			log.Warn().Err(err).Msg("интеграция лиц: анализатор недоступен при enroll")
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "face recognition is not ready"})
-			return
+			return nil, nil, http.StatusServiceUnavailable, "face recognition is not ready"
 		}
 		if len(reply.Faces) != 1 {
 			rejected = append(rejected, map[string]string{"name": fh.Filename,
@@ -367,7 +392,7 @@ func (h *FaceIntegrationHandler) AddSamples(w http.ResponseWriter, r *http.Reque
 		sampleID := uuid.New()
 		if dryRun {
 			accepted = append(accepted, domain.FaceSample{
-				ID: sampleID, FaceID: id, DetScore: p.DetScore, FaceSize: p.FaceSize,
+				ID: sampleID, FaceID: face.ID, DetScore: p.DetScore, FaceSize: p.FaceSize,
 				BlurScore: p.BlurScore, Brightness: p.Brightness, Source: source,
 			})
 			lastEmb = p.Embedding
@@ -381,13 +406,13 @@ func (h *FaceIntegrationHandler) AddSamples(w http.ResponseWriter, r *http.Reque
 		photoPath := ""
 		thumbPath := ""
 		if h.storage != nil {
-			photoPath, err = h.storage.SaveReferencePhoto(r.Context(), "face_samples", sampleID, raw.Bytes())
+			photoPath, err = h.storage.SaveReferencePhoto(ctx, "face_samples", sampleID, raw.Bytes())
 			if err != nil {
 				rejected = append(rejected, map[string]string{"name": fh.Filename, "reason": "save photo failed"})
 				continue
 			}
 			if crop := cropJPEG(raw.Bytes(), p.Bbox); len(crop) > 0 {
-				thumbPath, _ = h.storage.SaveReferencePhoto(r.Context(), "face_samples_thumbs", sampleID, crop)
+				thumbPath, _ = h.storage.SaveReferencePhoto(ctx, "face_samples_thumbs", sampleID, crop)
 			}
 		}
 		// Путь без файла запрещён: строка в базе должна указывать на кадр,
@@ -397,7 +422,7 @@ func (h *FaceIntegrationHandler) AddSamples(w http.ResponseWriter, r *http.Reque
 			continue
 		}
 		s := domain.FaceSample{
-			ID: sampleID, FaceID: id, Embedding: p.Embedding, PhotoPath: photoPath,
+			ID: sampleID, FaceID: face.ID, Embedding: p.Embedding, PhotoPath: photoPath,
 			ThumbPath: thumbPath, DetScore: p.DetScore, FaceSize: p.FaceSize,
 			BlurScore: p.BlurScore, Brightness: p.Brightness, Source: source,
 		}
@@ -412,15 +437,13 @@ func (h *FaceIntegrationHandler) AddSamples(w http.ResponseWriter, r *http.Reque
 
 	if len(accepted) > 0 && !dryRun {
 		if replace {
-			if _, err := h.repo.DeleteAllFaceSamples(r.Context(), id); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-				return
+			if _, err := h.repo.DeleteAllFaceSamples(ctx, face.ID); err != nil {
+				return nil, nil, http.StatusInternalServerError, err.Error()
 			}
 		}
 		for _, s := range accepted {
-			if err := h.repo.AddFaceSample(r.Context(), id, &s); err != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "save sample failed: " + err.Error()})
-				return
+			if err := h.repo.AddFaceSample(ctx, face.ID, &s); err != nil {
+				return nil, nil, http.StatusInternalServerError, "save sample failed: " + err.Error()
 			}
 			// Кэш обновляется после каждой записи: иначе следующий кадр
 			// того же запроса сравнивается с прежним справочником.
@@ -428,13 +451,103 @@ func (h *FaceIntegrationHandler) AddSamples(w http.ResponseWriter, r *http.Reque
 				h.recognize.InvalidateFaces()
 			}
 		}
-		if err := h.repo.SetRepresentativeEmbedding(r.Context(), id, lastEmb); err != nil {
+		if err := h.repo.SetRepresentativeEmbedding(ctx, face.ID, lastEmb); err != nil {
 			log.Warn().Err(err).Msg("интеграция лиц: не удалось обновить репрезентативный вектор")
 		}
 	}
+	return accepted, rejected, 0, ""
+}
+
+// Health отвечает потребителям, которым нужно знать, кто в справочнике.
+//
+// Формат совместим с прежним API распознавания (known_faces), потому что
+// демон захвата и identity читают именно его, а не наш новый контракт.
+func (h *FaceIntegrationHandler) Health(w http.ResponseWriter, r *http.Request) {
+	faces, err := h.repo.ListFaces(r.Context(), false)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	samples, _ := h.repo.FaceSampleEmbeddings(r.Context())
+	names := make([]string, 0, len(faces))
+	for _, f := range faces {
+		// Человек участвует в распознавании, если у него есть хоть один вектор:
+		// сэмпл датасета или старый репрезентативный.
+		if f.HasEmbedding || len(samples[f.ID.String()]) > 0 {
+			names = append(names, f.Name)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"accepted": len(accepted), "rejected": rejected,
-		"samples": accepted, "dry_run": dryRun, "replace": replace,
+		"status":      "ok",
+		"known_faces": names,
+		"providers":   []string{"insightface:ai.face.analyze"},
+	})
+}
+
+// Enroll принимает кадры по ИМЕНИ человека, как прежний /enroll.
+//
+// Нужен для совместимости: identity присылает имя и файлы, а не UUID.
+// Человек создаётся при первом обращении и переиспользуется потом, иначе
+// повторная запись голоса или фото плодила бы дубли карточек.
+func (h *FaceIntegrationHandler) Enroll(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad multipart"})
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "name is required"})
+		return
+	}
+	replace := strings.EqualFold(r.FormValue("replace"), "true") || r.FormValue("replace") == "1"
+	dryRun := strings.EqualFold(r.FormValue("dry_run"), "true") || r.FormValue("dry_run") == "1"
+
+	face, err := h.repo.GetFaceByName(r.Context(), name)
+	if err != nil {
+		face = &domain.KnownFace{Name: name, Enabled: true}
+		if err := h.repo.CreateFace(r.Context(), face, nil); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
+
+	accepted, rejected, status, errMsg := h.ingestSamples(
+		r.Context(), *face, formFiles(r), "enrollment", replace, dryRun)
+	if status != 0 {
+		writeJSON(w, status, map[string]string{"error": errMsg})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name": face.Name, "face_id": face.ID, "accepted": len(accepted),
+		"rejected": rejected, "samples": accepted, "replace": replace,
+		"dry_run": dryRun,
+	})
+}
+
+// DeleteEnrollment убирает биометрию человека, оставляя карточку.
+//
+// Прежний API удалял запись галереи целиком. Здесь карточка принадлежит NVR
+// (обращение, Telegram, история событий), поэтому удаляются только сэмплы
+// и репрезентативный вектор: человек перестаёт распознаваться, но не исчезает.
+func (h *FaceIntegrationHandler) DeleteEnrollment(w http.ResponseWriter, r *http.Request) {
+	name := chi.URLParam(r, "name")
+	face, err := h.repo.GetFaceByName(r.Context(), name)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "face not found"})
+		return
+	}
+	if _, err := h.repo.DeleteAllFaceSamples(r.Context(), face.ID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := h.repo.SetRepresentativeEmbedding(r.Context(), face.ID, nil); err != nil {
+		log.Warn().Err(err).Msg("интеграция лиц: не удалось очистить репрезентативный вектор")
+	}
+	if h.recognize != nil {
+		h.recognize.InvalidateFaces()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted": true, "name": face.Name, "face_id": face.ID,
 	})
 }
 

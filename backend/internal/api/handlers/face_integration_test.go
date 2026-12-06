@@ -35,12 +35,30 @@ func (s analyzerStub) Analyze(context.Context, []byte) (domain.FaceAnalyzeReply,
 }
 
 type sampleRepoStub struct {
-	face domain.KnownFace
+	face    domain.KnownFace
+	byName  *domain.KnownFace
+	created []*domain.KnownFace
+	cleared []uuid.UUID
 }
 
 func (r *sampleRepoStub) GetFace(context.Context, uuid.UUID) (*domain.KnownFace, error) {
 	f := r.face
 	return &f, nil
+}
+func (r *sampleRepoStub) GetFaceByName(context.Context, string) (*domain.KnownFace, error) {
+	if r.byName == nil {
+		return nil, errors.New("not found")
+	}
+	f := *r.byName
+	return &f, nil
+}
+func (r *sampleRepoStub) CreateFace(_ context.Context, f *domain.KnownFace, _ []float32) error {
+	f.ID = uuid.New()
+	r.created = append(r.created, f)
+	return nil
+}
+func (r *sampleRepoStub) ListFaces(context.Context, bool) ([]domain.KnownFace, error) {
+	return []domain.KnownFace{r.face}, nil
 }
 func (r *sampleRepoStub) AddFaceSample(context.Context, uuid.UUID, *domain.FaceSample) error {
 	return nil
@@ -54,7 +72,8 @@ func (r *sampleRepoStub) GetFaceSample(context.Context, uuid.UUID, uuid.UUID) (*
 func (r *sampleRepoStub) DeleteFaceSample(context.Context, uuid.UUID, uuid.UUID) error {
 	return nil
 }
-func (r *sampleRepoStub) DeleteAllFaceSamples(context.Context, uuid.UUID) ([]domain.FaceSample, error) {
+func (r *sampleRepoStub) DeleteAllFaceSamples(_ context.Context, id uuid.UUID) ([]domain.FaceSample, error) {
+	r.cleared = append(r.cleared, id)
 	return nil, nil
 }
 func (r *sampleRepoStub) FaceSampleEmbeddings(context.Context) (map[string][][]float32, error) {
@@ -172,6 +191,82 @@ func TestRecognizeReturnsTheContractFields(t *testing.T) {
 	}
 	if body["model_ready"] != true {
 		t.Fatalf("model_ready must be true on a normal empty result: %s", w.Body.String())
+	}
+}
+
+func goodReply() domain.FaceAnalyzeReply {
+	return domain.FaceAnalyzeReply{Available: true, Faces: []domain.FaceProbeAnalysis{{
+		Embedding: []float32{1, 0, 0}, Bbox: [4]int{1, 2, 70, 72},
+		DetScore: 0.9, FaceSize: 70, BlurScore: 40, Brightness: 120,
+	}}}
+}
+
+func TestHealthListsPeopleWithBiometrics(t *testing.T) {
+	repo := &sampleRepoStub{face: domain.KnownFace{ID: uuid.New(), Name: "Аня", Enabled: true, HasEmbedding: true}}
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: goodReply()}, nil, nil)
+	r := newRouter("secret", h)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/integration/faces/health", nil)
+	req.Header.Set("X-Integration-Token", "secret")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	body := decodeResponse(w.Body.Bytes())
+	names, _ := body["known_faces"].([]any)
+	if len(names) != 1 || names[0] != "Аня" {
+		t.Fatalf("known_faces must list the person: %s", w.Body.String())
+	}
+}
+
+func TestEnrollCreatesThePersonThenAddsSamples(t *testing.T) {
+	repo := &sampleRepoStub{}
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: goodReply()}, nil, storageStub{})
+	r := newRouter("secret", h)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, filesRequest(t, "/api/v1/integration/faces/enroll",
+		1, map[string]string{"name": "Новый"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	if len(repo.created) != 1 || repo.created[0].Name != "Новый" {
+		t.Fatalf("the person must be created by name: %+v", repo.created)
+	}
+	if decodeResponse(w.Body.Bytes())["accepted"] != float64(1) {
+		t.Fatalf("the frame must be accepted: %s", w.Body.String())
+	}
+}
+
+func TestEnrollReusesAnExistingPerson(t *testing.T) {
+	existing := domain.KnownFace{ID: uuid.New(), Name: "Аня", Enabled: true}
+	repo := &sampleRepoStub{byName: &existing}
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: goodReply()}, nil, storageStub{})
+	r := newRouter("secret", h)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, filesRequest(t, "/api/v1/integration/faces/enroll",
+		1, map[string]string{"name": "аня"}))
+	if w.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	if len(repo.created) != 0 {
+		t.Fatalf("a second card must not be created: %+v", repo.created)
+	}
+}
+
+func TestDeleteEnrollmentClearsBiometricsAndKeepsTheCard(t *testing.T) {
+	existing := domain.KnownFace{ID: uuid.New(), Name: "Аня", Enabled: true}
+	repo := &sampleRepoStub{byName: &existing}
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: goodReply()}, nil, nil)
+	r := newRouter("secret", h)
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/integration/faces/enroll/Аня", nil)
+	req.Header.Set("X-Integration-Token", "secret")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	if len(repo.cleared) != 1 || repo.cleared[0] != existing.ID {
+		t.Fatalf("samples must be cleared for the person: %v", repo.cleared)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -36,6 +37,11 @@ type CameraStatusMonitor struct {
 	// onRestore перерегистрирует потоки камеры в go2rtc. Задан функцией,
 	// чтобы монитор не зависел от сервиса камер напрямую.
 	onRestore func(cam domain.Camera) error
+	// extraStreams — имена чужих потоков в том же go2rtc (алиасы комнат
+	// голосового шлюза), которые нельзя удалять как сиротские. Без них
+	// монитор стирал алиасы каждые 15 секунд, и после каждого рестарта
+	// go2rtc весь дом оставался без звука (замерено 06.12.2026).
+	extraStreams map[string]bool
 }
 
 // WithRestore подключает восстановление пропавших путей камер.
@@ -49,13 +55,20 @@ func NewCameraStatusMonitor(repo *postgres.CameraRepo, mediaAPI string) *CameraS
 	if mediaAPI == "" {
 		mediaAPI = "http://localhost:1984"
 	}
+	extra := make(map[string]bool)
+	for _, name := range strings.Split(os.Getenv("NVR_EXTRA_STREAMS"), ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			extra[name] = true
+		}
+	}
 	return &CameraStatusMonitor{
-		repo:      repo,
-		mediaAPI:  mediaAPI,
-		client:    &http.Client{Timeout: 5 * time.Second},
-		interval:  15 * time.Second,
-		wasOnline: make(map[string]bool),
-		pruning:   make(map[string]bool),
+		repo:         repo,
+		mediaAPI:     mediaAPI,
+		client:       &http.Client{Timeout: 5 * time.Second},
+		interval:     15 * time.Second,
+		wasOnline:    make(map[string]bool),
+		pruning:      make(map[string]bool),
+		extraStreams: extra,
 	}
 }
 
@@ -181,7 +194,7 @@ func (m *CameraStatusMonitor) restoreMissingPaths(ctx context.Context, cameras [
 // (например, он ещё активен как publisher).
 func (m *CameraStatusMonitor) pruneOrphanPaths(ctx context.Context, paths map[string]bool, expected map[string]bool) {
 	for name := range paths {
-		if expected[name] || m.pruning[name] {
+		if expected[name] || m.pruning[name] || m.extraStreams[name] {
 			continue
 		}
 		// Пути звука (<uuid>_audio) создаёт сервис аудио, и они не относятся

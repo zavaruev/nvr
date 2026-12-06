@@ -63,6 +63,31 @@ func (r *RecognitionRepo) ListFaces(ctx context.Context, withDisabled bool) ([]d
 	return out, rows.Err()
 }
 
+// GetFaceByName ищет человека по имени без учёта регистра.
+//
+// Нужен совместимому /enroll: внешние сервисы присылают имя, а не UUID,
+// и повторный enroll того же человека не должен заводить вторую карточку.
+func (r *RecognitionRepo) GetFaceByName(ctx context.Context, name string) (*domain.KnownFace, error) {
+	var f domain.KnownFace
+	err := r.db.QueryRow(ctx, `
+		SELECT id, name, note, COALESCE(photo_path,''), is_blocked, enabled,
+		       COALESCE(honorific,''), COALESCE(telegram_chat_ids,''),
+		       COALESCE(tts_voice,''),
+		       created_at, updated_at, embedding IS NOT NULL
+		FROM known_faces WHERE lower(name) = lower($1)
+		ORDER BY created_at LIMIT 1`, name,
+	).Scan(&f.ID, &f.Name, &f.Note, &f.PhotoPath, &f.IsBlocked, &f.Enabled,
+		&f.Honorific, &f.TelegramChatIDs, &f.TTSVoice,
+		&f.CreatedAt, &f.UpdatedAt, &f.HasEmbedding)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get face by name: %w", err)
+	}
+	return &f, nil
+}
+
 // GetFace возвращает одну запись справочника лиц.
 func (r *RecognitionRepo) GetFace(ctx context.Context, id uuid.UUID) (*domain.KnownFace, error) {
 	var f domain.KnownFace

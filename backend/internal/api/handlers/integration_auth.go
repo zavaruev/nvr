@@ -57,6 +57,11 @@ func IntegrationTokenFromEnv() string {
 func IntegrationFacesRouter(token string, h *FaceIntegrationHandler) func(chi.Router) {
 	return func(r chi.Router) {
 		r.Use(IntegrationAuth(token))
+		// Совместимые с прежним API распознавания пути: их вызывают демон
+		// захвата (health) и identity (enroll/delete), не меняя своего кода.
+		r.Get("/health", h.Health)
+		r.Post("/enroll", h.Enroll)
+		r.Delete("/enroll/{name}", h.DeleteEnrollment)
 		r.Post("/detect", h.Detect)
 		r.Post("/recognize", h.Recognize)
 		// Префикс уже /faces; повторное /faces давало бы путь

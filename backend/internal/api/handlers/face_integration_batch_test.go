@@ -27,6 +27,12 @@ type batchRepo struct {
 	embeddings map[string][][]float32
 }
 
+func (r *batchRepo) GetFaceByName(context.Context, string) (*domain.KnownFace, error) {
+	f := r.face
+	return &f, nil
+}
+func (r *batchRepo) CreateFace(context.Context, *domain.KnownFace, []float32) error { return nil }
+
 func (r *batchRepo) GetFace(context.Context, uuid.UUID) (*domain.KnownFace, error) {
 	if r.target != nil {
 		f := *r.target
