@@ -32,7 +32,7 @@ from detection_config import (
     bbox_center,
     similar_plate,
 )
-from recognition import FaceRecognizer, PlateRecognizer
+from recognition import FaceRecognizer, PlateRecognizer, face_det_size, face_probe_quality
 from plate_format import PlateFormat
 from plate_zone import has_plate_zone, zone_box
 from audio_pipeline import AudioPipeline
@@ -579,7 +579,9 @@ async def main():
     # Распознавание лиц и номеров. Модели тяжёлые, поэтому грузятся один раз,
     # но не при старте: пока они грузятся, конвейер уже работает (см.
     # DeferredModel — иначе скачивание весов блокировало всю детекцию).
-    face_holder = DeferredModel(lambda: FaceRecognizer(device=faces_device)) if enable_faces else None
+    face_holder = DeferredModel(
+        lambda: FaceRecognizer(device=faces_device, det_size=face_det_size())
+    ) if enable_faces else None
     plate_holder = DeferredModel(lambda: PlateRecognizer(region=plate_region, device=plates_device)) if enable_plates else None
 
     # CLIP для поиска по архиву «по смыслу»: кадр события и текстовый
@@ -771,6 +773,70 @@ async def main():
 
     await nc.subscribe("ai.face.embed", cb=handle_face_embed)
     logger.info("Subscribed to ai.face.embed")
+
+    async def handle_face_analyze(msg):
+        """Анализ присланного кадра: все лица с качеством и векторами.
+
+        Отличаем «лица нет» от «модель не готова»: первый случай — пустой
+        список при available=true, второй — отдельный ответ с error.
+        Слияние превращает сбой модели в тихую пустую комнату, которую
+        вызывающий сервис не может отличить от отсутствия человека.
+        """
+        recognizer = face_holder.get() if face_holder is not None else None
+        if recognizer is None or not getattr(recognizer, "available", False):
+            await msg.respond(json.dumps({
+                "available": False, "faces": [],
+                "error": "face recognition is not ready",
+            }).encode())
+            return
+
+        try:
+            payload = json.loads(msg.data.decode("utf-8"))
+            raw = base64.b64decode(payload.get("image") or "")
+        except Exception:
+            await msg.respond(json.dumps({
+                "available": True, "faces": [], "error": "bad request",
+            }).encode())
+            return
+        if not raw:
+            await msg.respond(json.dumps({
+                "available": True, "faces": [], "error": "empty image",
+            }).encode())
+            return
+
+        def work():
+            nparr = np.frombuffer(raw, np.uint8).copy()
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            if img is None:
+                return None
+            out = []
+            for probe in recognizer.detect(img):
+                b = probe.bbox
+                x1, y1 = int(b["x"]), int(b["y"])
+                x2, y2 = int(b["x"] + b["w"]), int(b["y"] + b["h"])
+                blur, brightness = face_probe_quality(img, b)
+                out.append({
+                    "embedding": probe.embedding,
+                    "bbox": [x1, y1, x2, y2],
+                    "det_score": probe.det_score,
+                    "face_size": min(int(b["w"]), int(b["h"])),
+                    "blur_score": blur,
+                    "brightness": brightness,
+                })
+            return out
+
+        faces = await asyncio.get_running_loop().run_in_executor(None, work)
+        if faces is None:
+            await msg.respond(json.dumps({
+                "available": True, "faces": [], "error": "bad image",
+            }).encode())
+            return
+        await msg.respond(json.dumps({
+            "available": True, "faces": faces,
+        }).encode())
+
+    await nc.subscribe("ai.face.analyze", cb=handle_face_analyze)
+    logger.info("Subscribed to ai.face.analyze")
 
     # Сколько событий одновременно ждут снимок. Публикатор отдаёт не больше
     # нескольких снимков сразу, поэтому ждущие задачи ограничиваем: иначе

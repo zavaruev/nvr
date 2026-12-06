@@ -151,6 +151,46 @@ class FaceRecognizer:
         return out
 
 
+def face_det_size() -> int:
+    """Размер входа детектора лиц, заданный для этой установки.
+
+    По умолчанию 640 — как у существующей детекции NVR. Но наш прежний
+    API распознавания работал с 1280, и при переезде кадры, которые он
+    видел, могут исчезнуть. Размер вынесен в окружение, чтобы во время
+    параллельной проверки можно было поставить то же значение без правки
+    кода и сравнить результаты на одних и тех же кадрах.
+    """
+    raw = os.getenv("FACE_DET_SIZE", "").strip()
+    if not raw:
+        return 640
+    try:
+        value = int(raw)
+    except ValueError:
+        return 640
+    return value if 320 <= value <= 1920 else 640
+
+
+def face_probe_quality(img: np.ndarray, bbox: dict[str, float]) -> tuple[float, float]:
+    """Оценка качества кадра по лицу: резкость и средняя яркость.
+
+    Пороги приходят из сервиса, который настраивал их на живых кадрах.
+    Здесь только вычисление: если вычисление окажется в другом модуле,
+    пороги и числа начнут расходиться. Блюр — дисперсия Лапласиана по
+    серому изображению, яркость — среднее по тому же вырезу.
+    """
+    if img is None or not bbox:
+        return 0.0, 0.0
+    x, y = int(bbox.get("x", 0)), int(bbox.get("y", 0))
+    w, h = int(bbox.get("w", 0)), int(bbox.get("h", 0))
+    if w <= 0 or h <= 0:
+        return 0.0, 0.0
+    crop = img[max(0, y):max(0, y + h), max(0, x):max(0, x + w)]
+    if crop.size == 0:
+        return 0.0, 0.0
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var()), float(gray.mean())
+
+
 class PlateRecognizer:
     """Распознавание автомобильных номеров.
 

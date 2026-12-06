@@ -96,6 +96,13 @@ type RouterConfig struct {
 	// FaceEmbedder — модель «снимок → вектор лица». Нужна, чтобы назвать
 	// человека задним числом: у старых событий вектор лица не сохранён.
 	FaceEmbedder handlers.FaceEmbedder
+	// FaceAnalyzer — анализ кадра на все лица с качеством. Нужен интеграции
+	// датасета; отделён от JWT-пользователей своим токеном.
+	FaceAnalyzer handlers.FaceAnalyzer
+	// RecognitionSvc — тот же экземпляр, что используют детекции: иначе
+	// invalidation после записи сэмпла обновит чужой кэш, и новые кадры
+	// начнут влиять на распознавание только через 30 секунд.
+	RecognitionSvc *service.RecognitionService
 	// LLM — разбор запроса оператора языковой моделью. nil — словарь.
 	LLM *llm.Client
 	// SavedSearchSvc — сохранённые поиски и уведомления о совпадениях.
@@ -368,6 +375,12 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	if cfg.FaceEmbedder != nil {
 		recogH.WithFaceEmbedder(cfg.FaceEmbedder)
 	}
+	// Интеграция лиц работает на отдельном токене и не зависит от того,
+	// есть ли пользовательский JWT: шлюз и демон захвата — не операторы.
+	faceIntH := handlers.NewFaceIntegrationHandler(
+		postgres.NewRecognitionRepo(cfg.DB), cfg.FaceAnalyzer,
+		cfg.RecognitionSvc, cfg.StorageSvc,
+	)
 
 	settingsRepo := postgres.NewDetectionSettingsRepo(cfg.DB)
 	notifyH := handlers.NewNotificationHandler(
@@ -497,6 +510,10 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		// поэтому вынесены вне JWT-группы.
 		r.Get("/faces/{id}/photo", recogH.FacePhoto)
 		r.Get("/plates/{id}/photo", recogH.PlatePhoto)
+		// Распознавание и датасет для внешних сервисов. Вне JWT-группы,
+		// но за своим токеном: пустой FACE_API_TOKEN закрывает вход.
+		r.Route("/integration/faces", handlers.IntegrationFacesRouter(
+			handlers.IntegrationTokenFromEnv(), faceIntH))
 		// Фотографии владельцев карт и подложки планов помещений — тоже
 		// в теге <img>. Токен приходит в query-параметре, проверку
 		// выполняет обработчик.
@@ -821,9 +838,9 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			r.Post("/plates", recogH.CreatePlate)
 			r.Patch("/plates/{id}", recogH.UpdatePlate)
 			r.Delete("/plates/{id}", recogH.DeletePlate)
-                        // Объединение дублей номеров: тот же автомобиль,
-                        // занесённый дважды с разным написанием
-                        r.Post("/plates/{id}/merge", recogH.MergePlates)
+			// Объединение дублей номеров: тот же автомобиль,
+			// занесённый дважды с разным написанием
+			r.Post("/plates/{id}/merge", recogH.MergePlates)
 
 			// Номера, которые встречались в кадре: из этого
 			// списка владелец и записывается в справочник

@@ -40,12 +40,33 @@ if ! command -v python3 >/dev/null 2>&1; then
     exit 1
 fi
 
+# Пакеты ставятся через тот менеджер, который есть на системе. На Arch
+# apt-get отсутствует, и obsolete-скрипт падал на первой же установке:
+# агент оставался не установленным, а интерфейс честно показывал
+# «сервис управления не отвечает». Названия пакетов тоже различаются.
+install_pkg() {
+    if command -v apt-get >/dev/null 2>&1; then
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@"
+    elif command -v pacman >/dev/null 2>&1; then
+        pacman -S --noconfirm --needed "$@"
+    elif command -v apk >/dev/null 2>&1; then
+        apk add --no-cache "$@"
+    else
+        echo "ОШИБКА: неизвестный менеджер пакетов" >&2
+        exit 1
+    fi
+}
+
+yaml_pkg=python3-yaml
+command -v pacman >/dev/null 2>&1 && yaml_pkg=python-yaml
+command -v apk >/dev/null 2>&1 && yaml_pkg=py3-yaml
+
 # PyYAML нужен агенту для разбора netplan. Проверяем заранее: без него
 # агент запустится, но не сможет прочитать настройки сети.
 if ! python3 -c "import yaml" >/dev/null 2>&1; then
-    echo "Устанавливаю python3-yaml…"
-    apt-get update -qq
-    apt-get install -y -qq python3-yaml
+    echo "Устанавливаю ${yaml_pkg}…"
+    install_pkg "$yaml_pkg"
 fi
 
 # ------------------------------------------------------------------ агент
@@ -69,8 +90,7 @@ install -d -m 0755 /run/nvr-agent
 # systemd-timesyncd умеет только брать время у других.
 if ! command -v chronyd >/dev/null 2>&1; then
     echo "Устанавливаю chrony (сервер времени для камер)…"
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq chrony
+    install_pkg chrony
 else
     echo "chrony уже установлен"
 fi

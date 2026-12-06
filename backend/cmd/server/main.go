@@ -693,6 +693,20 @@ func main() {
 		}
 	}
 
+	// Анализ кадра для датасета лиц: все лица сразу с рамками и качеством.
+	// Отдельный клиент от ai.face.embed — тому нужен один вектор, а здесь
+	// каждый кадр датасета нужно оценить целиком.
+	var faceAnalyzer *natspkg.FaceAnalyzer
+	if cfg.NatsURL != "" {
+		fa, faErr := natspkg.NewFaceAnalyzer(cfg.NatsURL)
+		if faErr != nil {
+			log.Warn().Err(faErr).Msg("датасет лиц недоступен: нет связи с NATS")
+		} else {
+			defer fa.Close()
+			faceAnalyzer = fa
+		}
+	}
+
 	// Смысловые сохранённые поиски сравнивают вектор кадра с вектором
 	// запроса. Модель та же, что считает векторы событий, поэтому
 	// подключаем её здесь, когда она уже создана. nil — поиски остаются
@@ -793,6 +807,8 @@ func main() {
 		// nil допустим: тогда поиск по описанию отвечает «модель недоступна».
 		Embedder:         embedder,
 		FaceEmbedder:     faceEmbedder,
+		FaceAnalyzer:     faceAnalyzer,
+		RecognitionSvc:   recognitionSvc,
 		LLM:              llmClient,
 		SavedSearchSvc:   savedSearchSvc,
 		Go2rtcAPI:        cfg.Go2rtcAPI,

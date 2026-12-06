@@ -45,6 +45,10 @@ type faceEntry struct {
 // RecognitionRepository — доступ к справочникам.
 type RecognitionRepository interface {
 	FaceEmbeddings(ctx context.Context) (map[string][]float32, error)
+	// FaceSampleEmbeddings — все векторы датасета, по одному на кадр.
+	// Максимум по ним устойчивее одного усреднённого вектора: на живых
+	// кадрах усреднение смывает ракурс и освещение.
+	FaceSampleEmbeddings(ctx context.Context) (map[string][][]float32, error)
 	ListFaces(ctx context.Context, withDisabled bool) ([]domain.KnownFace, error)
 	ListPlates(ctx context.Context, withDisabled bool) ([]domain.KnownPlate, error)
 	GetRecognitionSettings(ctx context.Context) (*domain.RecognitionSettings, error)
@@ -147,6 +151,39 @@ type faceMatch struct {
 	similarity float64
 }
 
+// MatchFaceScores возвращает лучшую близость по каждому человеку.
+//
+// Нужно при приёмке сэмпла: кадр, похожий на ДРУГОГО человека, нельзя
+// добавлять в галерею — иначе распознавание начнёт путать людей.
+func (s *RecognitionService) MatchFaceScores(embedding []float32) map[string]float64 {
+	out := make(map[string]float64)
+	targetNorm := vectorNorm(embedding)
+	if targetNorm == 0 {
+		return out
+	}
+	for _, e := range s.loadFaces() {
+		if len(e.embedding) != len(embedding) {
+			continue
+		}
+		sim := cosineSimilarity(embedding, targetNorm, e.embedding, e.norm)
+		if sim > out[e.name] {
+			out[e.name] = sim
+		}
+	}
+	return out
+}
+
+// InvalidateFaces сбрасывает кэш справочника.
+//
+// Без вызова после записи новый сэмпл не участвует в распознавании
+// до истечения 30-секундного TTL — проверка «добавили и сразу спросили»
+// при этом проходит на старых данных и выглядит как рабочая.
+func (s *RecognitionService) InvalidateFaces() {
+	s.mu.Lock()
+	s.facesAt = time.Time{}
+	s.mu.Unlock()
+}
+
 // bestFaceMatch ищет самое похожее лицо в справочнике.
 func (s *RecognitionService) bestFaceMatch(embedding []float32) *faceMatch {
 	entries := s.loadFaces()
@@ -219,20 +256,33 @@ func (s *RecognitionService) refreshFaces() []faceEntry {
 		log.Warn().Err(err).Msg("не удалось загрузить эмбеддинги лиц")
 		embeddings = map[string][]float32{}
 	}
+	samples, err := s.repo.FaceSampleEmbeddings(ctx)
+	if err != nil {
+		log.Warn().Err(err).Msg("не удалось загрузить сэмплы лиц")
+		samples = map[string][][]float32{}
+	}
 
-	entries := make([]faceEntry, 0, len(faces))
+	// Один faceEntry на сэмпл: bestFaceMatch берёт максимум по всем
+	// записям с одинаковым id, что и есть максимум косинуса по датасету.
+	// Старый вектор остаётся запасным для лиц без сэмплов.
+	entries := make([]faceEntry, 0, len(faces)+len(samples))
 	for _, f := range faces {
-		emb := embeddings[f.ID.String()]
-		if len(emb) == 0 {
-			continue // лицо без биометрии в сравнении не участвует
+		vectors := samples[f.ID.String()]
+		if len(vectors) == 0 {
+			vectors = [][]float32{embeddings[f.ID.String()]}
 		}
-		entries = append(entries, faceEntry{
-			id:        f.ID,
-			name:      f.Name,
-			blocked:   f.IsBlocked,
-			embedding: emb,
-			norm:      vectorNorm(emb),
-		})
+		for _, emb := range vectors {
+			if len(emb) == 0 {
+				continue // лицо без биометрии в сравнении не участвует
+			}
+			entries = append(entries, faceEntry{
+				id:        f.ID,
+				name:      f.Name,
+				blocked:   f.IsBlocked,
+				embedding: emb,
+				norm:      vectorNorm(emb),
+			})
+		}
 	}
 
 	s.mu.Lock()

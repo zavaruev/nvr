@@ -70,11 +70,16 @@ func (h *RecognitionHandler) CreateFace(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Поля карточки сохраняются при создании: иначе они молча теряются, и карточка
+	// остаётся неполной до первого PATCH, который может никогда не прийти.
 	face := &domain.KnownFace{
-		Name:      req.Name,
-		Note:      req.Note,
-		IsBlocked: req.IsBlocked,
-		Enabled:   true,
+		Name:            req.Name,
+		Note:            req.Note,
+		IsBlocked:       req.IsBlocked,
+		Enabled:         true,
+		Honorific:       req.Honorific,
+		TelegramChatIDs: req.TelegramChatIDs,
+		TTSVoice:        req.TTSVoice,
 	}
 
 	// Вектор считаем по загруженному снимку: без него лицо попадает

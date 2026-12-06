@@ -443,7 +443,7 @@ type Recording struct {
 	// событию «человек с лицом и номером» объясняется тремя причинами сразу,
 	// а trigger_type хранит только главную — для уведомлений и интеграций.
 	Triggers []EventTrigger `json:"triggers,omitempty"`
-	Metadata map[string]any  `json:"metadata,omitempty"`
+	Metadata map[string]any `json:"metadata,omitempty"`
 }
 
 // User — пользователь системы
@@ -1026,11 +1026,17 @@ type KnownFace struct {
 	Name string    `json:"name"`
 	Note string    `json:"note"`
 	// PhotoPath — эталонный снимок для показа оператору.
-	PhotoPath string    `json:"photo_path,omitempty"`
-	IsBlocked bool      `json:"is_blocked"`
-	Enabled   bool      `json:"enabled"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	PhotoPath string `json:"photo_path,omitempty"`
+	IsBlocked bool   `json:"is_blocked"`
+	Enabled   bool   `json:"enabled"`
+	// Обращение и привязка к чатам — часть карточки человека. Они нужны
+	// голосовому шлюзу, чтобы обращаться к говорящему, и раньше жили
+	// в отдельном сервисе, из-за чего карточка была неполной.
+	Honorific       string    `json:"honorific,omitempty"`
+	TelegramChatIDs string    `json:"telegram_chat_ids,omitempty"`
+	TTSVoice        string    `json:"tts_voice,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 	// PhotoURL заполняется только в ответе API — ссылка на снимок.
 	PhotoURL string `json:"photo_url,omitempty"`
 	// HasEmbedding показывает, участвует ли лицо в распознавании.
@@ -1058,22 +1064,28 @@ type KnownPlate struct {
 // CreateKnownFaceRequest — регистрация нового лица.
 // Embedding заполняет детектор или бэкенд по загруженному снимку.
 type CreateKnownFaceRequest struct {
-	Name      string    `json:"name"`
-	Note      string    `json:"note,omitempty"`
-	IsBlocked bool      `json:"is_blocked,omitempty"`
-	Embedding []float32 `json:"embedding,omitempty"`
+	Name            string    `json:"name"`
+	Note            string    `json:"note,omitempty"`
+	IsBlocked       bool      `json:"is_blocked,omitempty"`
+	Honorific       string    `json:"honorific,omitempty"`
+	TelegramChatIDs string    `json:"telegram_chat_ids,omitempty"`
+	TTSVoice        string    `json:"tts_voice,omitempty"`
+	Embedding       []float32 `json:"embedding,omitempty"`
 	// PhotoBase64 — снимок лица в base64 (без префикса data:image).
 	PhotoBase64 string `json:"photo_base64,omitempty"`
 }
 
 // UpdateKnownFaceRequest — частичное обновление записи справочника лиц.
 type UpdateKnownFaceRequest struct {
-	Name        *string   `json:"name,omitempty"`
-	Note        *string   `json:"note,omitempty"`
-	IsBlocked   *bool     `json:"is_blocked,omitempty"`
-	Enabled     *bool     `json:"enabled,omitempty"`
-	Embedding   []float32 `json:"embedding,omitempty"`
-	PhotoBase64 *string   `json:"photo_base64,omitempty"`
+	Name            *string   `json:"name,omitempty"`
+	Note            *string   `json:"note,omitempty"`
+	IsBlocked       *bool     `json:"is_blocked,omitempty"`
+	Honorific       *string   `json:"honorific,omitempty"`
+	TelegramChatIDs *string   `json:"telegram_chat_ids,omitempty"`
+	TTSVoice        *string   `json:"tts_voice,omitempty"`
+	Enabled         *bool     `json:"enabled,omitempty"`
+	Embedding       []float32 `json:"embedding,omitempty"`
+	PhotoBase64     *string   `json:"photo_base64,omitempty"`
 }
 
 // CreateKnownPlateRequest — добавление номера в справочник.

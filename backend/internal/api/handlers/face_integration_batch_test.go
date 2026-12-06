@@ -1,0 +1,221 @@
+package handlers
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/nvr/backend/internal/domain"
+	"github.com/nvr/backend/internal/service"
+)
+
+// batchRepo stores samples in memory AND implements the service repository,
+// so a write through the handler is visible to MatchFaceScores only after
+// InvalidateFaces is called — exactly the production relationship.
+type batchRepo struct {
+	face       domain.KnownFace
+	target     *domain.KnownFace
+	known      []domain.KnownFace
+	samples    []domain.FaceSample
+	embeddings map[string][][]float32
+}
+
+func (r *batchRepo) GetFace(context.Context, uuid.UUID) (*domain.KnownFace, error) {
+	if r.target != nil {
+		f := *r.target
+		return &f, nil
+	}
+	f := r.face
+	return &f, nil
+}
+func (r *batchRepo) AddFaceSample(_ context.Context, faceID uuid.UUID, s *domain.FaceSample) error {
+	s.ID = uuid.New()
+	s.FaceID = faceID
+	r.samples = append(r.samples, *s)
+	r.embeddings[faceID.String()] = append(r.embeddings[faceID.String()], s.Embedding)
+	return nil
+}
+func (r *batchRepo) ListFaceSamples(context.Context, uuid.UUID, bool) ([]domain.FaceSample, error) {
+	return r.samples, nil
+}
+func (r *batchRepo) GetFaceSample(context.Context, uuid.UUID, uuid.UUID) (*domain.FaceSample, error) {
+	return nil, errors.New("not found")
+}
+func (r *batchRepo) DeleteFaceSample(context.Context, uuid.UUID, uuid.UUID) error { return nil }
+func (r *batchRepo) DeleteAllFaceSamples(context.Context, uuid.UUID) ([]domain.FaceSample, error) {
+	r.samples = nil
+	r.embeddings = map[string][][]float32{}
+	return nil, nil
+}
+func (r *batchRepo) FaceSampleEmbeddings(context.Context) (map[string][][]float32, error) {
+	return r.embeddings, nil
+}
+func (r *batchRepo) SetRepresentativeEmbedding(context.Context, uuid.UUID, []float32) error {
+	return nil
+}
+func (r *batchRepo) EventFaceForSample(context.Context, uuid.UUID) ([]float32, string, error) {
+	return nil, "", errors.New("not found")
+}
+func (r *batchRepo) FaceEmbeddings(context.Context) (map[string][]float32, error) { return nil, nil }
+func (r *batchRepo) ListFaces(context.Context, bool) ([]domain.KnownFace, error) {
+	if len(r.known) > 0 {
+		return r.known, nil
+	}
+	return []domain.KnownFace{r.face}, nil
+}
+func (r *batchRepo) ListPlates(context.Context, bool) ([]domain.KnownPlate, error) { return nil, nil }
+func (r *batchRepo) GetRecognitionSettings(context.Context) (*domain.RecognitionSettings, error) {
+	return &domain.RecognitionSettings{Faces: domain.FaceRecognitionSettings{Enabled: true, Threshold: 0.35}}, nil
+}
+
+type storageStub struct{}
+
+func (storageStub) SaveReferencePhoto(_ context.Context, _ string, id uuid.UUID, _ []byte) (string, error) {
+	return "local:/tmp/" + id.String() + ".jpg", nil
+}
+func (storageStub) ReadStoredFile(context.Context, string) ([]byte, int64, error) {
+	return nil, 0, errors.New("not found")
+}
+
+func filesRequest(t *testing.T, target string, count int, fields map[string]string) *http.Request {
+	t.Helper()
+	body := new(bytes.Buffer)
+	w := multipart.NewWriter(body)
+	for k, v := range fields {
+		_ = w.WriteField(k, v)
+	}
+	for i := 0; i < count; i++ {
+		part, err := w.CreateFormFile("files", "frame"+string(rune('a'+i))+".jpg")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write([]byte("jpeg-bytes"))
+	}
+	_ = w.Close()
+	req := httptest.NewRequest(http.MethodPost, target, body)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	req.Header.Set("X-Integration-Token", "secret")
+	return req
+}
+
+func newBatchRouter(h *FaceIntegrationHandler) http.Handler {
+	r := chi.NewRouter()
+	r.Route("/api/v1/integration/faces", IntegrationFacesRouter("secret", h))
+	return r
+}
+
+func TestReplaceDoesNotEraseTheGalleryWhenTheAnalyzerFails(t *testing.T) {
+	id := uuid.New()
+	repo := &batchRepo{
+		face:       domain.KnownFace{ID: id, Name: "Аня", Enabled: true},
+		samples:    []domain.FaceSample{{ID: uuid.New(), FaceID: id, PhotoPath: "local:/old.jpg"}},
+		embeddings: map[string][][]float32{id.String(): {{1, 0, 0}}},
+	}
+	h := NewFaceIntegrationHandler(repo, analyzerStub{err: errors.New("no nats")}, nil, nil)
+	r := newBatchRouter(h)
+	target := "/api/v1/integration/faces/" + id.String() + "/samples?replace=true"
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, filesRequest(t, target, 1, nil))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	if len(repo.samples) != 1 {
+		t.Fatalf("replace must not delete before validation, gallery now has %d samples", len(repo.samples))
+	}
+}
+
+func TestADuplicateInTheSameBatchIsRejectedAfterTheFirstWrite(t *testing.T) {
+	id := uuid.New()
+	repo := &batchRepo{
+		face:       domain.KnownFace{ID: id, Name: "Аня", Enabled: true},
+		embeddings: map[string][][]float32{},
+	}
+	svc := service.NewRecognitionService(repo)
+	reply := domain.FaceAnalyzeReply{Available: true, Faces: []domain.FaceProbeAnalysis{{
+		Embedding: []float32{1, 0, 0}, Bbox: [4]int{1, 2, 70, 72},
+		DetScore: 0.9, FaceSize: 70, BlurScore: 40, Brightness: 120,
+	}}}
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: reply}, svc, storageStub{})
+	r := newBatchRouter(h)
+	target := "/api/v1/integration/faces/" + id.String() + "/samples"
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, filesRequest(t, target, 2, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	body := decodeResponse(w.Body.Bytes())
+	if body["accepted"] != float64(1) {
+		t.Fatalf("the second identical frame must be refused: %s", w.Body.String())
+	}
+	if len(repo.samples) != 1 {
+		t.Fatalf("expected one stored sample, got %d", len(repo.samples))
+	}
+}
+
+func TestAnotherPersonsFaceIsRefusedAtTheMeasuredLimit(t *testing.T) {
+	id := uuid.New()
+	otherID := uuid.New()
+	targetFace := domain.KnownFace{ID: id, Name: "Аня", Enabled: true}
+	repo := &batchRepo{
+		face:   targetFace,
+		target: &targetFace,
+		known: []domain.KnownFace{targetFace,
+			{ID: otherID, Name: "Другой", Enabled: true}},
+		embeddings: map[string][][]float32{
+			id.String():      {{1, 0, 0}},
+			otherID.String(): {{0, 1, 0}},
+		},
+	}
+	svc := service.NewRecognitionService(repo)
+	svc.InvalidateFaces()
+	// Анализатор вернул вектор ДРУГОГО человека при попытке записать Аню.
+	reply := domain.FaceAnalyzeReply{Available: true, Faces: []domain.FaceProbeAnalysis{{
+		Embedding: []float32{0, 1, 0}, Bbox: [4]int{1, 2, 70, 72},
+		DetScore: 0.9, FaceSize: 70, BlurScore: 40, Brightness: 120,
+	}}}
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: reply}, svc, nil)
+	r := newBatchRouter(h)
+	target := "/api/v1/integration/faces/" + id.String() + "/samples"
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, filesRequest(t, target, 1, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	body := decodeResponse(w.Body.Bytes())
+	if body["accepted"] != float64(0) {
+		t.Fatalf("a face closer to another person must not be enrolled: %s", w.Body.String())
+	}
+	rejected, _ := body["rejected"].([]any)
+	if len(rejected) == 0 || !strings.Contains(rejected[0].(map[string]any)["reason"].(string), "another person") {
+		t.Fatalf("the reason must name the other person: %s", w.Body.String())
+	}
+}
+
+func TestEmptyFaceListIsAHealthyAnswer(t *testing.T) {
+	h := NewFaceIntegrationHandler(&sampleRepoStub{},
+		analyzerStub{reply: domain.FaceAnalyzeReply{Available: true, Faces: []domain.FaceProbeAnalysis{}}},
+		service.NewRecognitionService(recogRepoStub{}), nil)
+	r := newBatchRouter(h)
+	req := multipartRequest(t, "/api/v1/integration/faces/recognize", nil)
+	req.Header.Set("X-Integration-Token", "secret")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("empty frame must be 200, got %d: %s", w.Code, w.Body.String())
+	}
+	body := decodeResponse(w.Body.Bytes())
+	if body["model_ready"] != true {
+		t.Fatalf("model_ready must be true: %s", w.Body.String())
+	}
+	faces, _ := body["faces"].([]any)
+	if len(faces) != 0 {
+		t.Fatalf("expected no faces: %s", w.Body.String())
+	}
+}
