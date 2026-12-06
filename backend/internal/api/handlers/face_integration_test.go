@@ -232,8 +232,18 @@ func TestEnrollCreatesThePersonThenAddsSamples(t *testing.T) {
 	if len(repo.created) != 1 || repo.created[0].Name != "Новый" {
 		t.Fatalf("the person must be created by name: %+v", repo.created)
 	}
-	if decodeResponse(w.Body.Bytes())["accepted"] != float64(1) {
-		t.Fatalf("the frame must be accepted: %s", w.Body.String())
+	// Формат совместим с прежним API, который читает identity:
+	// accepted — СПИСОК объектов с именем файла, samples — ЧИСЛО.
+	body := decodeResponse(w.Body.Bytes())
+	acc, ok := body["accepted"].([]any)
+	if !ok || len(acc) != 1 {
+		t.Fatalf("accepted must be a list of one entry: %s", w.Body.String())
+	}
+	if file := acc[0].(map[string]any)["file"]; file != "framea.jpg" {
+		t.Fatalf("accepted entry must carry the uploaded file name, got %v", file)
+	}
+	if _, ok := body["samples"].(float64); !ok {
+		t.Fatalf("samples must be a number, not a list: %s", w.Body.String())
 	}
 }
 
@@ -288,7 +298,7 @@ func TestQualityGateRejectsABlurryFrame(t *testing.T) {
 		t.Fatalf("got %d: %s", w.Code, w.Body.String())
 	}
 	body := decodeResponse(w.Body.Bytes())
-	if body["accepted"] != float64(0) {
+	if acc, _ := body["accepted"].([]any); len(acc) != 0 {
 		t.Fatalf("a blurry frame must not be accepted: %s", w.Body.String())
 	}
 	rejected, _ := body["rejected"].([]any)

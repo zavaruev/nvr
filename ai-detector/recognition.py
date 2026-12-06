@@ -118,8 +118,14 @@ class FaceRecognizer:
                 used.update(session.get_providers())
         return sorted(used)
 
-    def detect(self, img: np.ndarray) -> list[FaceProbe]:
-        """Находит лица на кадре и считает эмбеддинги."""
+    def detect(self, img: np.ndarray, strict: bool = False) -> list[FaceProbe]:
+        """Находит лица на кадре и считает эмбеддинги.
+
+        strict=True пробрасывает сбой модели вызывающему. Нужен там, где
+        пустой список означает решение («в кадре никого»): в обычном цикле
+        кадров сбой лучше проглотить, а в запросе датасета он должен стать
+        ошибкой, иначе сломанная модель навсегда запишется как пустая комната.
+        """
         if not self.available or img is None:
             return []
 
@@ -133,6 +139,8 @@ class FaceRecognizer:
                 faces = self.app.get(img)
             except Exception as e:
                 logger.debug(f"сбой детекции лиц: {e}")
+                if strict:
+                    raise
                 return []
 
         out: list[FaceProbe] = []

@@ -809,8 +809,14 @@ async def main():
             img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
             if img is None:
                 return None
+            # strict: сбой модели обязан стать ошибкой, а не пустым списком
+            # лиц. Иначе вызывающий сервис запишет «никого нет» навсегда.
+            try:
+                probes = recognizer.detect(img, strict=True)
+            except Exception as e:
+                return {"error": f"face inference failed: {e}"}
             out = []
-            for probe in recognizer.detect(img):
+            for probe in probes:
                 b = probe.bbox
                 x1, y1 = int(b["x"]), int(b["y"])
                 x2, y2 = int(b["x"] + b["w"]), int(b["y"] + b["h"])
@@ -826,6 +832,11 @@ async def main():
             return out
 
         faces = await asyncio.get_running_loop().run_in_executor(None, work)
+        if isinstance(faces, dict):
+            await msg.respond(json.dumps({
+                "available": True, "faces": [], "error": faces["error"],
+            }).encode())
+            return
         if faces is None:
             await msg.respond(json.dumps({
                 "available": True, "faces": [], "error": "bad image",

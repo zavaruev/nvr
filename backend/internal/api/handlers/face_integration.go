@@ -143,6 +143,13 @@ func (h *FaceIntegrationHandler) analyzeFrame(w http.ResponseWriter, r *http.Req
 			"error": "face recognition is not ready"})
 		return domain.FaceAnalyzeReply{}, false
 	}
+	// Ответ может прийти без ошибки, но с available=false: тогда это тот же
+	// сбой модели, и отдавать 200 с пустым списком нельзя.
+	if !reply.Available {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "face recognition is not ready"})
+		return domain.FaceAnalyzeReply{}, false
+	}
 	return reply, true
 }
 
@@ -285,10 +292,60 @@ func (h *FaceIntegrationHandler) AddSamples(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, status, map[string]string{"error": errMsg})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"accepted": len(accepted), "rejected": rejected,
-		"samples": accepted, "dry_run": dryRun, "replace": replace,
-	})
+	writeJSON(w, http.StatusOK, h.samplesResponse(*face, accepted, rejected, replace, dryRun))
+}
+
+// acceptedSample — принятый кадр в ответе.
+//
+// Поля повторяют прежний API распознавания: identity читает у принятых
+// записей имя файла ("file") и общий счётчик ("samples"). Вектор сюда НЕ
+// попадает: это биометрия, и ей незачем возвращаться по сети в открытом виде.
+type acceptedSample struct {
+	File       string  `json:"file"`
+	SampleID   string  `json:"sample_id"`
+	DetScore   float64 `json:"det_score"`
+	FaceSize   int     `json:"face_size"`
+	BlurScore  float64 `json:"blur_score"`
+	Brightness float64 `json:"brightness"`
+}
+
+// samplesResponse собирает ответ в формате, совместимом с прежним API:
+// "accepted" — список объектов (не число!), "samples" — итоговый размер
+// галереи (не список). Перепутать их означает TypeError у identity.
+func (h *FaceIntegrationHandler) samplesResponse(face domain.KnownFace,
+	accepted []domain.FaceSample, rejected []map[string]string, replace, dryRun bool) map[string]any {
+
+	out := make([]acceptedSample, 0, len(accepted))
+	for _, s := range accepted {
+		out = append(out, acceptedSample{
+			File: s.File, SampleID: s.ID.String(), DetScore: s.DetScore,
+			FaceSize: s.FaceSize, BlurScore: s.BlurScore, Brightness: s.Brightness,
+		})
+	}
+
+	total := len(accepted)
+	if replace && !dryRun {
+		total = len(accepted)
+	} else {
+		if existing, err := h.repo.ListFaceSamples(context.Background(), face.ID, false); err == nil {
+			total = len(existing) + len(accepted)
+		}
+	}
+	action := "appended"
+	switch {
+	case dryRun:
+		action = "dry-run"
+	case replace:
+		action = "replaced"
+	case len(accepted) == 0:
+		action = "duplicate"
+	}
+	return map[string]any{
+		"name": face.Name, "face_id": face.ID, "action": action,
+		"accepted": out, "samples": total,
+		"rejected": rejected, "max_samples_per_person": h.maxSamples,
+		"dry_run": dryRun, "replace": replace,
+	}
 }
 
 // formFiles собирает кадры запроса под обоими именами.
@@ -316,10 +373,20 @@ func (h *FaceIntegrationHandler) ingestSamples(ctx context.Context, face domain.
 	// replace удаляет старый датасет только после того, как все новые кадры
 	// прошли ворота. Раньше удаление шло первым, и сбой анализатора оставлял
 	// человека без галереи — хуже, чем оставить прежнюю.
+	//
+	// Лимит считается без удаляемых кадров: иначе полная галерея навсегда
+	// отказывала бы в replace, и пересобрать её было бы невозможно.
+	used := len(existing)
+	if replace {
+		used = 0
+	}
 	accepted := make([]domain.FaceSample, 0)
+	acceptedVecs := make([][]float32, 0)
 	rejected := make([]map[string]string, 0)
 	// Внутри одного запроса кэш ещё не видит принятые кадры. Держим их
 	// близость локально, иначе два одинаковых файла оба пройдут dedup.
+	// Сравниваем только с ПРЕДЫДУЩИМИ кадрами: кадр с самим собой даёт
+	// косинус 1.0 и отбрасывал бы любой следующий как дубликат.
 	stagedScores := make(map[string]float64)
 	var lastEmb []float32
 
@@ -360,6 +427,13 @@ func (h *FaceIntegrationHandler) ingestSamples(ctx context.Context, face domain.
 					strconv.FormatFloat(h.brightMax, 'f', 0, 64)})
 			continue
 		}
+		// Сравниваем с уже принятыми В ЭТОМ запросе ДО проверки дубля:
+		// кэш сервиса их ещё не видит (в базу они пишутся в конце).
+		for _, v := range acceptedVecs {
+			if sim := cosineSim(p.Embedding, v); sim > stagedScores[face.Name] {
+				stagedScores[face.Name] = sim
+			}
+		}
 		scores := map[string]float64{}
 		if h.recognize != nil {
 			scores = h.recognize.MatchFaceScores(p.Embedding)
@@ -384,7 +458,7 @@ func (h *FaceIntegrationHandler) ingestSamples(ctx context.Context, face domain.
 			rejected = append(rejected, map[string]string{"name": fh.Filename, "reason": "duplicate sample"})
 			continue
 		}
-		if len(existing)+len(accepted) >= h.maxSamples {
+		if used+len(accepted) >= h.maxSamples {
 			rejected = append(rejected, map[string]string{"name": fh.Filename, "reason": "sample cap reached"})
 			continue
 		}
@@ -394,13 +468,10 @@ func (h *FaceIntegrationHandler) ingestSamples(ctx context.Context, face domain.
 			accepted = append(accepted, domain.FaceSample{
 				ID: sampleID, FaceID: face.ID, DetScore: p.DetScore, FaceSize: p.FaceSize,
 				BlurScore: p.BlurScore, Brightness: p.Brightness, Source: source,
+				File: fh.Filename,
 			})
+			acceptedVecs = append(acceptedVecs, p.Embedding)
 			lastEmb = p.Embedding
-			for _, s := range accepted {
-				if sim := cosineSim(p.Embedding, s.Embedding); sim > stagedScores[face.Name] {
-					stagedScores[face.Name] = sim
-				}
-			}
 			continue
 		}
 		photoPath := ""
@@ -421,18 +492,14 @@ func (h *FaceIntegrationHandler) ingestSamples(ctx context.Context, face domain.
 			rejected = append(rejected, map[string]string{"name": fh.Filename, "reason": "storage unavailable"})
 			continue
 		}
-		s := domain.FaceSample{
+		accepted = append(accepted, domain.FaceSample{
 			ID: sampleID, FaceID: face.ID, Embedding: p.Embedding, PhotoPath: photoPath,
 			ThumbPath: thumbPath, DetScore: p.DetScore, FaceSize: p.FaceSize,
 			BlurScore: p.BlurScore, Brightness: p.Brightness, Source: source,
-		}
-		accepted = append(accepted, s)
+			File: fh.Filename,
+		})
+		acceptedVecs = append(acceptedVecs, p.Embedding)
 		lastEmb = p.Embedding
-		for _, staged := range accepted {
-			if sim := cosineSim(p.Embedding, staged.Embedding); sim > stagedScores[face.Name] {
-				stagedScores[face.Name] = sim
-			}
-		}
 	}
 
 	if len(accepted) > 0 && !dryRun {
@@ -468,7 +535,13 @@ func (h *FaceIntegrationHandler) Health(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	samples, _ := h.repo.FaceSampleEmbeddings(r.Context())
+	samples, err := h.repo.FaceSampleEmbeddings(r.Context())
+	if err != nil {
+		// Молча ответить «никого нет» нельзя: identity показала бы, что люди
+		// не зарегистрированы, хотя справочник просто не прочитался.
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	names := make([]string, 0, len(faces))
 	for _, f := range faces {
 		// Человек участвует в распознавании, если у него есть хоть один вектор:
@@ -517,11 +590,7 @@ func (h *FaceIntegrationHandler) Enroll(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, status, map[string]string{"error": errMsg})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"name": face.Name, "face_id": face.ID, "accepted": len(accepted),
-		"rejected": rejected, "samples": accepted, "replace": replace,
-		"dry_run": dryRun,
-	})
+	writeJSON(w, http.StatusOK, h.samplesResponse(*face, accepted, rejected, replace, dryRun))
 }
 
 // DeleteEnrollment убирает биометрию человека, оставляя карточку.
@@ -568,8 +637,14 @@ func (h *FaceIntegrationHandler) DeleteSample(w http.ResponseWriter, r *http.Req
 		return
 	}
 	remaining, err := h.repo.ListFaceSamples(r.Context(), faceID, true)
-	if err == nil && len(remaining) > 0 {
-		_ = h.repo.SetRepresentativeEmbedding(r.Context(), faceID, remaining[0].Embedding)
+	if err == nil {
+		// Удалили последний кадр — вектор тоже очищается: иначе человек
+		// продолжает узнаваться по кадру, которого больше нет.
+		var emb []float32
+		if len(remaining) > 0 {
+			emb = remaining[0].Embedding
+		}
+		_ = h.repo.SetRepresentativeEmbedding(r.Context(), faceID, emb)
 	}
 	if h.recognize != nil {
 		h.recognize.InvalidateFaces()
@@ -651,7 +726,9 @@ func (h *FaceIntegrationHandler) AddSampleFromEvent(w http.ResponseWriter, r *ht
 		return
 	}
 	for _, s := range samples {
-		if len(s.Embedding) == len(emb) && dotProduct(s.Embedding, emb) >= h.dedupCos {
+		// Косинус, как и везде: сырое скалярное произведение совпадает с ним
+		// только для единичных векторов, а вектор из карточки может быть любой.
+		if len(s.Embedding) == len(emb) && cosineSim(s.Embedding, emb) >= h.dedupCos {
 			writeJSON(w, http.StatusOK, map[string]any{"accepted": 0, "reason": "duplicate sample"})
 			return
 		}

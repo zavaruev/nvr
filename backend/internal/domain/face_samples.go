@@ -12,9 +12,11 @@ import (
 // распознаётся плохо» нужно видеть, на каком кадре оно было обучено,
 // а не только сам вектор.
 type FaceSample struct {
-	ID         uuid.UUID `json:"id"`
-	FaceID     uuid.UUID `json:"face_id"`
-	Embedding  []float32 `json:"embedding,omitempty"`
+	ID     uuid.UUID `json:"id"`
+	FaceID uuid.UUID `json:"face_id"`
+	// Embedding никогда не отдаётся по HTTP: это биометрия, и ответам API
+	// она не нужна. В базе хранится как обычно.
+	Embedding  []float32 `json:"-"`
 	PhotoPath  string    `json:"photo_path"`
 	ThumbPath  string    `json:"thumb_path,omitempty"`
 	DetScore   float64   `json:"det_score"`
@@ -23,6 +25,9 @@ type FaceSample struct {
 	Brightness float64   `json:"brightness"`
 	Source     string    `json:"source,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
+	// File — имя загруженного файла. Только для ответа: в базе такой колонки
+	// нет, и прежний API возвращал именно имя файла у принятых кадров.
+	File string `json:"file,omitempty"`
 }
 
 // FaceProbeAnalysis — лицо, найденное детектором по присланному кадру.

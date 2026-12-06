@@ -12,6 +12,27 @@ import numpy as np
 from recognition import face_det_size, face_probe_quality
 
 
+class _Boom:
+    def get(self, img):
+        raise RuntimeError("onnx failed")
+
+
+class StrictDetectTest(unittest.TestCase):
+    def test_a_model_failure_is_raised_only_in_strict_mode(self):
+        import threading
+
+        from recognition import FaceRecognizer
+
+        fr = FaceRecognizer.__new__(FaceRecognizer)
+        fr.available = True
+        fr._lock = threading.Lock()
+        fr.app = _Boom()
+        img = np.zeros((100, 100, 3), dtype=np.uint8)
+        self.assertEqual(fr.detect(img), [])
+        with self.assertRaises(RuntimeError):
+            fr.detect(img, strict=True)
+
+
 class FaceDetSizeTest(unittest.TestCase):
     def test_default_matches_the_existing_nvr_detector(self):
         old = os.environ.pop("FACE_DET_SIZE", None)

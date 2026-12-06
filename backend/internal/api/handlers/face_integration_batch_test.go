@@ -117,6 +117,84 @@ func newBatchRouter(h *FaceIntegrationHandler) http.Handler {
 	return r
 }
 
+// seqAnalyzer отдаёт ответы по очереди: разные кадры одного запроса должны
+// получать разные векторы, иначе тест не отличит дедуп от «всё одинаково».
+type seqAnalyzer struct {
+	replies []domain.FaceAnalyzeReply
+	i       int
+}
+
+func (s *seqAnalyzer) Analyze(context.Context, []byte) (domain.FaceAnalyzeReply, error) {
+	r := s.replies[s.i]
+	if s.i < len(s.replies)-1 {
+		s.i++
+	}
+	return r, nil
+}
+
+func probeReply(emb ...float32) domain.FaceAnalyzeReply {
+	return domain.FaceAnalyzeReply{Available: true, Faces: []domain.FaceProbeAnalysis{{
+		Embedding: emb, Bbox: [4]int{1, 2, 70, 72},
+		DetScore: 0.9, FaceSize: 70, BlurScore: 40, Brightness: 120,
+	}}}
+}
+
+// Два РАЗНЫХ кадра одного запроса должны оба попасть в датасет. Раньше
+// второй отбрасывался как дубликат: после приёма первого сравнение шло
+// и с ним самим (косинус 1.0 >= 0.98).
+func TestTwoDistinctFramesInOneBatchAreBothAccepted(t *testing.T) {
+	id := uuid.New()
+	repo := &batchRepo{
+		face:       domain.KnownFace{ID: id, Name: "Аня", Enabled: true},
+		embeddings: map[string][][]float32{},
+	}
+	analyzer := &seqAnalyzer{replies: []domain.FaceAnalyzeReply{
+		probeReply(1, 0, 0), probeReply(0, 1, 0),
+	}}
+	h := NewFaceIntegrationHandler(repo, analyzer, nil, storageStub{})
+	r := newBatchRouter(h)
+	target := "/api/v1/integration/faces/" + id.String() + "/samples"
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, filesRequest(t, target, 2, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	body := decodeResponse(w.Body.Bytes())
+	if acc, _ := body["accepted"].([]any); len(acc) != 2 {
+		t.Fatalf("both distinct frames must be accepted: %s", w.Body.String())
+	}
+	if len(repo.samples) != 2 {
+		t.Fatalf("expected two stored samples, got %d", len(repo.samples))
+	}
+}
+
+// Полная галерея не должна навсегда блокировать replace: лимит считается
+// без кадров, которые replace всё равно удалит.
+func TestReplaceCanRebuildAFullGallery(t *testing.T) {
+	t.Setenv("FACE_MAX_SAMPLES", "2")
+	id := uuid.New()
+	repo := &batchRepo{
+		face: domain.KnownFace{ID: id, Name: "Аня", Enabled: true},
+		samples: []domain.FaceSample{
+			{ID: uuid.New(), FaceID: id, Embedding: []float32{1, 0, 0}},
+			{ID: uuid.New(), FaceID: id, Embedding: []float32{0, 1, 0}},
+		},
+		embeddings: map[string][][]float32{},
+	}
+	h := NewFaceIntegrationHandler(repo, analyzerStub{reply: probeReply(0, 0, 1)}, nil, storageStub{})
+	r := newBatchRouter(h)
+	target := "/api/v1/integration/faces/" + id.String() + "/samples?replace=true"
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, filesRequest(t, target, 1, nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	body := decodeResponse(w.Body.Bytes())
+	if acc, _ := body["accepted"].([]any); len(acc) != 1 {
+		t.Fatalf("a full gallery must still be replaceable: %s", w.Body.String())
+	}
+}
+
 func TestReplaceDoesNotEraseTheGalleryWhenTheAnalyzerFails(t *testing.T) {
 	id := uuid.New()
 	repo := &batchRepo{
@@ -157,7 +235,7 @@ func TestADuplicateInTheSameBatchIsRejectedAfterTheFirstWrite(t *testing.T) {
 		t.Fatalf("got %d: %s", w.Code, w.Body.String())
 	}
 	body := decodeResponse(w.Body.Bytes())
-	if body["accepted"] != float64(1) {
+	if acc, _ := body["accepted"].([]any); len(acc) != 1 {
 		t.Fatalf("the second identical frame must be refused: %s", w.Body.String())
 	}
 	if len(repo.samples) != 1 {
@@ -195,12 +273,28 @@ func TestAnotherPersonsFaceIsRefusedAtTheMeasuredLimit(t *testing.T) {
 		t.Fatalf("got %d: %s", w.Code, w.Body.String())
 	}
 	body := decodeResponse(w.Body.Bytes())
-	if body["accepted"] != float64(0) {
+	if acc, _ := body["accepted"].([]any); len(acc) != 0 {
 		t.Fatalf("a face closer to another person must not be enrolled: %s", w.Body.String())
 	}
 	rejected, _ := body["rejected"].([]any)
 	if len(rejected) == 0 || !strings.Contains(rejected[0].(map[string]any)["reason"].(string), "another person") {
 		t.Fatalf("the reason must name the other person: %s", w.Body.String())
+	}
+}
+
+// available=false без ошибки транспорта всё равно означает сбой модели:
+// отдавать 200 с пустым списком нельзя, это записало бы «пустую комнату».
+func TestAnAvailableFalseReplyIsNotAnEmptyFaceList(t *testing.T) {
+	h := NewFaceIntegrationHandler(&sampleRepoStub{},
+		analyzerStub{reply: domain.FaceAnalyzeReply{Available: false}},
+		service.NewRecognitionService(recogRepoStub{}), nil)
+	r := newBatchRouter(h)
+	req := multipartRequest(t, "/api/v1/integration/faces/recognize", nil)
+	req.Header.Set("X-Integration-Token", "secret")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("available=false must be 503, got %d: %s", w.Code, w.Body.String())
 	}
 }
 

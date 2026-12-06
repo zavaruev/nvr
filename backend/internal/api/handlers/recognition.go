@@ -132,6 +132,15 @@ func (h *RecognitionHandler) UpdateFace(w http.ResponseWriter, r *http.Request) 
 			req.Embedding = embedding
 		}
 	}
+	// Сопоставление берёт максимум по сэмплам, поэтому старые кадры победили
+	// бы новый вектор, если их оставить. Очищаем их вместе с заменой снимка:
+	// карточку исправляют именно тогда, когда узнавали по ней не того.
+	if len(req.Embedding) > 0 {
+		if _, err := h.repo.DeleteAllFaceSamples(r.Context(), id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+	}
 
 	if err := h.repo.UpdateFace(r.Context(), id, req); err != nil {
 		writeRecognitionError(w, err)

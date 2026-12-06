@@ -203,6 +203,15 @@ func (r *RecognitionRepo) MergeFaces(ctx context.Context, target uuid.UUID,
 		return 0, fmt.Errorf("merge faces events: %w", err)
 	}
 
+	// Сэмплы дублей переносим на основную карточку ДО удаления: у face_samples
+	// внешний ключ ON DELETE CASCADE, и без этого весь датасет объединяемых
+	// людей молча исчезал бы вместе со строками справочника.
+	if _, err := tx.Exec(ctx,
+		`UPDATE face_samples SET face_id = $1 WHERE face_id = ANY($2)`,
+		target, sources); err != nil {
+		return 0, fmt.Errorf("merge faces samples: %w", err)
+	}
+
 	if _, err := tx.Exec(ctx,
 		`DELETE FROM known_faces WHERE id = ANY($1)`, sources); err != nil {
 		return 0, fmt.Errorf("merge faces delete: %w", err)
