@@ -307,9 +307,15 @@ func (s *MajesticSources) AnyFlowing() bool {
 type MajesticHealth struct {
 	// Online — камера ответила на запрос.
 	Online bool `json:"online"`
-	// Load1 — средняя нагрузка за минуту. На однопроцессорной камере
-	// значение выше 1 означает, что она не успевает обрабатывать поток.
+	// Load1 — средняя нагрузка за минуту. Только справочно: на OpenIPC
+	// она постоянно около 11 из-за D-состояния потоков ядра и о перегрузке
+	// не говорит (см. camera_health_service.go).
 	Load1 float64 `json:"load1"`
+	// CPUIdleSeconds, CPUTotalSeconds — накопленные секунды из
+	// node_cpu_seconds_total. Загрузка считается по их разнице между
+	// двумя опросами, поэтому по отдельности они ничего не значат.
+	CPUIdleSeconds  float64 `json:"-"`
+	CPUTotalSeconds float64 `json:"-"`
 	// MemTotalMB, MemFreeMB — память в мегабайтах.
 	MemTotalMB float64 `json:"mem_total_mb"`
 	MemFreeMB  float64 `json:"mem_free_mb"`
@@ -374,6 +380,13 @@ func (m *MajesticClient) GetHealth(ctx context.Context) (*MajesticHealth, error)
 		switch name {
 		case "node_load1":
 			h.Load1 = value
+		case "node_cpu_seconds_total":
+			// Сумма по всем режимам = всё время CPU; idle отдельно.
+			// Метки строки лежат в labels (cpu, mode).
+			h.CPUTotalSeconds += value
+			if labels["mode"] == "idle" {
+				h.CPUIdleSeconds += value
+			}
 		case "node_memory_MemTotal_bytes":
 			h.MemTotalMB = value / 1024 / 1024
 		case "node_memory_MemFree_bytes":

@@ -931,8 +931,16 @@ type AudioSettings struct {
 	// SpeakerEnabled — разрешена ли передача звука на камеру (динамик).
 	SpeakerEnabled bool `json:"speaker_enabled"`
 	// SpeakerCodec — кодек для передачи звука на камеру (g711, aac).
-	SpeakerCodec string    `json:"speaker_codec"`
-	UpdatedAt    time.Time `json:"updated_at"`
+	SpeakerCodec string `json:"speaker_codec"`
+	// VoiceGatewayEnabled — подключена ли камера к голосовому шлюзу:
+	// шлюз забирает список через интеграционный API и поднимает комнату.
+	VoiceGatewayEnabled bool `json:"voice_gateway_enabled"`
+	// VoiceGatewaySettings — переопределения настроек комнаты (wake-модель,
+	// pause endpoint, followup...). Пустой объект означает «всё по
+	// умолчанию шлюза»; ключи принадлежат шлюзу, поэтому здесь JSONB, а не
+	// колонки.
+	VoiceGatewaySettings map[string]any `json:"voice_gateway_settings"`
+	UpdatedAt            time.Time      `json:"updated_at"`
 }
 
 // UpdateAudioSettingsRequest — частичное обновление настроек звука.
@@ -947,6 +955,11 @@ type UpdateAudioSettingsRequest struct {
 	AudioThreshold *float64 `json:"audio_threshold,omitempty"`
 	SpeakerEnabled *bool    `json:"speaker_enabled,omitempty"`
 	SpeakerCodec   *string  `json:"speaker_codec,omitempty"`
+	// Указатели у обоих полей: nil — «не прислали», и только это оставляет
+	// прежнее значение. Пустой объект настроек, наоборот, осознанно
+	// заменяет накопленные переопределения на пустые.
+	VoiceGatewayEnabled  *bool          `json:"voice_gateway_enabled,omitempty"`
+	VoiceGatewaySettings map[string]any `json:"voice_gateway_settings,omitempty"`
 }
 
 // AudioEvent — событие аудиодетекции (звук, речь).
@@ -1010,6 +1023,9 @@ var AudioClasses = []struct {
 type ExpiredItem struct {
 	ID   string
 	Path string
+	// Size — размер файла по данным БД. Заполняется только выборкой для
+	// квоты по объёму: очистке по возрасту он не нужен.
+	Size int64
 }
 
 // --- Распознавание лиц и автомобильных номеров ---
@@ -1042,16 +1058,26 @@ type KnownFace struct {
 	Name string    `json:"name"`
 	Note string    `json:"note"`
 	// PhotoPath — эталонный снимок для показа оператору.
-	PhotoPath string    `json:"photo_path,omitempty"`
-	IsBlocked bool      `json:"is_blocked"`
-	Enabled   bool      `json:"enabled"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	PhotoPath string `json:"photo_path,omitempty"`
+	IsBlocked bool   `json:"is_blocked"`
+	Enabled   bool   `json:"enabled"`
+	// Обращение и привязка к чатам — часть карточки человека. Они нужны
+	// голосовому шлюзу, чтобы обращаться к говорящему, и раньше жили
+	// в отдельном сервисе, из-за чего карточка была неполной.
+	Honorific       string    `json:"honorific,omitempty"`
+	TelegramChatIDs string    `json:"telegram_chat_ids,omitempty"`
+	TTSVoice        string    `json:"tts_voice,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 	// PhotoURL заполняется только в ответе API — ссылка на снимок.
 	PhotoURL string `json:"photo_url,omitempty"`
 	// HasEmbedding показывает, участвует ли лицо в распознавании.
 	// false означает «снимок есть, но биометрия не рассчитана».
 	HasEmbedding bool `json:"has_embedding"`
+	// VoiceSamples -- сколько голосовых сэмплов у человека. В базе такого
+	// поля нет: оно считается по voice_samples и заполняется в ответе API,
+	// чтобы карточка не делала отдельный запрос на каждого человека.
+	VoiceSamples int `json:"voice_samples"`
 }
 
 // KnownPlate — запись справочника известных автомобильных номеров.
@@ -1074,22 +1100,28 @@ type KnownPlate struct {
 // CreateKnownFaceRequest — регистрация нового лица.
 // Embedding заполняет детектор или бэкенд по загруженному снимку.
 type CreateKnownFaceRequest struct {
-	Name      string    `json:"name"`
-	Note      string    `json:"note,omitempty"`
-	IsBlocked bool      `json:"is_blocked,omitempty"`
-	Embedding []float32 `json:"embedding,omitempty"`
+	Name            string    `json:"name"`
+	Note            string    `json:"note,omitempty"`
+	IsBlocked       bool      `json:"is_blocked,omitempty"`
+	Honorific       string    `json:"honorific,omitempty"`
+	TelegramChatIDs string    `json:"telegram_chat_ids,omitempty"`
+	TTSVoice        string    `json:"tts_voice,omitempty"`
+	Embedding       []float32 `json:"embedding,omitempty"`
 	// PhotoBase64 — снимок лица в base64 (без префикса data:image).
 	PhotoBase64 string `json:"photo_base64,omitempty"`
 }
 
 // UpdateKnownFaceRequest — частичное обновление записи справочника лиц.
 type UpdateKnownFaceRequest struct {
-	Name        *string   `json:"name,omitempty"`
-	Note        *string   `json:"note,omitempty"`
-	IsBlocked   *bool     `json:"is_blocked,omitempty"`
-	Enabled     *bool     `json:"enabled,omitempty"`
-	Embedding   []float32 `json:"embedding,omitempty"`
-	PhotoBase64 *string   `json:"photo_base64,omitempty"`
+	Name            *string   `json:"name,omitempty"`
+	Note            *string   `json:"note,omitempty"`
+	IsBlocked       *bool     `json:"is_blocked,omitempty"`
+	Honorific       *string   `json:"honorific,omitempty"`
+	TelegramChatIDs *string   `json:"telegram_chat_ids,omitempty"`
+	TTSVoice        *string   `json:"tts_voice,omitempty"`
+	Enabled         *bool     `json:"enabled,omitempty"`
+	Embedding       []float32 `json:"embedding,omitempty"`
+	PhotoBase64     *string   `json:"photo_base64,omitempty"`
 }
 
 // CreateKnownPlateRequest — добавление номера в справочник.

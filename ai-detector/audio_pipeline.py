@@ -57,9 +57,14 @@ class AudioPipeline:
         go2rtc_host: str = "localhost:8554",
         model_path: str = "",
         cache_dir: str = "/app/models",
+        voice_embedder=None,
     ):
         self.nc = nats_client
         self.config_store = config_store
+        # Эмбеддер голоса картотеки: нужен, чтобы речь в журнале событий была
+        # подписана говорящим. None (модель не загрузилась) отключает только
+        # подпись -- детекция звука продолжает работать.
+        self.voice_embedder = voice_embedder
         # Адрес RTSP go2rtc: оттуда берём перекодированный в AAC звук
         # (поток `<id>_audio`) — отдельного аудиоконвейера в бэкенде нет.
         self.go2rtc_host = go2rtc_host
@@ -146,6 +151,21 @@ class AudioPipeline:
         wanted = cfg.audio_events or list(AUDIOSET_TO_EVENT.keys())
         events = self.classifier.find_events(pcm, wanted, cfg.audio_threshold)
 
+        # Вектор голоса считаем один раз на фрагмент и только когда в нём
+        # нашлась речь: для лая или выстрела он не значит ничего, а стоит
+        # инференса. Ошибка модели не должна глушить событие -- речь останется
+        # в журнале без подписи, как и раньше.
+        speech_embedding = None
+        if self.voice_embedder is not None and any(ev.event_class == "speech" for ev in events):
+            try:
+                if self.voice_embedder.available:
+                    speech_embedding = [
+                        round(float(x), 6)
+                        for x in self.voice_embedder.embed_pcm16(pcm)
+                    ]
+            except Exception as e:
+                logger.warning(f"голосовой вектор не посчитан: {e}")
+
         for ev in events:
             # Отсекаем тишину: классификация на уровне шума микрофона
             # легко даёт ложные срабатывания.
@@ -154,6 +174,12 @@ class AudioPipeline:
             if self._in_cooldown(camera_id, ev.event_class):
                 continue
 
+            metadata = {"scores": ev.scores}
+            # Вектор уезжает в бэкенд вместе с событием: там он сверяется с
+            # картотекой и в журнал попадает только имя говорящего. Сам
+            # вектор в базе не хранится -- это биометрия.
+            if ev.event_class == "speech" and speech_embedding is not None:
+                metadata["voice_embedding"] = speech_embedding
             payload = {
                 "camera_id": camera_id,
                 "timestamp": time.time(),
@@ -161,7 +187,7 @@ class AudioPipeline:
                 "confidence": ev.confidence,
                 "loudness_db": ev.loudness_db,
                 "duration_sec": ev.duration_sec,
-                "metadata": {"scores": ev.scores},
+                "metadata": metadata,
             }
             # Публикуем синхронно: вызывается из потока, а publish у nats-py
             # требует работающий event loop — поэтому уходим в

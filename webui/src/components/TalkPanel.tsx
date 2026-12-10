@@ -1,6 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
-import { audioAPI } from '../api/client'
 import { useToast } from '../context/ToastContext'
 import { usePermissions } from '../context/PermissionsContext'
 import { Mic, MicOff, Loader2, Info } from 'lucide-react'
@@ -19,12 +18,12 @@ interface Props {
    */
   speakerPersisted?: boolean
   /**
-   * Включить динамик камеры, если он ещё выключен.
+   * Включить динамик камеры, если он ещё не сохранён включённым.
    *
-   * Нужен, чтобы «начать разговор» работало одним нажатием: иначе кнопка
-   * разговора либо не видна (панель не рисуется при выключенном динамике),
-   * либо ничего не делает — оператор жмёт «Разговор», слышит тишину и только
-   * потом находит второй переключатель.
+   * Нужен, чтобы «начать разговор» работало одним нажатием: раньше кнопка
+   * разговора была видна только при уже включённом динамике, и оператор
+   * нажимал «Разговор», слышал тишину и только потом узнавал про второй
+   * переключатель (жалоба пользователя 07.12.2026).
    */
   onEnableSpeaker?: () => Promise<boolean | void> | boolean | void
   /**
@@ -32,18 +31,36 @@ interface Props {
    * false — закончить. В браузере не передаётся вовсе.
    */
   talkWanted?: boolean
+  /**
+   * WHEP-адрес основного потока камеры (`/webrtc/<id>/whep`).
+   *
+   * Именно основной поток: обратный аудиоканал (`#backchannel=1`) есть только
+   * у него, у субпотока его нет. Пусто — разговор недоступен.
+   */
+  webrtcUrl?: string
 }
+
+/** Сколько ждём сбора ICE-кандидатов перед отправкой оффера. */
+const ICE_GATHER_TIMEOUT_MS = 3000
 
 /**
  * Панель двусторонней связи: оператор говорит через микрофон,
  * звук уходит на динамик камеры.
  *
- * Звук передаётся порциями: браузер отдаёт PCM через AudioWorklet,
- * и каждая порция уходит отдельным запросом. Такой путь выбран потому,
- * что WebSocket для звука требует отдельного протокола, а порции по
- * ~100 мс дают приемлемую задержку и работают через обычный HTTP.
+ * Звук передаётся по WebRTC, а не по частям через REST:
+ *
+ * - go2rtc принимает микрофон только у «зрительского» соединения (у того,
+ *   что что-то принимает), и связывает его с обратным каналом камеры
+ *   (`a=sendonly … audio-backchannel` в её SDP);
+ * - публикация в отдельный путь `<id>_talk` не доходит до камеры вовсе:
+ *   такого потока в go2rtc нет, и ffmpeg получал `Broken pipe`;
+ * - WebRTC умеет подобрать кодек сам: камера ждёт G.711 µ-law, и браузер
+ *   предлагает его в SDP вместе с Opus.
+ *
+ * Соединение отдельное от плеера: WHEP-обмен одноразовый, пересогласовать
+ * уже играющую сессию через него нельзя, а плеер живёт своей жизнью.
  */
-export default function TalkPanel({ cameraId, backchannel, speakerEnabled, speakerPersisted, onEnableSpeaker, talkWanted }: Props) {
+export default function TalkPanel({ cameraId, backchannel, speakerEnabled, speakerPersisted, onEnableSpeaker, talkWanted, webrtcUrl }: Props) {
   const toast = useToast()
   const { t } = useTranslation()
   const { can } = usePermissions()
@@ -51,77 +68,54 @@ export default function TalkPanel({ cameraId, backchannel, speakerEnabled, speak
   const [starting, setStarting] = useState(false)
   const [level, setLevel] = useState(0)
 
-  const streamRef = useRef<MediaStream | null>(null)
+  const pcRef = useRef<RTCPeerConnection | null>(null)
+  const micRef = useRef<MediaStream | null>(null)
+  const analyserRef = useRef<AnalyserNode | null>(null)
   const ctxRef = useRef<AudioContext | null>(null)
-  // ScriptProcessorNode, а не AudioWorkletNode: процессор прост и работает
-  // во всех браузерах без загрузки отдельного модуля worklet.
-  const nodeRef = useRef<ScriptProcessorNode | null>(null)
-  const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null)
-  // Счётчик отправленных порций: по нему видно, идёт ли реальная передача.
-  const sentRef = useRef(0)
-  // Сессия на сервере, начатая ЭТОЙ панелью. Панель смонтирована всегда, и
-  // безусловный stopTalk при размонтировании останавливал бы чужой разговор
-  // на той же камере: сервер закрывает сессию по cameraID, не по клиенту.
-  const startedRef = useRef(false)
+  const levelTimerRef = useRef<number | null>(null)
+  // Компонент мог размонтироваться, пока браузер спрашивал разрешение на
+  // микрофон: тогда cleanup уже прошёл, и без этой отметки полученный поток
+  // остался бы жить с горящим индикатором записи.
+  const mountedRef = useRef(true)
   // Номер попытки запуска. Остановка, смена камеры и размонтирование его
   // увеличивают: продолжение после await не должно открывать микрофон, если
   // попытку уже отменили.
   const attemptRef = useRef(0)
-  // Панель могла размонтироваться, пока браузер спрашивал разрешение на
-  // микрофон или шёл запрос к серверу: продолжение не должно оставлять
-  // микрофон включённым. Отдельный эффект, а не соседний: тот срабатывает и
-  // на смене камеры, когда панель ещё жива.
-  const mountedRef = useRef(true)
-  useEffect(() => {
-    mountedRef.current = true
-    return () => { mountedRef.current = false }
-  }, [])
+  // Защёлка команды настольного приложения: провалившийся запуск возвращает
+  // starting в false, команда остаётся true, и без защёлки эффект запускал бы
+  // start() снова и снова.
+  const wantedSeenRef = useRef<boolean | undefined>(undefined)
 
-  /** Освобождает микрофон и аудиоконтекст. */
+  /** Освобождает микрофон, соединение и индикатор уровня. */
   const cleanup = useCallback(() => {
-    nodeRef.current?.disconnect()
-    sourceRef.current?.disconnect()
-    nodeRef.current = null
-    sourceRef.current = null
-
-    streamRef.current?.getTracks().forEach((t) => t.stop())
-    streamRef.current = null
-
+    if (levelTimerRef.current !== null) {
+      window.clearInterval(levelTimerRef.current)
+      levelTimerRef.current = null
+    }
+    analyserRef.current = null
     void ctxRef.current?.close().catch(() => {})
     ctxRef.current = null
+
+    micRef.current?.getTracks().forEach((t) => t.stop())
+    micRef.current = null
+
+    // Закрытие соединения снимает и потребителя в go2rtc, а вместе с ним
+    // и сессию обратного канала на камере.
+    pcRef.current?.close()
+    pcRef.current = null
+
     setLevel(0)
   }, [])
 
   // При закрытии окна или смене камеры микрофон должен быть освобождён,
   // иначе браузер оставит индикатор записи включённым.
   useEffect(() => {
+    mountedRef.current = true
     return () => {
-      attemptRef.current += 1
+      mountedRef.current = false
       cleanup()
-      if (startedRef.current) {
-        startedRef.current = false
-        void audioAPI.stopTalk(cameraId).catch(() => {})
-      }
     }
   }, [cameraId, cleanup])
-
-  /**
-   * Отправляет накопленный буфер на сервер.
-   *
-   * Тип данных — Int16 (PCM s16le), тот же формат, что ждёт ffmpeg
-   * на бэкенде: конвертация на клиенте избавляет от лишнего шага.
-   */
-  const sendChunk = useCallback(
-    async (pcm: Int16Array) => {
-      try {
-        await audioAPI.sendTalkChunk(cameraId, pcm.buffer as ArrayBuffer)
-        sentRef.current += 1
-      } catch {
-        // Сеть может моргнуть — не рвём разговор из-за одной порции.
-      }
-    },
-    [cameraId],
-  )
 
   const start = async () => {
     // Право проверяется ДО побочных действий. Кнопку оно и так скрывает, но
@@ -134,6 +128,10 @@ export default function TalkPanel({ cameraId, backchannel, speakerEnabled, speak
     }
     if (!backchannel) {
       toast.error(t('talkPanel.noBackchannel'))
+      return
+    }
+    if (!webrtcUrl) {
+      toast.error(t('talkPanel.startFailed'))
       return
     }
     const attempt = ++attemptRef.current
@@ -156,7 +154,7 @@ export default function TalkPanel({ cameraId, backchannel, speakerEnabled, speak
         if (!current()) return
       }
       // Сначала спрашиваем разрешение на микрофон: без него начинать нечего.
-      const stream = await navigator.mediaDevices.getUserMedia({
+      const mic = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
           // Эхоподавление и шумодав важны: без них звук с динамика
@@ -166,105 +164,87 @@ export default function TalkPanel({ cameraId, backchannel, speakerEnabled, speak
           autoGainControl: true,
         },
       })
-      streamRef.current = stream
+      micRef.current = mic
       if (!current()) {
         // Отменили, пока браузер спрашивал разрешение: микрофон не оставляем
         // включённым (cleanup уже мог пройти до получения потока).
-        stream.getTracks().forEach((t) => t.stop())
-        streamRef.current = null
+        mic.getTracks().forEach((t) => t.stop())
+        micRef.current = null
         return
       }
 
-      await audioAPI.startTalk(cameraId, 8000, 'g711')
-      startedRef.current = true
-      if (!current()) {
-        // Отменили, пока сервер поднимал сессию: закрываем её сразу, иначе
-        // она жила бы с открытым микрофоном на камере.
-        startedRef.current = false
-        void audioAPI.stopTalk(cameraId).catch(() => {})
-        return
-      }
+      const pc = new RTCPeerConnection({ iceServers: [] })
+      pcRef.current = pc
 
-      // Камеры ждут звук на 8 кГц, поэтому просим контекст с этой частотой.
-      // Если браузер не поддерживает — он даст свою, и мы ресемплим ниже.
-      const ctx = new AudioContext({ sampleRate: 8000 })
+      // Микрофон отдельной дорожкой «только отправка»: именно её go2rtc
+      // связывает с обратным каналом камеры.
+      mic.getTracks().forEach((track) => {
+        pc.addTransceiver(track, { direction: 'sendonly' })
+      })
+
+      // И одна дорожка приёма. Без неё go2rtc считает соединение публикатором
+      // (нам нечего у него принимать), а не зрителем, и микрофон никуда не
+      // уходит. Сам звук здесь не проигрываем: его уже играет основной плеер.
+      pc.addTransceiver('audio', { direction: 'recvonly' })
+
+      const offer = await pc.createOffer()
+      await pc.setLocalDescription(offer)
+      await waitForIceGathering(pc)
+      if (!current()) { cleanup(); return }
+
+      const res = await fetch(withMicParam(webrtcUrl), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/sdp' },
+        body: pc.localDescription?.sdp ?? '',
+      })
+      if (!res.ok) throw new Error(`WHEP ${res.status}`)
+
+      await pc.setRemoteDescription({ type: 'answer', sdp: await res.text() })
+      if (!current()) { cleanup(); return }
+
+      // Индикатор уровня по самому микрофону: видно, что звук действительно идёт.
+      const ctx = new AudioContext()
       ctxRef.current = ctx
-
-      // Собираем звук через ScriptProcessor: он прост и работает везде,
-      // а для разговора его задержки вполне достаточно.
-      const processor = ctx.createScriptProcessor(4096, 1, 1)
-      const source = ctx.createMediaStreamSource(stream)
-      sourceRef.current = source
-
-      let pending: number[] = []
-      // 8000 Гц × 0.1 с = 800 сэмплов в порции: компромисс между
-      // задержкой и накладными расходами на HTTP-запрос.
-      const CHUNK = 800
-
-      processor.onaudioprocess = (e) => {
-        const input = e.inputBuffer.getChannelData(0)
-
-        // Уровень для индикатора: показываем пиковую амплитуду.
+      // Контекст создаётся «спящим», если start() пришёл не из нажатия
+      // (команда от настольного приложения): без resume() анализатор
+      // отдавал бы нули и шкала стояла бы на месте.
+      void ctx.resume().catch(() => {})
+      const source = ctx.createMediaStreamSource(mic)
+      const analyser = ctx.createAnalyser()
+      analyser.fftSize = 2048
+      source.connect(analyser)
+      analyserRef.current = analyser
+      const buf = new Float32Array(analyser.fftSize)
+      levelTimerRef.current = window.setInterval(() => {
+        const a = analyserRef.current
+        if (!a) return
+        a.getFloatTimeDomainData(buf)
         let peak = 0
-        for (let i = 0; i < input.length; i++) {
-          const v = Math.abs(input[i])
+        for (let i = 0; i < buf.length; i++) {
+          const v = Math.abs(buf[i])
           if (v > peak) peak = v
         }
         setLevel(peak)
+      }, 100)
 
-        for (let i = 0; i < input.length; i++) {
-          // Ограничиваем диапазон: клиппинг лучше тишины при выходе за пределы.
-          const clamped = Math.max(-1, Math.min(1, input[i]))
-          pending.push(clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff)
-        }
-
-        while (pending.length >= CHUNK) {
-          const slice = pending.slice(0, CHUNK)
-          pending = pending.slice(CHUNK)
-          void sendChunk(Int16Array.from(slice))
-        }
-      }
-
-      source.connect(processor)
-      // ScriptProcessor работает только при подключении к выходу.
-      // Громкость обнуляем, иначе оператор услышит сам себя.
-      const silent = ctx.createGain()
-      silent.gain.value = 0
-      processor.connect(silent)
-      silent.connect(ctx.destination)
-
-      nodeRef.current = processor
       setTalking(true)
       toast.success(t('talkPanel.started'))
     } catch (e: any) {
       cleanup()
-      // Останавливаем серверную сессию только если ЭТА панель её открыла:
-      // иначе отказ на полпути закрывал бы чужой разговор.
-      if (startedRef.current) {
-        startedRef.current = false
-        void audioAPI.stopTalk(cameraId).catch(() => {})
-      }
-      const msg = e?.response?.data?.error
-        || (e?.name === 'NotAllowedError' ? t('talkPanel.micDenied') : t('talkPanel.startFailed'))
+      const msg = e?.name === 'NotAllowedError'
+        ? t('talkPanel.micDenied')
+        : t('talkPanel.startFailed')
       toast.error(msg)
     } finally {
       setStarting(false)
     }
   }
 
-  const stop = async () => {
+  const stop = () => {
     // Отменяем незавершённый запуск: его продолжение после await не должно
     // снова открыть микрофон.
     attemptRef.current += 1
     cleanup()
-    if (startedRef.current) {
-      startedRef.current = false
-      try {
-        await audioAPI.stopTalk(cameraId)
-      } catch {
-        // Остановка не критична: сессия завершится по таймауту на сервере.
-      }
-    }
     setTalking(false)
     toast.success(t('talkPanel.finished'))
   }
@@ -276,7 +256,6 @@ export default function TalkPanel({ cameraId, backchannel, speakerEnabled, speak
   // Защёлка на команду обязательна: провалившийся запуск возвращает starting
   // в false, команда остаётся true, и эффект запускал бы start() снова и
   // снова — с повторными запросами настроек и тостами ошибок.
-  const wantedSeenRef = useRef<boolean | undefined>(undefined)
   useEffect(() => {
     if (talkWanted === undefined) return
     if (!backchannel) return // статус камеры ещё не пришёл
@@ -374,9 +353,44 @@ export default function TalkPanel({ cameraId, backchannel, speakerEnabled, speak
 
       {talking && (
         <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 8 }}>
-          {t('talkPanel.talking', { count: sentRef.current })}
+          {t('talkPanel.talkingLive')}
         </p>
       )}
     </div>
   )
+}
+
+/**
+ * Добавляет к WHEP-адресу параметр кодека микрофона.
+ *
+ * Кодек называем явно, потому что камеры OpenIPC принимают G.711 (PCMU):
+ * бэкенд передаёт параметр в go2rtc, а тот согласует кодек по SDP.
+ */
+function withMicParam(url: string): string {
+  const u = new URL(url, window.location.origin)
+  u.searchParams.set('mic', 'pcmu')
+  return u.toString()
+}
+
+/**
+ * Ждёт окончания сбора ICE-кандидатов: go2rtc не поддерживает trickle ICE,
+ * и оффер без кандидатов получит успешный ответ, но соединение не встанет.
+ */
+function waitForIceGathering(pc: RTCPeerConnection): Promise<void> {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve()
+
+  return new Promise((resolve) => {
+    const finish = () => {
+      pc.removeEventListener('icegatheringstatechange', check)
+      clearTimeout(timer)
+      resolve()
+    }
+    const check = () => {
+      if (pc.iceGatheringState === 'complete') finish()
+    }
+    // Таймаут обязателен: в некоторых сетях сбор «зависает» на неотвечающем
+    // интерфейсе, и без ограничения кнопка висела бы в «Подключение…».
+    const timer = setTimeout(finish, ICE_GATHER_TIMEOUT_MS)
+    pc.addEventListener('icegatheringstatechange', check)
+  })
 }

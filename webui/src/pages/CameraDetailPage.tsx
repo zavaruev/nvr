@@ -698,7 +698,13 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
             {tab === 'recording' && <RecordingSettingsPanel cameraId={camera.id} />}
 
             {tab === 'audio' && (
-              <AudioSettingsPanel cameraId={camera.id} talkWanted={talkWanted} />
+              <AudioSettingsPanel
+                cameraId={camera.id}
+                talkWanted={talkWanted}
+                webrtcUrl={streamInfo?.webrtc_url}
+                cameraEnabled={camera.enabled}
+                cameraName={camera.name}
+              />
             )}
 
             {tab === 'settings' && <CameraSettingsPanel cameraId={camera.id} />}

@@ -14,6 +14,19 @@ interface Props {
    * false — выключить. undefined означает обычный браузер.
    */
   talkWanted?: boolean
+  /**
+   * WHEP-адрес основного потока камеры. Нужен панели разговора: обратный
+   * аудиоканал есть только у основного потока.
+   */
+  webrtcUrl?: string
+  /**
+   * Включена ли камера в NVR. Выключенной камере голосовой шлюз не нужен:
+   * её поток не поднят, и комната шлюза осталась бы глухой. Бэкенд это тоже
+   * проверяет — блокировка здесь только показывает причину заранее.
+   */
+  cameraEnabled?: boolean
+  /** Имя камеры: оно же имя комнаты в голосовом шлюзе. */
+  cameraName?: string
 }
 
 /**
@@ -23,7 +36,9 @@ interface Props {
  * перекодирование) и позволяет включить/выключить звук, задать громкость
  * и подготовить детекцию звуковых событий.
  */
-export default function AudioSettingsPanel({ cameraId, talkWanted }: Props) {
+export default function AudioSettingsPanel({
+  cameraId, talkWanted, webrtcUrl, cameraEnabled = true, cameraName = '',
+}: Props) {
   const toast = useToast()
   const { t } = useTranslation()
   // Настройки звука — часть конфигурации камеры: правка требует права на
@@ -74,6 +89,17 @@ export default function AudioSettingsPanel({ cameraId, talkWanted }: Props) {
     setDirty(true)
   }
 
+  // Переопределения комнаты правятся целым объектом: пустое значение
+  // УДАЛЯЕТ ключ (это значит «по умолчанию шлюза»), а не хранит пустую
+  // строку, которую шлюз принял бы за настоящую настройку.
+  const patchVoice = (key: string, value: unknown) => {
+    if (!settings) return
+    const next: Record<string, unknown> = { ...(settings.voice_gateway_settings || {}) }
+    if (value === '' || value === undefined || value === null) delete next[key]
+    else next[key] = value
+    patch({ voice_gateway_settings: next })
+  }
+
   const save = async () => {
     if (!settings) return
     setSaving(true)
@@ -89,6 +115,8 @@ export default function AudioSettingsPanel({ cameraId, talkWanted }: Props) {
         audio_threshold: settings.audio_threshold,
         speaker_enabled: settings.speaker_enabled,
         speaker_codec: settings.speaker_codec,
+        voice_gateway_enabled: settings.voice_gateway_enabled,
+        voice_gateway_settings: settings.voice_gateway_settings,
       })
       setSettings(updated.data)
       setSpeakerSaved(!!updated.data.speaker_enabled)
@@ -107,10 +135,11 @@ export default function AudioSettingsPanel({ cameraId, talkWanted }: Props) {
   // Включает динамик камеры сам, по кнопке начала разговора.
   //
   // Зачем: без динамика звук в камеру не уходит, а отдельный переключатель
-  // оператор замечает только после тишины в ответ. Сохраняем сразу и ТОЛЬКО
-  // это поле: API обновляет частично (COALESCE в репозитории), поэтому
-  // несохранённые правки других полей не задеваются, а локальное состояние
-  // сливается по одному полю, а не заменяется ответом сервера целиком.
+  // оператор замечает только после тишины в ответ (жалоба 07.12.2026).
+  // Сохраняем сразу и ТОЛЬКО это поле: API обновляет частично (COALESCE в
+  // репозитории), поэтому несохранённые правки других полей не задеваются,
+  // а локальное состояние сливается по одному полю, а не заменяется
+  // ответом сервера целиком.
   //
   // Возвращает false, если включить не удалось (но разговор из-за этого не
   // прерывается: см. TalkPanel.start).
@@ -281,6 +310,79 @@ export default function AudioSettingsPanel({ cameraId, talkWanted }: Props) {
         </p>
       </div>
 
+      {/* Голосовой шлюз: камера становится комнатой шлюза. Галочка отдаёт
+          шлюзу эту камеру через интеграционный API NVR, поэтому настройки
+          комнаты живут здесь, рядом со звуком, а не в compose. */}
+      <h4 style={{ fontSize: 14, marginBottom: 10, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
+        {t('audioPanel.voiceTitle')}
+      </h4>
+      <Toggle
+        label={t('audioPanel.voiceEnable')}
+        hint={cameraEnabled
+          ? t('audioPanel.voiceEnableHint', { name: cameraName })
+          : t('audioPanel.voiceCameraOff')}
+        checked={settings.voice_gateway_enabled}
+        onChange={(v) => patch({ voice_gateway_enabled: v })}
+        disabled={!cameraEnabled || !canEdit}
+      />
+      {settings.voice_gateway_enabled && (
+        <details style={{ marginTop: 12, marginLeft: 26 }}>
+          <summary style={{ cursor: 'pointer', fontSize: 13, color: 'var(--text-secondary)' }}>
+            {t('audioPanel.voiceAdvanced')}
+          </summary>
+          <div style={{ display: 'grid', gap: 12, marginTop: 12 }}>
+            <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
+              {t('audioPanel.voiceWakeWord')}
+              <input
+                className="input"
+                value={String(settings.voice_gateway_settings?.wake_word ?? '')}
+                placeholder={t('audioPanel.voiceWakeWordPlaceholder')}
+                onChange={(e) => patchVoice('wake_word', e.target.value.trim())}
+                style={{ maxWidth: 280 }}
+              />
+            </label>
+            <label style={{ display: 'grid', gap: 4, fontSize: 13 }}>
+              {t('audioPanel.voiceWakeModel')}
+              <input
+                className="input"
+                value={String(settings.voice_gateway_settings?.wake_vosk_model ?? '')}
+                placeholder={t('audioPanel.voiceWakeModelPlaceholder')}
+                onChange={(e) => patchVoice('wake_vosk_model', e.target.value.trim())}
+                style={{ maxWidth: 280 }}
+              />
+            </label>
+            <label style={{ display: 'grid', gap: 4, fontSize: 13, maxWidth: 280 }}>
+              {t('audioPanel.voiceFollowup')}
+              <select
+                className="input"
+                value={String(settings.voice_gateway_settings?.followup ?? '')}
+                onChange={(e) => patchVoice('followup', e.target.value)}
+              >
+                <option value="">{t('audioPanel.voiceFollowupDefault')}</option>
+                <option value="none">{t('audioPanel.voiceFollowupNone')}</option>
+                <option value="question">{t('audioPanel.voiceFollowupQuestion')}</option>
+                <option value="all">{t('audioPanel.voiceFollowupAll')}</option>
+              </select>
+            </label>
+            <Toggle
+              label={t('audioPanel.voiceAttentionPip')}
+              checked={settings.voice_gateway_settings?.attention_pip !== false}
+              onChange={(v) => patchVoice('attention_pip', v)}
+            />
+            <Toggle
+              label={t('audioPanel.voicePauseEndpoint')}
+              checked={settings.voice_gateway_settings?.pause_endpoint === true}
+              onChange={(v) => patchVoice('pause_endpoint', v)}
+            />
+            <Toggle
+              label={t('audioPanel.voiceStreamingStt')}
+              checked={settings.voice_gateway_settings?.streaming_stt === true}
+              onChange={(v) => patchVoice('streaming_stt', v)}
+            />
+          </div>
+        </details>
+      )}
+
       {/* Обратная связь (динамик камеры) */}
       <h4 style={{ fontSize: 14, marginBottom: 10, paddingTop: 14, borderTop: '1px solid var(--border)' }}>
         {t('audioPanel.talkbackTitle')}
@@ -318,6 +420,7 @@ export default function AudioSettingsPanel({ cameraId, talkWanted }: Props) {
           speakerPersisted={speakerSaved}
           onEnableSpeaker={enableSpeaker}
           talkWanted={talkWanted}
+          webrtcUrl={webrtcUrl}
         />
       </div>
 	      <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 10 }}>
@@ -352,19 +455,25 @@ function StatusRow({ label, value }: { label: string; value: React.ReactNode }) 
 
 /** Переключатель с подписью и пояснением под ней. */
 function Toggle({
-  label, hint, checked, onChange, icon,
+  label, hint, checked, onChange, icon, disabled = false,
 }: {
   label: string
   hint?: string
   checked: boolean
   onChange: (v: boolean) => void
   icon?: React.ReactNode
+  /** Заблокирован, когда действие всё равно будет отклонено сервером. */
+  disabled?: boolean
 }) {
   return (
-    <label style={{ display: 'flex', alignItems: 'flex-start', gap: 10, cursor: 'pointer' }}>
+    <label style={{
+      display: 'flex', alignItems: 'flex-start', gap: 10,
+      cursor: disabled ? 'not-allowed' : 'pointer', opacity: disabled ? 0.6 : 1,
+    }}>
       <input
         type="checkbox"
         checked={checked}
+        disabled={disabled}
         onChange={(e) => onChange(e.target.checked)}
         style={{ marginTop: 3, width: 16, height: 16, accentColor: 'var(--accent)', flexShrink: 0 }}
       />

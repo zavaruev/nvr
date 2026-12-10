@@ -16,6 +16,7 @@ import RecordingsPage from './pages/RecordingsPage'
 import LogsPage from './pages/LogsPage'
 import MajesticPage from './pages/MajesticPage'
 import RecognitionPage from './pages/RecognitionPage'
+import PeoplePage from './pages/PeoplePage'
 import DetectionPage from './pages/DetectionPage'
 import ACSPage from './pages/ACSPage'
 import IntercomPage from './pages/IntercomPage'
@@ -187,6 +188,17 @@ export default function App() {
                   element={
                     <RequirePermission perm="events.view">
                       <RecognitionPage />
+                    </RequirePermission>
+                  }
+                />
+                {/* Люди -- карточка человека целиком: обращение, Telegram,
+                    голос ответа и голосовой датасет. Рядом с распознаванием:
+                    это один и тот же справочник, только с настройками. */}
+                <Route
+                  path="/people"
+                  element={
+                    <RequirePermission perm="events.view">
+                      <PeoplePage />
                     </RequirePermission>
                   }
                 />

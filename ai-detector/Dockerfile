@@ -47,7 +47,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # на сервере с диском 16 ГБ («No space left on device»).
 RUN pip install --break-system-packages --no-cache-dir \
     --index-url ${TORCH_INDEX_URL} \
-    torch torchvision
+    torch torchvision torchaudio
 
 # insightface не поставляется готовым бинарником и собирает C++ расширение
 # при установке, поэтому нужен компилятор. Ставим его только на время

@@ -32,10 +32,11 @@ from detection_config import (
     bbox_center,
     similar_plate,
 )
-from recognition import FaceRecognizer, PlateRecognizer
+from recognition import FaceRecognizer, PlateRecognizer, face_det_size, face_probe_quality
 from plate_format import PlateFormat
 from plate_zone import has_plate_zone, zone_box
 from audio_pipeline import AudioPipeline
+from voice_embedding import VoiceEmbedder, decode_audio, voice_registry_enabled
 from embeddings import crop_with_padding
 from attributes import dominant_color, dominant_colors_by_parts
 from snapshot_verify import keeps_object, to_fraction
@@ -592,7 +593,9 @@ async def main():
     # Распознавание лиц и номеров. Модели тяжёлые, поэтому грузятся один раз,
     # но не при старте: пока они грузятся, конвейер уже работает (см.
     # DeferredModel — иначе скачивание весов блокировало всю детекцию).
-    face_holder = DeferredModel(lambda: FaceRecognizer(device=faces_device)) if enable_faces else None
+    face_holder = DeferredModel(
+        lambda: FaceRecognizer(device=faces_device, det_size=face_det_size())
+    ) if enable_faces else None
     plate_holder = DeferredModel(lambda: PlateRecognizer(region=plate_region, device=plates_device)) if enable_plates else None
 
     # CLIP для поиска по архиву «по смыслу»: кадр события и текстовый
@@ -797,6 +800,81 @@ async def main():
     await nc.subscribe("ai.face.embed", cb=handle_face_embed)
     logger.info("Subscribed to ai.face.embed")
 
+    async def handle_face_analyze(msg):
+        """Анализ присланного кадра: все лица с качеством и векторами.
+
+        Отличаем «лица нет» от «модель не готова»: первый случай — пустой
+        список при available=true, второй — отдельный ответ с error.
+        Слияние превращает сбой модели в тихую пустую комнату, которую
+        вызывающий сервис не может отличить от отсутствия человека.
+        """
+        recognizer = face_holder.get() if face_holder is not None else None
+        if recognizer is None or not getattr(recognizer, "available", False):
+            await msg.respond(json.dumps({
+                "available": False, "faces": [],
+                "error": "face recognition is not ready",
+            }).encode())
+            return
+
+        try:
+            payload = json.loads(msg.data.decode("utf-8"))
+            raw = base64.b64decode(payload.get("image") or "")
+        except Exception:
+            await msg.respond(json.dumps({
+                "available": True, "faces": [], "error": "bad request",
+            }).encode())
+            return
+        if not raw:
+            await msg.respond(json.dumps({
+                "available": True, "faces": [], "error": "empty image",
+            }).encode())
+            return
+
+        def work():
+            nparr = np.frombuffer(raw, np.uint8).copy()
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            if img is None:
+                return None
+            # strict: сбой модели обязан стать ошибкой, а не пустым списком
+            # лиц. Иначе вызывающий сервис запишет «никого нет» навсегда.
+            try:
+                probes = recognizer.detect(img, strict=True)
+            except Exception as e:
+                return {"error": f"face inference failed: {e}"}
+            out = []
+            for probe in probes:
+                b = probe.bbox
+                x1, y1 = int(b["x"]), int(b["y"])
+                x2, y2 = int(b["x"] + b["w"]), int(b["y"] + b["h"])
+                blur, brightness = face_probe_quality(img, b)
+                out.append({
+                    "embedding": probe.embedding,
+                    "bbox": [x1, y1, x2, y2],
+                    "det_score": probe.det_score,
+                    "face_size": min(int(b["w"]), int(b["h"])),
+                    "blur_score": blur,
+                    "brightness": brightness,
+                })
+            return out
+
+        faces = await asyncio.get_running_loop().run_in_executor(None, work)
+        if isinstance(faces, dict):
+            await msg.respond(json.dumps({
+                "available": True, "faces": [], "error": faces["error"],
+            }).encode())
+            return
+        if faces is None:
+            await msg.respond(json.dumps({
+                "available": True, "faces": [], "error": "bad image",
+            }).encode())
+            return
+        await msg.respond(json.dumps({
+            "available": True, "faces": faces,
+        }).encode())
+
+    await nc.subscribe("ai.face.analyze", cb=handle_face_analyze)
+    logger.info("Subscribed to ai.face.analyze")
+
     # Распознавание речи из голосовых сообщений.
     #
     # Нужно Telegram-боту: оператор наговаривает вопрос («что происходит на
@@ -921,6 +999,82 @@ async def main():
 
     await nc.subscribe("ai.tts.speak", cb=handle_tts)
     logger.info("Subscribed to ai.tts.speak")
+
+    # Голосовой эмбеддинг картотеки: тот же CAMPPlus, что был в speaker-id.
+    #
+    # Модель живёт здесь, потому что вектор нужен и API картотеки (приёмка
+    # сэмплов, идентификация уттеранса), и аудио-конвейеру (непрерывная
+    # идентификация речи). Отдельный сервис означал бы второй экземпляр
+    # модели на видеокарте и сетевой хоп на каждый фрагмент.
+    # Глобальный выключатель: та же переменная, что и у backend. Выключено --
+    # модель не грузится вовсе, и детектор ведёт себя как апстрим.
+    voice_enabled = voice_registry_enabled()
+    voice_embedder = VoiceEmbedder() if voice_enabled else None
+    if voice_embedder is not None:
+        threading.Thread(target=voice_embedder.load, daemon=True).start()
+
+    async def handle_voice_embed(msg):
+        """Звук -> вектор 512. Ошибка модели не маскируется пустым вектором."""
+        if voice_embedder is None or not voice_embedder.available:
+            error = ("voice registry is disabled" if voice_embedder is None
+                     else (voice_embedder.error or "голосовая модель не готова"))
+            await msg.respond(json.dumps({
+                "available": False, "error": error,
+            }, ensure_ascii=False).encode())
+            return
+        try:
+            payload = json.loads(msg.data.decode("utf-8"))
+            raw = base64.b64decode(payload.get("audio") or "")
+            pcm16 = bool(payload.get("pcm16"))
+            rate = int(payload.get("sample_rate") or 16000)
+        except Exception:
+            await msg.respond(json.dumps({
+                "available": True, "error": "bad request",
+            }, ensure_ascii=False).encode())
+            return
+        if not raw:
+            await msg.respond(json.dumps({
+                "available": True, "error": "empty audio",
+            }, ensure_ascii=False).encode())
+            return
+
+        def work():
+            if pcm16:
+                pcm = np.frombuffer(raw, dtype=np.int16)
+                fs = rate
+            else:
+                pcm, fs = decode_audio(raw)
+            vector = voice_embedder.embed_pcm16(pcm, fs)
+            # Качество меряем на том же PCM, из которого посчитан вектор:
+            # приёмка сэмплов отбрасывает тихие и клипованные записи, и
+            # бэкенду нужны честные числа, а не оценка по длине файла.
+            level = pcm.astype(np.float32)
+            duration = len(level) / float(fs)
+            peak = int(np.max(np.abs(level))) if len(level) else 0
+            rms = float(np.sqrt(np.mean(level.astype(np.float64) ** 2))) if len(level) else 0.0
+            clip = float(np.mean(np.abs(level) >= 32700)) if len(level) else 0.0
+            return vector, duration, peak, rms, clip
+
+        try:
+            vector, duration, peak, rms, clip = await asyncio.get_running_loop().run_in_executor(None, work)
+        except Exception as e:
+            logger.warning(f"не удалось посчитать голосовой вектор: {e}")
+            await msg.respond(json.dumps({
+                "available": True, "error": str(e),
+            }, ensure_ascii=False).encode())
+            return
+        await msg.respond(json.dumps({
+            "available": True,
+            "vector": [round(float(x), 6) for x in vector],
+            "dim": int(len(vector)),
+            "duration_sec": round(duration, 3),
+            "peak": peak,
+            "rms": round(rms, 1),
+            "clip_frac": round(clip, 4),
+        }).encode())
+
+    await nc.subscribe("ai.voice.embed", cb=handle_voice_embed)
+    logger.info("Subscribed to ai.voice.embed")
 
     # Сколько событий одновременно ждут снимок. Публикатор отдаёт не больше
     # нескольких снимков сразу, поэтому ждущие задачи ограничиваем: иначе
@@ -1894,6 +2048,7 @@ async def main():
             config_store=config_store,
             go2rtc_host=go2rtc_host,
             model_path=os.getenv("AUDIO_MODEL_PATH", ""),
+            voice_embedder=voice_embedder,
         )
         audio_task = asyncio.create_task(pipeline.run())
 

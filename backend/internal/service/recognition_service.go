@@ -24,10 +24,14 @@ type RecognitionService struct {
 
 	cacheTTL time.Duration
 
-	mu       sync.RWMutex
-	faces    []faceEntry
-	plates   map[string]domain.KnownPlate
-	facesAt  time.Time
+	mu      sync.RWMutex
+	faces   []faceEntry
+	plates  map[string]domain.KnownPlate
+	facesAt time.Time
+	// facesGen растёт при каждой инвалидации. Чтение БД занимает время, и
+	// без поколения refresh, начатый ДО записи сэмпла, отметил бы кэш свежим
+	// уже ПОСЛЕ неё — новый кадр остался бы невидим до истечения TTL.
+	facesGen uint64
 	platesAt time.Time
 }
 
@@ -45,6 +49,10 @@ type faceEntry struct {
 // RecognitionRepository — доступ к справочникам.
 type RecognitionRepository interface {
 	FaceEmbeddings(ctx context.Context) (map[string][]float32, error)
+	// FaceSampleEmbeddings — все векторы датасета, по одному на кадр.
+	// Максимум по ним устойчивее одного усреднённого вектора: на живых
+	// кадрах усреднение смывает ракурс и освещение.
+	FaceSampleEmbeddings(ctx context.Context) (map[string][][]float32, error)
 	ListFaces(ctx context.Context, withDisabled bool) ([]domain.KnownFace, error)
 	ListPlates(ctx context.Context, withDisabled bool) ([]domain.KnownPlate, error)
 	GetRecognitionSettings(ctx context.Context) (*domain.RecognitionSettings, error)
@@ -147,6 +155,42 @@ type faceMatch struct {
 	similarity float64
 }
 
+// MatchFaceScores возвращает лучшую близость по каждому человеку.
+//
+// Нужно при приёмке сэмпла: кадр, похожий на ДРУГОГО человека, нельзя
+// добавлять в галерею — иначе распознавание начнёт путать людей.
+func (s *RecognitionService) MatchFaceScores(embedding []float32) map[string]float64 {
+	out := make(map[string]float64)
+	targetNorm := vectorNorm(embedding)
+	if targetNorm == 0 {
+		return out
+	}
+	for _, e := range s.loadFaces() {
+		if len(e.embedding) != len(embedding) {
+			continue
+		}
+		sim := cosineSimilarity(embedding, targetNorm, e.embedding, e.norm)
+		// Ключ создаётся и при нуле/минусе: отсутствие имени в списке
+		// читалось бы как «человека нет в справочнике».
+		if cur, ok := out[e.name]; !ok || sim > cur {
+			out[e.name] = sim
+		}
+	}
+	return out
+}
+
+// InvalidateFaces сбрасывает кэш справочника.
+//
+// Без вызова после записи новый сэмпл не участвует в распознавании
+// до истечения 30-секундного TTL — проверка «добавили и сразу спросили»
+// при этом проходит на старых данных и выглядит как рабочая.
+func (s *RecognitionService) InvalidateFaces() {
+	s.mu.Lock()
+	s.facesGen++
+	s.facesAt = time.Time{}
+	s.mu.Unlock()
+}
+
 // bestFaceMatch ищет самое похожее лицо в справочнике.
 func (s *RecognitionService) bestFaceMatch(embedding []float32) *faceMatch {
 	entries := s.loadFaces()
@@ -202,6 +246,12 @@ func (s *RecognitionService) refreshFaces() []faceEntry {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
+	// Поколение запоминается ДО чтения: если за время чтения кэш
+	// инвалидировали (записали сэмпл), результат уже устарел.
+	s.mu.RLock()
+	gen := s.facesGen
+	s.mu.RUnlock()
+
 	faces, err := s.repo.ListFaces(ctx, false)
 	if err != nil {
 		log.Warn().Err(err).Msg("не удалось обновить кэш лиц")
@@ -219,23 +269,42 @@ func (s *RecognitionService) refreshFaces() []faceEntry {
 		log.Warn().Err(err).Msg("не удалось загрузить эмбеддинги лиц")
 		embeddings = map[string][]float32{}
 	}
+	samples, err := s.repo.FaceSampleEmbeddings(ctx)
+	if err != nil {
+		log.Warn().Err(err).Msg("не удалось загрузить сэмплы лиц")
+		samples = map[string][][]float32{}
+	}
 
-	entries := make([]faceEntry, 0, len(faces))
+	// Один faceEntry на сэмпл: bestFaceMatch берёт максимум по всем
+	// записям с одинаковым id, что и есть максимум косинуса по датасету.
+	// Старый вектор остаётся запасным для лиц без сэмплов.
+	entries := make([]faceEntry, 0, len(faces)+len(samples))
 	for _, f := range faces {
-		emb := embeddings[f.ID.String()]
-		if len(emb) == 0 {
-			continue // лицо без биометрии в сравнении не участвует
+		vectors := samples[f.ID.String()]
+		if len(vectors) == 0 {
+			vectors = [][]float32{embeddings[f.ID.String()]}
 		}
-		entries = append(entries, faceEntry{
-			id:        f.ID,
-			name:      f.Name,
-			blocked:   f.IsBlocked,
-			embedding: emb,
-			norm:      vectorNorm(emb),
-		})
+		for _, emb := range vectors {
+			if len(emb) == 0 {
+				continue // лицо без биометрии в сравнении не участвует
+			}
+			entries = append(entries, faceEntry{
+				id:        f.ID,
+				name:      f.Name,
+				blocked:   f.IsBlocked,
+				embedding: emb,
+				norm:      vectorNorm(emb),
+			})
+		}
 	}
 
 	s.mu.Lock()
+	if s.facesGen != gen {
+		// Пока читали, кэш инвалидировали: не отмечаем его свежим, следующий
+		// запрос перечитает БД и увидит только что записанный сэмпл.
+		s.mu.Unlock()
+		return entries
+	}
 	s.faces = entries
 	s.facesAt = time.Now()
 	s.mu.Unlock()

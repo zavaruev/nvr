@@ -1040,6 +1040,89 @@ func (s *CameraService) removeStreamPath(pathName string) error {
 	return nil
 }
 
+// InternalRTSPBase возвращает адрес RTSP go2rtc без завершающего слэша.
+//
+// Один источник для двух потребителей: по нему регистрируется алиас
+// комнаты, и он же уходит голосовому шлюзу в source_url. Две копии правила
+// «env или значение по умолчанию» разошлись бы молча, и шлюз читал бы не тот
+// поток, который зарегистрировали.
+func (s *CameraService) InternalRTSPBase() string {
+	return rtspBaseFromEnv()
+}
+
+// EnsureRoomAlias регистрирует имя комнаты в go2rtc как АЛИАС внутреннего
+// потока камеры: rtsp://<go2rtc>/<room> -> rtsp://<go2rtc>/<camera uuid>.
+//
+// Почему алиас, а не адрес камеры: прямой адрес добавил бы вторую RTSP-сессию
+// к камере, а у неё ограниченный бюджет подключений (в AGENTS.md записан
+// случай «453 Live memory budget is full»). Так уже настроен живой стенд:
+// комнатные потоки go2rtc указывают на внутренние потоки по UUID.
+// Идемпотентно и ДЕШЕВО: PUT по уже существующему потоку заставляет go2rtc
+// пересоздавать producer, а это ровно та операция, из-за которой камера
+// однажды забила очередь отправки и перестала отвечать по RTSP (AGENTS.md,
+// 05.10.2026: abandoned offer -> Send-Q 193712). Поэтому сначала читаем.
+func (s *CameraService) EnsureRoomAlias(ctx context.Context, room string, cameraID uuid.UUID) error {
+	src := s.InternalRTSPBase() + "/" + cameraID.String()
+	if same, known := s.streamSourceIs(room, src); known && same {
+		log.Info().Str("path", room).Str("source", src).
+			Msg("go2rtc stream already points at the alias, nothing to do")
+		return nil
+	}
+	s.addStreamPath(room, src, false)
+	// putStreamPath в апстриме только пишет об ошибке в журнал. Для комнаты
+	// этого мало: включённая, но не зарегистрированная комната молчит, а
+	// оператор видит «включено». Поэтому перечитываем и требуем совпадения;
+	// неудачное чтение тоже считаем отказом -- лучше не включить, чем
+	// включить вслепую.
+	if same, known := s.streamSourceIs(room, src); !known || !same {
+		return fmt.Errorf("go2rtc не подтвердил поток %s", room)
+	}
+	return nil
+}
+
+// streamSourceIs смотрит, что go2rtc уже знает о потоке.
+//
+// known=false означает «прочитать не удалось»: тогда вызывающий поступает
+// как раньше (PUT), потому что отказ записи хуже лишнего пересоздания.
+func (s *CameraService) streamSourceIs(room, want string) (same, known bool) {
+	resp, err := s.client.Get(s.mediaAPI + "/api/streams?src=" + url.QueryEscape(room))
+	if err != nil {
+		return false, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false, false
+	}
+	var payload struct {
+		Producers []struct {
+			URL string `json:"url"`
+		} `json:"producers"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return false, false
+	}
+	for _, p := range payload.Producers {
+		if p.URL == want {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// PlaybackCredentials отдаёт логин/пароль камеры для её динамика.
+//
+// Голосовому шлюзу они нужны вместе с адресом /play_audio: камера с другим
+// паролем слышала бы, но отвечала в тишину (401), а это неотличимо от
+// «динамик не работает».
+func (s *CameraService) PlaybackCredentials(ctx context.Context, id uuid.UUID) (string, string, error) {
+	cam, err := s.repo.GetByID(ctx, id)
+	if err != nil {
+		return "", "", err
+	}
+	user, pass := credentialsFromSettings(cam.Settings)
+	return user, pass, nil
+}
+
 func (s *CameraService) Update(ctx context.Context, id uuid.UUID, req domain.UpdateCameraRequest) (*domain.Camera, error) {
 	cam, err := s.repo.GetByID(ctx, id)
 	if err != nil {

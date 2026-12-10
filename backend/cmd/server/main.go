@@ -12,6 +12,8 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -286,8 +288,24 @@ func main() {
 	// с событиями, результат попадает в detection_events и в триггер записи.
 	recognitionRepo := postgres.NewRecognitionRepo(db)
 	recognitionSvc := service.NewRecognitionService(recognitionRepo)
+	// Голосовая галерея картотеки: тот же справочник known_faces, но
+	// сравнение -- по голосовым сэмплам. Порог читается из окружения:
+	// он калибруется на живых записях, и вписывать догадку в код нельзя.
+	voiceThreshold := 0.4
+	if raw := strings.TrimSpace(os.Getenv("VOICE_MATCH_THRESHOLD")); raw != "" {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 {
+			voiceThreshold = v
+		}
+	}
+	voiceSvc := service.NewVoiceService(recognitionRepo, voiceThreshold)
 	if detSubscriber != nil {
 		detSubscriber.WithRecognition(recognitionSvc)
+		// Подписывать речь говорящим должен тот же подписчик, что пишет
+		// audio_events: иначе подпись и событие разошлись бы во времени.
+		// Выключенная надстройка оставляет речь без подписи, как в апстриме.
+		if handlers.VoiceRegistryEnabledFromEnv() {
+			detSubscriber.WithVoiceMatcher(voiceSvc)
+		}
 	}
 
 	// Запись видео: ffmpeg пишет сегменты, менеджер собирает клипы по событиям.
@@ -820,6 +838,34 @@ func main() {
 		}
 	}
 
+	// Анализ кадра для датасета лиц: все лица сразу с рамками и качеством.
+	// Отдельный клиент от ai.face.embed — тому нужен один вектор, а здесь
+	// каждый кадр датасета нужно оценить целиком.
+	var faceAnalyzer *natspkg.FaceAnalyzer
+	if cfg.NatsURL != "" {
+		fa, faErr := natspkg.NewFaceAnalyzer(cfg.NatsURL)
+		if faErr != nil {
+			log.Warn().Err(faErr).Msg("датасет лиц недоступен: нет связи с NATS")
+		} else {
+			defer fa.Close()
+			faceAnalyzer = fa
+		}
+	}
+
+	// Голосовой вектор для картотеки: считает детектор, там же CAMPPlus.
+	// Отдельный клиент от подписчика аудио: тот только принимает события,
+	// а здесь нужен запрос-ответ на ai.voice.embed.
+	var voiceEmbedder *natspkg.VoiceEmbedder
+	if cfg.NatsURL != "" {
+		ve, veErr := natspkg.NewVoiceEmbedder(cfg.NatsURL)
+		if veErr != nil {
+			log.Warn().Err(veErr).Msg("картотека голосов недоступна: нет связи с NATS")
+		} else {
+			defer ve.Close()
+			voiceEmbedder = ve
+		}
+	}
+
 	// Смысловые сохранённые поиски сравнивают вектор кадра с вектором
 	// запроса. Модель та же, что считает векторы событий, поэтому
 	// подключаем её здесь, когда она уже создана. nil — поиски остаются
@@ -1095,6 +1141,10 @@ func main() {
 		// nil допустим: тогда поиск по описанию отвечает «модель недоступна».
 		Embedder:         embedder,
 		FaceEmbedder:     faceEmbedder,
+		FaceAnalyzer:     faceAnalyzer,
+		RecognitionSvc:   recognitionSvc,
+		VoiceEmbedder:    voiceEmbedder,
+		VoiceSvc:         voiceSvc,
 		TelegramSpeaker:  tgSpeaker,
 		TelegramBot:      tgBot,
 		LLM:              llmClient,
@@ -1102,6 +1152,7 @@ func main() {
 		WatchSvc:         watchSvc,
 		Go2rtcAPI:        cfg.Go2rtcAPI,
 		Go2rtcPublicHost: cfg.Go2rtcPublicHost,
+		NatsURL:          cfg.NatsURL,
 		Scanner:          scanner,
 		VideoRepo:        videoRepo,
 		StorageSvc:       storageSvc,
@@ -1172,6 +1223,8 @@ func main() {
 	<-quit
 	log.Info().Msg("shutting down...")
 
+	// MQTT-шина останавливается до сервера: она успевает опубликовать
+	// stopped в available, и Home Assistant не ждёт Will-сообщения.
 	if mqttCancel != nil {
 		mqttCancel()
 		// Ждём публикации stopped и штатного отключения: иначе процесс

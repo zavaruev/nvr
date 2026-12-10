@@ -1,10 +1,12 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -30,6 +32,14 @@ type AudioHandler struct {
 	// `#backchannel=1`. Из-за этого камера с работающим динамиком
 	// (OpenIPC/Majestic, 192.168.1.121) считалась камерой без него.
 	backchannelURL func(cameraID uuid.UUID) string
+	// cameraInfo отдаёт камеру: для подключения к голосовому шлюзу нужны её
+	// имя (оно же имя комнаты) и признак «включена». nil в тестах означает
+	// «источника нет» — проверки, которым нужна камера, тогда пропускаются.
+	cameraInfo func(context.Context, uuid.UUID) (*domain.Camera, error)
+	// streamAlias регистрирует имя комнаты в go2rtc. Шлюз читает поток по
+	// имени комнаты, поэтому включение без алиаса подняло бы комнату
+	// против несуществующего потока.
+	streamAlias func(context.Context, uuid.UUID, string) error
 }
 
 func NewAudioHandler(repo *postgres.AudioRepo, audio *service.AudioService) *AudioHandler {
@@ -46,6 +56,20 @@ func (h *AudioHandler) WithCameraSource(fn func(cameraID uuid.UUID) string) *Aud
 // обратного аудиоканала.
 func (h *AudioHandler) WithBackchannelSource(fn func(cameraID uuid.UUID) string) *AudioHandler {
 	h.backchannelURL = fn
+	return h
+}
+
+// WithCameraInfo подключает поиск камеры по id: правила подключения к
+// голосовому шлюзу проверяют её имя и состояние.
+func (h *AudioHandler) WithCameraInfo(fn func(context.Context, uuid.UUID) (*domain.Camera, error)) *AudioHandler {
+	h.cameraInfo = fn
+	return h
+}
+
+// WithStreamAlias подключает регистрацию комнаты в go2rtc перед включением
+// камеры в голосовом шлюзе.
+func (h *AudioHandler) WithStreamAlias(fn func(context.Context, uuid.UUID, string) error) *AudioHandler {
+	h.streamAlias = fn
 	return h
 }
 
@@ -106,6 +130,51 @@ func (h *AudioHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if err := validateAudioSettings(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
+	}
+	if err := validateVoiceGatewaySettings(req.VoiceGatewaySettings); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+
+	// Подключение к голосовому шлюзу требует живой камеры: шлюз поднимает
+	// комнату по её потоку, имени и микрофону. Выключенная камера отвечает
+	// 409 (это состояние, а не ошибка запроса), остальные нарушения — 400.
+	// Интерфейс блокирует галочку заранее, но блокировка в UI ничего не
+	// доказывает: правило живёт здесь.
+	if req.VoiceGatewayEnabled != nil && *req.VoiceGatewayEnabled && h.cameraInfo != nil {
+		cam, err := h.cameraInfo(r.Context(), id)
+		if err != nil || cam == nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "камера не найдена"})
+			return
+		}
+		if !cam.Enabled {
+			writeJSON(w, http.StatusConflict, map[string]string{
+				"error": "камера выключена: включите её, чтобы подключить голосовой шлюз",
+			})
+			return
+		}
+		// Микрофон: присланное значение важнее сохранённого, а сохранённое
+		// читаем без создания строки.
+		hasMic := false
+		if req.HasMicrophone != nil {
+			hasMic = *req.HasMicrophone
+		} else if cur, _ := h.repo.GetSettingsIfExists(r.Context(), id); cur != nil {
+			hasMic = cur.HasMicrophone
+		}
+		if err := validateVoiceEnable(cam.Name, cam.Enabled, hasMic); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		// Алиас регистрируется ДО сохранения: если go2rtc его не принял,
+		// включённая комната молчала бы, а оператор видел бы «включено».
+		if h.streamAlias != nil {
+			if err := h.streamAlias(r.Context(), cam.ID, cam.Name); err != nil {
+				writeJSON(w, http.StatusBadGateway, map[string]string{
+					"error": "не удалось зарегистрировать поток " + cam.Name + " в go2rtc: " + err.Error(),
+				})
+				return
+			}
+		}
 	}
 
 	s, err := h.repo.UpdateSettings(r.Context(), id, req)
@@ -360,6 +429,102 @@ func validateAudioSettings(req *domain.UpdateAudioSettingsRequest) error {
 				return errStr("unknown audio event class: " + e)
 			}
 		}
+	}
+	return nil
+}
+
+// voiceSettingSpec описывает допустимое переопределение комнаты голосового
+// шлюза: тип, границы и закрытый список значений. Список ЗАКРЫТ, потому что
+// шлюз молча игнорирует незнакомые ключи: опечатка без отказа выглядела бы
+// как «настроено, но почему-то не действует».
+type voiceSettingSpec struct {
+	kind    string // "string" | "bool" | "number"
+	min     float64
+	max     float64
+	choices []string
+	// nonEmpty требуем содержимое: пустая wake-модель означала бы «тихо
+	// вернуться к акустической голове», хотя галочка говорит «включено».
+	nonEmpty bool
+}
+
+var voiceSettingSpecs = map[string]voiceSettingSpec{
+	"wake_word":        {kind: "string", nonEmpty: true},
+	"wake_vosk_model":  {kind: "string", nonEmpty: true},
+	"wake_threshold":   {kind: "number", min: 0, max: 1},
+	"wake_highpass_hz": {kind: "number", min: 0, max: 1000},
+	"pause_endpoint":   {kind: "bool"},
+	"streaming_stt":    {kind: "bool"},
+	"webrtc":           {kind: "bool"},
+	"attention_pip":    {kind: "bool"},
+	"followup":         {kind: "string", choices: []string{"none", "question", "all"}},
+}
+
+// validateVoiceGatewaySettings проверяет переопределения комнаты.
+// nil/пустой объект допустим: это «всё по умолчанию шлюза».
+func validateVoiceGatewaySettings(settings map[string]any) error {
+	for key, value := range settings {
+		spec, ok := voiceSettingSpecs[key]
+		if !ok {
+			return errStr("unknown voice setting: " + key)
+		}
+		switch spec.kind {
+		case "string":
+			s, ok := value.(string)
+			if !ok {
+				return errStr("voice setting " + key + " must be a string")
+			}
+			if spec.nonEmpty && strings.TrimSpace(s) == "" {
+				return errStr("voice setting " + key + " must not be empty")
+			}
+			if len(spec.choices) > 0 {
+				found := false
+				for _, c := range spec.choices {
+					if s == c {
+						found = true
+					}
+				}
+				if !found {
+					return errStr("voice setting " + key + " must be one of: " + strings.Join(spec.choices, ", "))
+				}
+			}
+		case "bool":
+			if _, ok := value.(bool); !ok {
+				return errStr("voice setting " + key + " must be true or false")
+			}
+		case "number":
+			// JSON-декодер даёт float64; int принимаем на случай вызова из кода.
+			var n float64
+			switch v := value.(type) {
+			case float64:
+				n = v
+			case int:
+				n = float64(v)
+			default:
+				return errStr("voice setting " + key + " must be a number")
+			}
+			if n < spec.min || n > spec.max {
+				return errStr("voice setting " + key + " is out of range")
+			}
+		}
+	}
+	return nil
+}
+
+// voiceRoomNameRe: имя камеры становится именем комнаты шлюза, из него
+// строятся env-подобные ключи (верхний регистр, дефис сохраняется) и запись
+// в таблицу Area роутера. Латиница, цифры и дефис — как у живых имён.
+var voiceRoomNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+
+// validateVoiceEnable проверяет, можно ли подключить камеру к шлюзу.
+func validateVoiceEnable(name string, cameraEnabled, hasMic bool) error {
+	if !cameraEnabled {
+		return errStr("камера выключена: включите её, чтобы подключить голосовой шлюз")
+	}
+	if !voiceRoomNameRe.MatchString(name) {
+		return errStr("имя камеры должно быть латиницей в нижнем регистре: строчные буквы, цифры и дефис")
+	}
+	if !hasMic {
+		return errStr("у камеры нет микрофона: голосовому шлюзу нечего слушать")
 	}
 	return nil
 }

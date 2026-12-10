@@ -35,6 +35,8 @@ var ErrNotFound = errors.New("запись не найдена")
 func (r *RecognitionRepo) ListFaces(ctx context.Context, withDisabled bool) ([]domain.KnownFace, error) {
 	q := `
 		SELECT id, name, note, COALESCE(photo_path,''), is_blocked, enabled,
+		       COALESCE(honorific,''), COALESCE(telegram_chat_ids,''),
+		       COALESCE(tts_voice,''),
 		       created_at, updated_at, embedding IS NOT NULL
 		FROM known_faces`
 	if !withDisabled {
@@ -52,7 +54,8 @@ func (r *RecognitionRepo) ListFaces(ctx context.Context, withDisabled bool) ([]d
 	for rows.Next() {
 		var f domain.KnownFace
 		if err := rows.Scan(&f.ID, &f.Name, &f.Note, &f.PhotoPath, &f.IsBlocked,
-			&f.Enabled, &f.CreatedAt, &f.UpdatedAt, &f.HasEmbedding); err != nil {
+			&f.Enabled, &f.Honorific, &f.TelegramChatIDs, &f.TTSVoice,
+			&f.CreatedAt, &f.UpdatedAt, &f.HasEmbedding); err != nil {
 			return nil, fmt.Errorf("scan face: %w", err)
 		}
 		out = append(out, f)
@@ -60,14 +63,42 @@ func (r *RecognitionRepo) ListFaces(ctx context.Context, withDisabled bool) ([]d
 	return out, rows.Err()
 }
 
+// GetFaceByName ищет человека по имени без учёта регистра.
+//
+// Нужен совместимому /enroll: внешние сервисы присылают имя, а не UUID,
+// и повторный enroll того же человека не должен заводить вторую карточку.
+func (r *RecognitionRepo) GetFaceByName(ctx context.Context, name string) (*domain.KnownFace, error) {
+	var f domain.KnownFace
+	err := r.db.QueryRow(ctx, `
+		SELECT id, name, note, COALESCE(photo_path,''), is_blocked, enabled,
+		       COALESCE(honorific,''), COALESCE(telegram_chat_ids,''),
+		       COALESCE(tts_voice,''),
+		       created_at, updated_at, embedding IS NOT NULL
+		FROM known_faces WHERE lower(name) = lower($1)
+		ORDER BY created_at LIMIT 1`, name,
+	).Scan(&f.ID, &f.Name, &f.Note, &f.PhotoPath, &f.IsBlocked, &f.Enabled,
+		&f.Honorific, &f.TelegramChatIDs, &f.TTSVoice,
+		&f.CreatedAt, &f.UpdatedAt, &f.HasEmbedding)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get face by name: %w", err)
+	}
+	return &f, nil
+}
+
 // GetFace возвращает одну запись справочника лиц.
 func (r *RecognitionRepo) GetFace(ctx context.Context, id uuid.UUID) (*domain.KnownFace, error) {
 	var f domain.KnownFace
 	err := r.db.QueryRow(ctx, `
 		SELECT id, name, note, COALESCE(photo_path,''), is_blocked, enabled,
+		       COALESCE(honorific,''), COALESCE(telegram_chat_ids,''),
+		       COALESCE(tts_voice,''),
 		       created_at, updated_at, embedding IS NOT NULL
 		FROM known_faces WHERE id = $1`, id,
 	).Scan(&f.ID, &f.Name, &f.Note, &f.PhotoPath, &f.IsBlocked, &f.Enabled,
+		&f.Honorific, &f.TelegramChatIDs, &f.TTSVoice,
 		&f.CreatedAt, &f.UpdatedAt, &f.HasEmbedding)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -81,11 +112,13 @@ func (r *RecognitionRepo) GetFace(ctx context.Context, id uuid.UUID) (*domain.Kn
 // CreateFace добавляет лицо в справочник.
 func (r *RecognitionRepo) CreateFace(ctx context.Context, f *domain.KnownFace, embedding []float32) error {
 	return r.db.QueryRow(ctx, `
-		INSERT INTO known_faces (name, note, photo_path, embedding, is_blocked, enabled)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO known_faces
+		    (name, note, photo_path, embedding, is_blocked, enabled,
+		     honorific, telegram_chat_ids, tts_voice)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING id, created_at, updated_at`,
 		f.Name, f.Note, nullIfEmpty(f.PhotoPath), embeddingToFloats(embedding),
-		f.IsBlocked, true,
+		f.IsBlocked, true, f.Honorific, f.TelegramChatIDs, f.TTSVoice,
 	).Scan(&f.ID, &f.CreatedAt, &f.UpdatedAt)
 }
 
@@ -109,6 +142,15 @@ func (r *RecognitionRepo) UpdateFace(ctx context.Context, id uuid.UUID, req doma
 	}
 	if req.IsBlocked != nil {
 		add("is_blocked", *req.IsBlocked)
+	}
+	if req.Honorific != nil {
+		add("honorific", *req.Honorific)
+	}
+	if req.TelegramChatIDs != nil {
+		add("telegram_chat_ids", *req.TelegramChatIDs)
+	}
+	if req.TTSVoice != nil {
+		add("tts_voice", *req.TTSVoice)
 	}
 	if req.Enabled != nil {
 		add("enabled", *req.Enabled)
@@ -159,6 +201,15 @@ func (r *RecognitionRepo) MergeFaces(ctx context.Context, target uuid.UUID,
 		WHERE matched_id = ANY($3)`, target, name, sources)
 	if err != nil {
 		return 0, fmt.Errorf("merge faces events: %w", err)
+	}
+
+	// Сэмплы дублей переносим на основную карточку ДО удаления: у face_samples
+	// внешний ключ ON DELETE CASCADE, и без этого весь датасет объединяемых
+	// людей молча исчезал бы вместе со строками справочника.
+	if _, err := tx.Exec(ctx,
+		`UPDATE face_samples SET face_id = $1 WHERE face_id = ANY($2)`,
+		target, sources); err != nil {
+		return 0, fmt.Errorf("merge faces samples: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx,

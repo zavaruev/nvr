@@ -63,6 +63,15 @@ type RecognitionMatcher interface {
 	MatchPlate(ctx context.Context, plate string) domain.MatchResult
 }
 
+// VoiceMatcher подписывает аудио-событие именем говорящего.
+//
+// Интерфейс, а не сервис: пакет nats не должен зависеть от service --
+// сервис уже импортирует nats (вебхуки), и обратная зависимость замкнула
+// бы цикл импортов.
+type VoiceMatcher interface {
+	MatchVoice(ctx context.Context, embedding []float32) domain.MatchResult
+}
+
 // DetectionSubscriber подписывается на NATS и сохраняет детекции в БД
 type DetectionSubscriber struct {
 	nc        *nats.Conn
@@ -70,7 +79,10 @@ type DetectionSubscriber struct {
 	storage   SnapshotSaver
 	recorder  EventRecorder
 	recognize RecognitionMatcher
-	notifier  Notifier
+	// voice -- голосовая галерея картотеки. nil допустим: речь сохраняется
+	// без подписи говорящего.
+	voice    VoiceMatcher
+	notifier Notifier
 	// webhooks рассылает события внешним подписчикам (умный дом).
 	webhooks WebhookDispatcher
 	// mqtt публикует события в MQTT-шину в формате Frigate.
@@ -355,6 +367,12 @@ func (s *DetectionSubscriber) WithLive(b LiveBroadcaster) *DetectionSubscriber {
 	return s
 }
 
+// WithVoiceMatcher подключает голосовую галерею картотеки.
+func (s *DetectionSubscriber) WithVoiceMatcher(m VoiceMatcher) *DetectionSubscriber {
+	s.voice = m
+	return s
+}
+
 func (s *DetectionSubscriber) Start(ctx context.Context) error {
 	// Подписываемся на все детекции со всех камер
 	_, err := s.nc.Subscribe("cameras.*.detection", func(msg *nats.Msg) {
@@ -523,6 +541,32 @@ type AudioEventMessage struct {
 	Metadata    map[string]any `json:"metadata,omitempty"`
 }
 
+// voiceEmbedding достаёт вектор говорящего из метаданных события.
+//
+// После разбора JSON числа приходят float64; float32/int терпим на случай
+// события, собранного в коде или в тесте без сериализации.
+func voiceEmbedding(meta map[string]any) []float32 {
+	if meta == nil {
+		return nil
+	}
+	raw, ok := meta["voice_embedding"].([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]float32, 0, len(raw))
+	for _, v := range raw {
+		switch n := v.(type) {
+		case float64:
+			out = append(out, float32(n))
+		case float32:
+			out = append(out, n)
+		case int:
+			out = append(out, float32(n))
+		}
+	}
+	return out
+}
+
 // saveAudioEvent сохраняет найденное звуковое событие.
 //
 // Проверяем, что камера существует, иначе событие потеряется из-за
@@ -546,6 +590,30 @@ func (s *DetectionSubscriber) saveAudioEvent(ctx context.Context, ev *AudioEvent
 	}
 
 	eventTime := time.Unix(int64(ev.Timestamp), int64((ev.Timestamp-float64(int64(ev.Timestamp)))*1e9))
+
+	// Речь подписываем говорящим: вектор посчитал аудио-конвейер детектора,
+	// а галерея голосов живёт здесь. Сам вектор в журнал не попадает --
+	// это биометрия, и хранить её в metadata незачем.
+	if emb := voiceEmbedding(ev.Metadata); len(emb) > 0 {
+		speaker := ""
+		if s.voice != nil {
+			m := s.voice.MatchVoice(ctx, emb)
+			if m.Type != domain.MatchUnknown {
+				speaker = m.Name
+				ev.Metadata["speaker"] = m.Name
+				ev.Metadata["speaker_id"] = m.ID.String()
+				ev.Metadata["speaker_type"] = string(m.Type)
+			}
+		}
+		if speaker == "" {
+			// Пустая строка, а не отсутствие ключа: «речь была, говорящего
+			// не узнали» -- честный факт, и UI отличает его от старых
+			// событий, где подписи не было вовсе.
+			ev.Metadata["speaker"] = ""
+		}
+		delete(ev.Metadata, "voice_embedding")
+	}
+
 	metadata, _ := json.Marshal(ev.Metadata)
 
 	_, err = s.db.Exec(ctx, `

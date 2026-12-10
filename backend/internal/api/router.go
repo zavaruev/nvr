@@ -95,6 +95,9 @@ type RouterConfig struct {
 	// Go2rtcAPI — адрес API медиасервера со схемой: через него бэкенд
 	// проксирует HLS-запросы браузера.
 	Go2rtcAPI string
+	// NatsURL отдаётся голосовому шлюзу в списке камер: публикация
+	// wake-событий не должна требовать отдельной настройки на шлюзе.
+	NatsURL string
 	// Адрес медиасервера (go2rtc) для браузера оператора.
 	Go2rtcPublicHost string
 	Scanner          *service.CameraScanner
@@ -108,6 +111,20 @@ type RouterConfig struct {
 	// FaceEmbedder — модель «снимок → вектор лица». Нужна, чтобы назвать
 	// человека задним числом: у старых событий вектор лица не сохранён.
 	FaceEmbedder handlers.FaceEmbedder
+	// FaceAnalyzer — анализ кадра на все лица с качеством. Нужен интеграции
+	// датасета; отделён от JWT-пользователей своим токеном.
+	FaceAnalyzer handlers.FaceAnalyzer
+	// RecognitionSvc — тот же экземпляр, что используют детекции: иначе
+	// invalidation после записи сэмпла обновит чужой кэш, и новые кадры
+	// начнут влиять на распознавание только через 30 секунд.
+	RecognitionSvc *service.RecognitionService
+	// VoiceEmbedder -- вектор говорящего из детектора. nil допустим:
+	// голосовая картотека тогда честно отвечает «недоступно», а остальное
+	// работает как раньше.
+	VoiceEmbedder handlers.VoiceEmbedder
+	// VoiceSvc -- кэш голосовой галереи и сравнение. Тот же экземпляр нужен
+	// подписчику аудио-событий, чтобы подписывать речь говорящим.
+	VoiceSvc *service.VoiceService
 	// LLM — разбор запроса оператора языковой моделью. nil — словарь.
 	LLM *llm.Client
 	// TelegramSpeaker — синтез речи для голосовых ответов бота. nil —
@@ -405,6 +422,16 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	if cfg.FaceEmbedder != nil {
 		recogH.WithFaceEmbedder(cfg.FaceEmbedder)
 	}
+	// Интеграция лиц работает на отдельном токене и не зависит от того,
+	// есть ли пользовательский JWT: шлюз и демон захвата — не операторы.
+	faceIntH := handlers.NewFaceIntegrationHandler(
+		postgres.NewRecognitionRepo(cfg.DB), cfg.FaceAnalyzer,
+		cfg.RecognitionSvc, cfg.StorageSvc,
+	)
+	// Голосовая половина картотеки: приём сэмплов, идентификация и
+	// совместимый с identity фасад профилей.
+	voiceRegH := handlers.NewVoiceRegistryHandler(
+		postgres.NewRecognitionRepo(cfg.DB), cfg.VoiceEmbedder, cfg.VoiceSvc)
 
 	settingsRepo := postgres.NewDetectionSettingsRepo(cfg.DB)
 
@@ -464,7 +491,8 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		settingsRepo,
 	)
 
-	audioH := handlers.NewAudioHandler(postgres.NewAudioRepo(cfg.DB), cfg.AudioSvc) // Адрес камеры нужен, чтобы определить аудиокодек через ffprobe.
+	audioRepo := postgres.NewAudioRepo(cfg.DB)
+	audioH := handlers.NewAudioHandler(audioRepo, cfg.AudioSvc) // Адрес камеры нужен, чтобы определить аудиокодек через ffprobe.
 	audioH.WithCameraSource(func(cameraID uuid.UUID) string {
 		url, err := cfg.CameraSvc.StreamURLForRecord(context.Background(), cameraID)
 		if err != nil {
@@ -482,6 +510,26 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		}
 		return url
 	})
+	// Правила подключения к голосовому шлюзу проверяют имя камеры (оно же
+	// имя комнаты) и её состояние: выключенной камере шлюзу нечего слушать.
+	audioH.WithCameraInfo(func(ctx context.Context, cameraID uuid.UUID) (*domain.Camera, error) {
+		return cfg.CameraSvc.Get(ctx, cameraID)
+	})
+	// Алиас комнаты в go2rtc: шлюз читает поток по имени комнаты, и без
+	// алиаса включённая камера молчала бы.
+	audioH.WithStreamAlias(func(ctx context.Context, cameraID uuid.UUID, room string) error {
+		return cfg.CameraSvc.EnsureRoomAlias(ctx, room, cameraID)
+	})
+	// Список для голосового шлюза: подключённые камеры со всеми настройками
+	// комнат. Свой токен, отдельный от интеграции лиц.
+	voiceIntH := handlers.NewVoiceIntegrationHandler(
+		cfg.CameraSvc, audioRepo,
+		handlers.VoiceIntegrationOptions{
+			NatsURL:     cfg.NatsURL,
+			RTSPBase:    cfg.CameraSvc.InternalRTSPBase(),
+			Credentials: cfg.CameraSvc.PlaybackCredentials,
+		},
+	)
 
 	// Health check.
 	//
@@ -577,6 +625,24 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		// поэтому вынесены вне JWT-группы.
 		r.Get("/faces/{id}/photo", recogH.FacePhoto)
 		r.Get("/plates/{id}/photo", recogH.PlatePhoto)
+		// Распознавание и датасет для внешних сервисов. Вне JWT-группы,
+		// но за своим токеном: пустой FACE_API_TOKEN закрывает вход.
+		r.Route("/integration/faces", handlers.IntegrationFacesRouter(
+			handlers.IntegrationTokenFromEnv(), faceIntH))
+		// Интеграция с голосовым шлюзом: какие камеры к нему подключены
+		// и с какими настройками комнат. Свой токен, отдельный от лиц:
+		// шлюзу не нужны ни запись лиц, ни их удаление.
+		r.Route("/integration/voice", func(r chi.Router) {
+			r.Group(handlers.VoiceIntegrationRouter(
+				handlers.VoiceTokenFromEnv(), voiceIntH))
+			// Голосовая картотека -- за глобальным выключателем: с ним NVR
+			// ведёт себя как апстрим, и нашу надстройку можно снять одной
+			// переменной, не откатывая мерж.
+			if handlers.VoiceRegistryEnabledFromEnv() {
+				r.Group(handlers.VoiceRegistryRouter(
+					handlers.VoiceTokenFromEnv(), voiceRegH))
+			}
+		})
 		// Фотографии владельцев карт и подложки планов помещений — тоже
 		// в теге <img>. Токен приходит в query-параметре, проверку
 		// выполняет обработчик.
@@ -921,6 +987,15 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			// Объединение дублей: один человек, названный дважды
 			r.Post("/faces/{id}/merge", recogH.MergeFaces)
 
+			// Голосовой датасет человека: список, приём и удаление сэмплов.
+			// Пути под тем же JWT-доступом, что и карточки лиц, -- это тот же
+			// экран «Люди», а не интеграционный канал шлюза.
+			if handlers.VoiceRegistryEnabledFromEnv() {
+				r.Get("/faces/{id}/voice/samples", voiceRegH.ListSamples)
+				r.Post("/faces/{id}/voice/samples", voiceRegH.EnrollByFaceID)
+				r.Delete("/faces/{id}/voice/samples/{sampleID}", voiceRegH.DeleteSample)
+			}
+
 			// Неопознанные лица: группы похожих кадров и
 			// присвоение имени задним числом
 			r.Get("/faces/unknown", recogH.UnknownFaces)
@@ -1263,6 +1338,14 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			}))
 		})
 	})
+
+	// Совместимый фасад identity: голосовой шлюз и панель людей ходят по
+	// старым путям /api/profiles и /api/identify -- держим их на NVR, чтобы
+	// отключить identity без правки клиентов. Под тем же глобальным
+	// выключателем: выключили -- шлюз уходит на прежний путь.
+	if handlers.VoiceRegistryEnabledFromEnv() {
+		r.Group(handlers.IdentityCompatRouter(handlers.VoiceTokenFromEnv(), voiceRegH))
+	}
 
 	return r
 }

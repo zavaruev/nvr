@@ -4,7 +4,7 @@ import { audioAPI, type AudioEvent } from '../api/client'
 import { useAsync } from '../hooks/useApi'
 import {
   Volume2, RefreshCw, Loader2, Mic, Music,
-  AlertTriangle, Siren, Dog, Car, Zap, GlassWater,
+  AlertTriangle, Siren, Dog, Car, Zap, GlassWater, MessageCircle,
 } from 'lucide-react'
 
 /**
@@ -24,6 +24,9 @@ const CLASS_ICONS: Record<string, React.ReactNode> = {
   car_alarm: <Car size={16} />,
   alarm: <Siren size={16} />,
   music: <Music size={16} />,
+  // Published by voice_gateway (nvr_events.py), not by YAMNet: the wake
+  // word is an audio event the NVR's classifier cannot detect.
+  wake_word: <MessageCircle size={16} />,
 }
 
 /** Классы, которые считаются тревожными — подсвечиваем красным. */
@@ -47,6 +50,7 @@ const CLASS_KEYS: Record<string, string> = {
   car_alarm: 'audioEventsPage.classCarAlarm',
   alarm: 'audioEventsPage.classAlarm',
   music: 'audioEventsPage.classMusic',
+  wake_word: 'audioEventsPage.classWakeWord',
 }
 
 export default function AudioEventsPage() {

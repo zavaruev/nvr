@@ -27,6 +27,7 @@ export default {
     logs: 'Логи',
     majestic: 'Стример',
     recognition: 'Распознавание',
+    people: 'Люди',
     detection: 'Детекция',
     acs: 'СКУД',
     plans: 'Планы',
@@ -52,6 +53,61 @@ export default {
   /** Общий текст для мест, недоступных по правам. */
   noRightsHint:
     'У вашей учётной записи нет прав на это действие. Обратитесь к администратору сервера.',
+
+  /**
+   * Каталог людей: карточка человека и голосовой датасет.
+   *
+   * Раньше это жило в identity, и один человек описывался в двух местах.
+   * Теперь все поля -- в одной карточке NVR.
+   */
+  peoplePage: {
+    title: 'Люди',
+    subtitle: 'Картотека лиц и голосов: настройки человека и голосовой датасет. Один человек -- одна карточка вместо записи в identity и галереях движков.',
+    refresh: 'Обновить',
+    addPerson: 'Добавить человека',
+    newPerson: 'Новый человек',
+    personSettings: 'Карточка человека',
+    pickPerson: 'Выбери человека слева или добавь нового.',
+    empty: 'Пока никого нет: добавь первого человека.',
+    loadFailed: 'Не удалось загрузить список: {{error}}',
+    name: 'Имя',
+    namePlaceholder: 'Например: Александр',
+    nameRequired: 'Имя обязательно',
+    honorific: 'Обращение',
+    honorificHint: 'Как к человеку обращаться в ответе: «мэм», «сэр» или своё слово.',
+    honorificPlaceholder: 'мэм',
+    ttsVoice: 'Голос ответа',
+    ttsHint: 'Голос Silero, которым система отвечает этому человеку. Пусто -- голос по умолчанию.',
+    ttsPlaceholder: 'aidar',
+    telegram: 'Telegram chat id',
+    telegramHint: 'Через запятую: на эти чаты приходят ответы и уведомления человеку.',
+    note: 'Заметка',
+    enabled: 'Включён',
+    blocked: 'Заблокирован',
+    disabled: 'выключен',
+    save: 'Сохранить',
+    saved: 'Карточка сохранена',
+    created: 'Человек добавлен',
+    saveFailed: 'Не удалось сохранить карточку',
+    delete: 'Удалить',
+    deleteConfirm: 'Удалить {{name}} вместе с лицами и голосами? Это необратимо.',
+    deleted: 'Человек удалён',
+    deleteFailed: 'Не удалось удалить человека',
+    voiceTitle: 'Голосовые сэмплы',
+    voiceHint: 'Записей в галерее: {{count}}. Чем больше разных микрофонов и интонаций, тем устойчивее узнавание.',
+    voiceSamples: 'голосовые сэмплы',
+    voiceUpload: 'Выбрать аудио',
+    voiceChosen: 'Выбрано файлов: {{count}}',
+    voiceEnroll: 'Добавить в галерею',
+    voiceAccepted: 'Принято: {{accepted}}, отклонено: {{rejected}}',
+    voiceEnrollFailed: 'Не удалось добавить голосовые сэмплы',
+    voiceEmpty: 'Голосовых сэмплов нет: человек пока не узнаётся по голосу.',
+    voiceDelete: 'Удалить сэмпл',
+    voiceDeleted: 'Сэмпл удалён',
+    voiceDeleteFailed: 'Не удалось удалить сэмпл',
+    seconds: 'с',
+    score: 'близость',
+  },
 
   cameraEventsPanel: {
     title: 'События самой камеры',
@@ -2338,6 +2394,26 @@ export default {
     threshold: 'Порог срабатывания',
     thresholdHint: 'Ниже порога — тише, выше — меньше ложных срабатываний',
 
+    voiceTitle: 'Голосовой шлюз',
+    voiceEnable: 'Реагировать на обращение (wake word)',
+    voiceEnableHint:
+      'Камера «{{name}}» станет комнатой голосового шлюза: он будет слышать обращение и отвечать голосом',
+    voiceCameraOff:
+      'Камера выключена: включите её в карточке камеры, чтобы подключить голосовой шлюз',
+    voiceAdvanced: 'Настройки комнаты (по желанию)',
+    voiceWakeWord: 'Слово обращения',
+    voiceWakeWordPlaceholder: 'компьютер',
+    voiceWakeModel: 'Модель распознавания',
+    voiceWakeModelPlaceholder: 'по умолчанию шлюза',
+    voiceFollowup: 'После ответа слушать',
+    voiceFollowupDefault: 'по умолчанию',
+    voiceFollowupNone: 'не слушать',
+    voiceFollowupQuestion: 'только после вопроса',
+    voiceFollowupAll: 'после любого ответа',
+    voiceAttentionPip: 'Звуковой сигнал на обращение',
+    voicePauseEndpoint: 'Определять конец фразы по паузе',
+    voiceStreamingStt: 'Распознавать речь по мере поступления',
+
     talkbackTitle: 'Обратная связь (динамик камеры)',
     speakerEnabled: 'Разрешить передачу звука на камеру',
     speakerEnabledHint:
@@ -2796,6 +2872,7 @@ export default {
     stop: 'Завершить разговор',
     start: 'Начать разговор',
     talking: 'Говорите — звук передаётся на динамик камеры. Отправлено порций: {{count}}',
+    talkingLive: 'Говорите — звук передаётся на динамик камеры.',
   },
 
   speakPanel: {
@@ -3475,6 +3552,7 @@ export default {
     classCarAlarm: 'Автосигнализация',
     classAlarm: 'Сирена',
     classMusic: 'Музыка',
+    classWakeWord: 'Обращение к ассистенту',
   },
 
   streamProbe: {

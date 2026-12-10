@@ -99,8 +99,13 @@ func NewExternalRTSPService(mediaAPI string) *ExternalRTSPService {
 		mediaAPI = "http://" + mediaAPI
 	}
 	mediaAPI = strings.TrimSuffix(mediaAPI, "/")
+	// Адрес RTSP-сервера go2rtc берём из окружения: порт задаётся установкой,
+	// и зашитый 8554 расходился с фактическим (на стенде 18554) молча —
+	// внешние алиасы вели в мёртвый порт и отдавали 404.
+	rtspBase := rtspBaseFromEnv()
 	return &ExternalRTSPService{
-		mediaAPI: mediaAPI,
+		mediaAPI:    mediaAPI,
+		rtspBaseURL: rtspBase,
 		// Имена без префикса MTX_: он остался от прежнего медиасервера и
 		// путал при настройке. Старые имена больше не читаются.
 		externalUser: os.Getenv("EXTERNAL_RTSP_USER"),
@@ -200,10 +205,28 @@ func (s *ExternalRTSPService) internalSource(camID uuid.UUID, stream string) str
 	return fmt.Sprintf("%s/%s", s.rtspBase(), path)
 }
 
+// defaultRTSPBase — прежний адрес RTSP-сервера go2rtc, если порт не задан.
+const defaultRTSPBase = "rtsp://127.0.0.1:8554"
+
+// rtspBaseFromEnv возвращает адрес RTSP go2rtc без завершающего слэша.
+//
+// Один источник для всех, кто строит внутренние RTSP-адреса (внешние алиасы,
+// алиас комнаты голосового шлюза): разошедшиеся копии правила молча читали бы
+// не тот порт, и поток вёл бы в мёртвый адрес.
+func rtspBaseFromEnv() string {
+	base := strings.TrimSuffix(os.Getenv("GO2RTC_RTSP_BASE"), "/")
+	if base == "" {
+		base = defaultRTSPBase
+	}
+	return base
+}
+
 // rtspBase — адрес RTSP-сервера go2rtc для внутреннего чтения.
-// Порт 8554 — стандартный порт RTSP в проекте.
 func (s *ExternalRTSPService) rtspBase() string {
-	return "rtsp://127.0.0.1:8554"
+	if s.rtspBaseURL != "" {
+		return s.rtspBaseURL
+	}
+	return defaultRTSPBase
 }
 
 // addAlias создаёт путь-читатель в go2rtc.

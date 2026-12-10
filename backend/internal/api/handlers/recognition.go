@@ -52,6 +52,13 @@ func (h *RecognitionHandler) ListFaces(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	// Число голосовых сэмплов считается по галерее, а не хранится флагом:
+	// иначе карточка однажды показала бы «голос есть» после его удаления.
+	if counts, err := h.repo.VoiceSampleCounts(r.Context()); err == nil {
+		for i := range faces {
+			faces[i].VoiceSamples = counts[faces[i].ID.String()]
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"faces": faces, "total": len(faces)})
 }
 
@@ -70,11 +77,16 @@ func (h *RecognitionHandler) CreateFace(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Поля карточки сохраняются при создании: иначе они молча теряются, и карточка
+	// остаётся неполной до первого PATCH, который может никогда не прийти.
 	face := &domain.KnownFace{
-		Name:      req.Name,
-		Note:      req.Note,
-		IsBlocked: req.IsBlocked,
-		Enabled:   true,
+		Name:            req.Name,
+		Note:            req.Note,
+		IsBlocked:       req.IsBlocked,
+		Enabled:         true,
+		Honorific:       req.Honorific,
+		TelegramChatIDs: req.TelegramChatIDs,
+		TTSVoice:        req.TTSVoice,
 	}
 
 	// Вектор считаем по загруженному снимку: без него лицо попадает
@@ -125,6 +137,15 @@ func (h *RecognitionHandler) UpdateFace(w http.ResponseWriter, r *http.Request) 
 	if req.PhotoBase64 != nil && len(req.Embedding) == 0 {
 		if embedding := h.embedPhotoBase64(r.Context(), *req.PhotoBase64); len(embedding) > 0 {
 			req.Embedding = embedding
+		}
+	}
+	// Сопоставление берёт максимум по сэмплам, поэтому старые кадры победили
+	// бы новый вектор, если их оставить. Очищаем их вместе с заменой снимка:
+	// карточку исправляют именно тогда, когда узнавали по ней не того.
+	if len(req.Embedding) > 0 {
+		if _, err := h.repo.DeleteAllFaceSamples(r.Context(), id); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
 		}
 	}
 

@@ -92,9 +92,14 @@ type CameraHealth struct {
 	SubFPS int `json:"sub_fps"`
 
 	// --- Нагрузка (из /metrics) ---
-	// Load1 — средняя нагрузка за минуту. Камеры одноядерные, поэтому
-	// значение выше 1 означает, что процессор не успевает.
-	Load1      float64 `json:"load1"`
+	// Load1 — средняя нагрузка за минуту. ТОЛЬКО СПРАВОЧНО: на OpenIPC
+	// вендорные потоки ядра висят в D-состоянии, и значение держится около
+	// 11 даже у простаивающей камеры. По нему ничего не оценивается.
+	Load1 float64 `json:"load1"`
+	// CPUBusyPercent — реальная загрузка процессора между двумя опросами
+	// (из node_cpu_seconds_total). -1 означает «пока неизвестна»: для
+	// разницы нужны две точки счётчика, и первый опрос её не даёт.
+	CPUBusyPercent float64 `json:"cpu_busy_percent"`
 	MemTotalMB float64 `json:"mem_total_mb"`
 	MemFreeMB  float64 `json:"mem_free_mb"`
 	// MemAvailableMB — память, доступная приложениям.
@@ -128,11 +133,23 @@ type CameraHealth struct {
 	CollectedAt time.Time `json:"collected_at"`
 }
 
-// healthSample — предыдущий замер счётчиков, нужен для расчёта скорости.
+// healthSample — предыдущий замер счётчиков, нужен для расчёта скорости
+// и загрузки CPU (она тоже считается по разнице двух отсчётов).
 type healthSample struct {
 	rtspTxBytes int64
+	cpuIdle     float64
+	cpuTotal    float64
 	at          time.Time
 }
+
+// Пороги загрузки CPU, выведенные из замера 06.12.2026 по шести камерам:
+// пять живых комнат показали 23-37% при load1 около 11.5, а упёршаяся
+// камера entrance2 — 100%. Разрыв широкий, поэтому 80 (предупреждение)
+// и 95 (критично) выбраны внутри него, а не по круглому числу.
+const (
+	cpuWarnPercent     = 80.0
+	cpuCriticalPercent = 95.0
+)
 
 // CameraHealthService собирает и кэширует показатели здоровья камер.
 type CameraHealthService struct {
@@ -321,9 +338,15 @@ func (s *CameraHealthService) collectOne(ctx context.Context, cam domain.Camera)
 	// Скорость отдачи считаем по разнице счётчика между опросами: само
 	// значение счётчика растёт с момента запуска камеры и о текущей
 	// нагрузке ничего не говорит.
+	h.CPUBusyPercent = -1
 	s.mu.Lock()
 	prev, had := s.samples[cam.ID]
-	s.samples[cam.ID] = healthSample{rtspTxBytes: health.RTSPTxBytes, at: time.Now()}
+	s.samples[cam.ID] = healthSample{
+		rtspTxBytes: health.RTSPTxBytes,
+		cpuIdle:     health.CPUIdleSeconds,
+		cpuTotal:    health.CPUTotalSeconds,
+		at:          time.Now(),
+	}
 	s.mu.Unlock()
 
 	if had {
@@ -332,6 +355,13 @@ func (s *CameraHealthService) collectOne(ctx context.Context, cam domain.Camera)
 			if delta > 0 {
 				h.RTSPMbps = float64(delta) * 8 / elapsed / 1_000_000
 			}
+		}
+		// Загрузка CPU: доля не-idle времени между отсчётами. Пропуск,
+		// если счётчик не рос (камера перезагрузилась) или его нет.
+		dTotal := health.CPUTotalSeconds - prev.cpuTotal
+		dIdle := health.CPUIdleSeconds - prev.cpuIdle
+		if dTotal > 0 && dIdle >= 0 {
+			h.CPUBusyPercent = 100 * (1 - dIdle/dTotal)
 		}
 	}
 
@@ -368,16 +398,20 @@ func (s *CameraHealthService) reachable(ctx context.Context, cam domain.Camera) 
 func (s *CameraHealthService) evaluate(h *CameraHealth) {
 	h.Issues = h.Issues[:0]
 
+	// Перегрузка оценивается по реальной загрузке CPU, а не по load1:
+	// на OpenIPC load1 постоянно около 11 из-за D-состояния потоков ядра,
+	// и прежнее правило помечало критичными ВСЕ камеры всегда (замерено
+	// 06.12.2026). -1 означает «пока неизвестна» — правило не применяется.
 	switch {
 	case !h.Flowing:
 		// Камера отвечает, но видео не идёт: сенсор или энкодер не работают.
 		h.addIssue("no_stream", nil)
 		h.Level = "critical"
-	case h.Load1 >= 4:
-		h.addIssue("overload_critical", map[string]string{"load": fmt.Sprintf("%.1f", h.Load1)})
+	case h.CPUBusyPercent >= cpuCriticalPercent:
+		h.addIssue("overload_critical", map[string]string{"cpu": fmt.Sprintf("%.0f", h.CPUBusyPercent)})
 		h.Level = "critical"
-	case h.Load1 >= 1.5:
-		h.addIssue("overload_high", map[string]string{"load": fmt.Sprintf("%.1f", h.Load1)})
+	case h.CPUBusyPercent >= cpuWarnPercent:
+		h.addIssue("overload_high", map[string]string{"cpu": fmt.Sprintf("%.0f", h.CPUBusyPercent)})
 		h.Level = "warning"
 	}
 

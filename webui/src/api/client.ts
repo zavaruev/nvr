@@ -1435,6 +1435,10 @@ export interface AudioSettings {
   audio_threshold: number
   speaker_enabled: boolean
   speaker_codec: 'g711' | 'aac'
+  // Подключение камеры к голосовому шлюзу: флаг поднимает комнату в шлюзе,
+  // объект хранит переопределения её настроек (пустой = всё по умолчанию).
+  voice_gateway_enabled: boolean
+  voice_gateway_settings: Record<string, unknown>
 }
 
 export interface AudioStatus {
@@ -3522,6 +3526,12 @@ export interface KnownFace {
   enabled: boolean
   // false означает «снимок есть, но биометрия не рассчитана»
   has_embedding: boolean
+  // Карточка человека: обращение, привязка к Telegram и голос ответа.
+  honorific?: string
+  telegram_chat_ids?: string
+  tts_voice?: string
+  // Сколько голосовых сэмплов в картотеке (считается на сервере).
+  voice_samples?: number
   created_at: string
   updated_at: string
 }
@@ -3599,10 +3609,26 @@ export interface SeenPlate {
 
 export const facesAPI = {
   list: (all = false) => api.get<{ faces: KnownFace[]; total: number }>('/faces', { params: { all } }),
-  create: (data: { name: string; note?: string; is_blocked?: boolean; embedding?: number[]; photo_base64?: string }) =>
-    api.post<KnownFace>('/faces', data),
-  update: (id: string, data: Partial<{ name: string; note: string; is_blocked: boolean; enabled: boolean; photo_base64: string }>) =>
-    api.patch<KnownFace>(`/faces/${id}`, data),
+  create: (data: {
+    name: string
+    note?: string
+    is_blocked?: boolean
+    embedding?: number[]
+    photo_base64?: string
+    honorific?: string
+    telegram_chat_ids?: string
+    tts_voice?: string
+  }) => api.post<KnownFace>('/faces', data),
+  update: (id: string, data: Partial<{
+    name: string
+    note: string
+    is_blocked: boolean
+    enabled: boolean
+    photo_base64: string
+    honorific: string
+    telegram_chat_ids: string
+    tts_voice: string
+  }>) => api.patch<KnownFace>(`/faces/${id}`, data),
   delete: (id: string) => api.delete(`/faces/${id}`),
   // Ссылка на снимок: эндпоинт вне JWT, поэтому токен передаём в query
   photoURL: (id: string) => `/api/v1/faces/${id}/photo`,
@@ -3636,6 +3662,42 @@ export const facesAPI = {
   merge: (id: string, ids: string[]) =>
     api.post<{ face: KnownFace; merged: number; matched: number }>(
       `/faces/${id}/merge`, { ids }),
+}
+
+/** Голосовой сэмпл человека: вектор не отдаётся, только качество и время. */
+export interface VoiceSample {
+  id: string
+  face_id: string
+  duration_sec: number
+  peak: number
+  rms: number
+  score: number
+  source?: string
+  created_at: string
+}
+
+/** Итог приёма голосовых файлов (формат голосовой интеграции NVR). */
+export interface VoiceEnrollResult {
+  name: string
+  face_id: string
+  action: string
+  accepted: Array<{ sample_id: string; duration_sec: number; peak: number; rms: number; score: number }>
+  samples: number
+  rejected: Array<{ name: string; reason: string }>
+  max_samples_per_person: number
+}
+
+export const voicesAPI = {
+  samples: (faceId: string) =>
+    api.get<{ samples: VoiceSample[]; total: number }>(`/faces/${faceId}/voice/samples`),
+  enroll: (faceId: string, files: File[], replace = false) => {
+    const form = new FormData()
+    files.forEach((f) => form.append('files', f))
+    if (replace) form.append('replace', 'true')
+    return api.post<VoiceEnrollResult>(`/faces/${faceId}/voice/samples`, form)
+  },
+  deleteSample: (faceId: string, sampleId: string) =>
+    api.delete(`/faces/${faceId}/voice/samples/${sampleId}`),
 }
 
 export const platesAPI = {

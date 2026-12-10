@@ -294,6 +294,8 @@ services:
       # откуда берётся звук камер для перекодирования.
       GO2RTC_API: "http://localhost:1984"
       GO2RTC_RTSP: "localhost:8554"
+      # Internal RTSP base used by the external-RTSP service. Empty => default.
+      GO2RTC_RTSP_BASE: "${GO2RTC_RTSP_BASE:-}"
       # Транспорт RTSP до самих камер. По умолчанию tcp; udp нужен камерам,
       # у которых не хватает памяти на буфер TCP-сессии — они отвечают
       # «453 Live memory budget is full», и поток не открывается вовсе.
@@ -465,11 +467,9 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     logging: *default-logging
-    # nginx со статикой: десятки мегабайт. Предел нужен, чтобы контейнер
-    # не считался «со всем хостом» при выборе жертвы OOM-killer.
-    mem_limit: 256m
-    ports:
-      - "3001:80"
+    # Webui runs on the host network so its nginx can proxy to the
+    # loopback-bound go2rtc/backend APIs; it listens on :3002 itself.
+    network_mode: host
     extra_hosts:
       # Бэкенд слушает порт на хосте, а webui работает в bridge-сети —
       # так контейнер обращается к нему через host.docker.internal.
@@ -488,7 +488,7 @@ services:
   # остаются выключенными вместе с ней — они работают только в паре.
     healthcheck:
       # nginx отдаёт SPA: любая страница — 200 с index.html.
-      test: ["CMD-SHELL", "wget -qO- --timeout=3 http://127.0.0.1/ >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- --timeout=3 http://127.0.0.1:3002/ >/dev/null || exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

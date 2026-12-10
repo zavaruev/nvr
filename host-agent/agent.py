@@ -36,7 +36,10 @@ from pathlib import Path
 # Сокет, через который общается бэкенд. Лежит в каталоге, смонтированном
 # в контейнер, — сетевого доступа у агента нет вовсе, поэтому вызвать его
 # может только тот, у кого есть доступ к файлу.
-SOCKET_PATH = os.environ.get("NVR_AGENT_SOCKET", "/run/nvr-agent/agent.sock")
+# Путь по умолчанию совпадает с тем, что монтируется в контейнер бэкенда
+# (nvr-agent.service и install.sh): запущенный вручную агент создаёт сокет
+# там же, где его ищет сервер, а не в /run, который очищается при загрузке.
+SOCKET_PATH = os.environ.get("NVR_AGENT_SOCKET", "/var/lib/nvr-agent/socket/agent.sock")
 
 # Сколько ждать подтверждения связи после смены настроек сети.
 # Если за это время связь не восстановилась — конфиг откатывается сам.
@@ -449,7 +452,7 @@ def read_time_state() -> dict:
     # Служба синхронизации: кто установлен и запущен.
     code, out, _ = run(["systemctl", "is-active", "systemd-timesyncd"], check=False)
     timesyncd_active = out.strip() == "active"
-    code, out, _ = run(["systemctl", "is-active", "chrony"], check=False)
+    code, out, _ = run(["systemctl", "is-active", chrony_unit()], check=False)
     chrony_active = out.strip() == "active"
 
     state["ntp_enabled"] = timesyncd_active or chrony_active
@@ -461,19 +464,16 @@ def read_time_state() -> dict:
     # chrony держит их в своём каталоге настроек, timesyncd — в одном файле.
     if chrony_active:
         servers = []
-        for conf in sorted(Path("/etc/chrony").glob("conf.d/*.conf")):
-            try:
-                text = conf.read_text(encoding="utf-8")
-            except OSError:
-                continue
-            for line in text.splitlines():
-                line = line.strip()
-                # Строки с «server» задают внешние серверы; «allow»
-                # описывает, кому отдаём время — это не наш источник.
-                if line.startswith("server ") or line.startswith("pool "):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        servers.append(parts[1])
+        # Читаем и conf.d (Debian), и основной конфиг (Arch): источник
+        # серверов зависит от раскладки дистрибутива.
+        for line in read_chrony_text().splitlines():
+            line = line.strip()
+            # Строки с «server» задают внешние серверы; «allow»
+            # описывает, кому отдаём время — это не наш источник.
+            if line.startswith("server ") or line.startswith("pool "):
+                parts = line.split()
+                if len(parts) >= 2:
+                    servers.append(parts[1])
         state["servers"] = servers
     elif TIMESYNCD_CONF.exists():
         for line in TIMESYNCD_CONF.read_text(encoding="utf-8").splitlines():
@@ -491,7 +491,7 @@ def read_time_state() -> dict:
     if code != 0:
         # ss может быть недоступен в урезанной среде — тогда смотрим
         # файл разрешений: его пишет только включение режима сервера.
-        code, out, _ = run(["cat", "/etc/chrony/conf.d/nvr-allow.conf"], check=False)
+        code, out, _ = run(["cat", str(chrony_conf_path("allow"))], check=False)
         state["server_mode"] = "allow " in out
     else:
         state["server_mode"] = bool(re.search(r"[:\*\]]123\b", out))
@@ -778,6 +778,95 @@ def set_timezone(timezone: str) -> dict:
     return {"ok": True, "timezone": timezone}
 
 
+def chrony_unit() -> str:
+    """Имя службы chrony в этой системе: chrony (Debian) или chronyd (Arch).
+
+    На Arch пакет ставит chronyd.service, и жёстко зашитое «chrony» давало
+    «Unit chrony.service not found» на каждом сохранении времени.
+    """
+    for name in ("chrony", "chronyd"):
+        code, _, _ = run(["systemctl", "cat", name], check=False)
+        if code == 0:
+            return name
+    return "chrony"
+
+
+NVR_BLOCK_BEGIN = "# BEGIN NVR (added from the NVR interface; do not edit)"
+NVR_BLOCK_END = "# END NVR"
+
+
+def chrony_conf_path(kind: str) -> Path:
+    """Куда писать настройку NVR для chrony.
+
+    Debian: отдельный файл в /etc/chrony/conf.d, который подключает основной
+    конфиг. Arch: каталога conf.d нет вовсе, единственный конфиг —
+    /etc/chrony.conf, поэтому там правится управляемый блок.
+    """
+    conf_d = Path("/etc/chrony/conf.d")
+    if conf_d.is_dir():
+        return conf_d / f"nvr-{kind}.conf"
+    return Path("/etc/chrony.conf")
+
+
+def _strip_nvr_block(text: str) -> str:
+    out = []
+    inside = False
+    for line in text.splitlines():
+        if line.strip() == NVR_BLOCK_BEGIN:
+            inside = True
+            continue
+        if line.strip() == NVR_BLOCK_END:
+            inside = False
+            continue
+        if not inside:
+            out.append(line)
+    return "\n".join(out).rstrip() + "\n"
+
+
+def write_chrony_block(kind: str, lines: list) -> Path:
+    path = chrony_conf_path(kind)
+    if path.parent.name == "conf.d":
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+    # Основной конфиг: заменяем только свой блок между маркерами, чужие
+    # строки дистрибутива остаются нетронутыми.
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    text = _strip_nvr_block(text)
+    block = [NVR_BLOCK_BEGIN, *lines, NVR_BLOCK_END]
+    path.write_text(text + "\n".join(block) + "\n", encoding="utf-8")
+    return path
+
+
+def remove_chrony_block(kind: str) -> None:
+    path = chrony_conf_path(kind)
+    if path.parent.name == "conf.d":
+        path.unlink(missing_ok=True)
+        return
+    if path.exists():
+        path.write_text(_strip_nvr_block(path.read_text(encoding="utf-8")),
+                        encoding="utf-8")
+
+
+def read_chrony_text() -> str:
+    """Весь текст конфигурации chrony: conf.d или основной файл."""
+    parts = []
+    conf_d = Path("/etc/chrony/conf.d")
+    if conf_d.is_dir():
+        for conf in sorted(conf_d.glob("*.conf")):
+            try:
+                parts.append(conf.read_text(encoding="utf-8"))
+            except OSError:
+                pass
+    main = Path("/etc/chrony.conf")
+    if main.exists():
+        try:
+            parts.append(main.read_text(encoding="utf-8"))
+        except OSError:
+            pass
+    return "\n".join(parts)
+
+
 def set_ntp_servers(servers: list) -> dict:
     """Прописывает NTP-серверы, по которым сервер сверяет свои часы.
 
@@ -787,18 +876,14 @@ def set_ntp_servers(servers: list) -> dict:
     """
     valid = [s for s in servers if s and (is_valid_ipv4(s) or re.fullmatch(r"[A-Za-z0-9.-]+", s))]
 
-    conf = Path("/etc/chrony/conf.d/nvr-servers.conf")
-
     # Пустой список означает «вернуться к серверам дистрибутива»:
-    # убираем свой файл, чтобы не влиять на выбор источников.
+    # убираем свой блок, чтобы не влиять на выбор источников.
     # Совсем без источников сервер оставить нельзя — время уплывёт,
     # поэтому не оставляем пустой файл, а именно удаляем его.
     if not valid:
         try:
-            if conf.exists():
-                backup_and_write(conf, "")
-                conf.unlink()
-            code, _, err = run(["systemctl", "restart", "chrony"], timeout=40)
+            remove_chrony_block("servers")
+            code, _, err = run(["systemctl", "restart", chrony_unit()], timeout=40)
             if code != 0:
                 return {"ok": False, "error": err or "не удалось перезапустить chrony"}
         except OSError as exc:
@@ -807,19 +892,14 @@ def set_ntp_servers(servers: list) -> dict:
         return {"ok": True, "servers": []}
 
     try:
-        conf.parent.mkdir(parents=True, exist_ok=True)
-        if conf.exists():
-            backup_and_write(conf, "")
-        content = (
-            "# Серверы времени заданы из интерфейса NVR.\n"
-            "# Правки вручную будут перезаписаны при следующем сохранении.\n"
-            + "".join(f"server {s} iburst\n" for s in valid)
-        )
-        conf.write_text(content, encoding="utf-8")
+        write_chrony_block("servers",
+                           ["# Серверы времени заданы из интерфейса NVR.",
+                            "# Правки вручную будут перезаписаны при следующем сохранении."]
+                           + [f"server {s} iburst" for s in valid])
     except OSError as exc:
         return {"ok": False, "error": f"не удалось записать серверы времени: {exc}"}
 
-    code, _, err = run(["systemctl", "restart", "chrony"], timeout=40)
+    code, _, err = run(["systemctl", "restart", chrony_unit()], timeout=40)
     if code != 0:
         return {"ok": False, "error": err or "не удалось перезапустить синхронизацию"}
 
@@ -842,13 +922,13 @@ def enable_ntp_server(enabled: bool) -> dict:
         # Убираем разрешение: иначе chrony продолжит отвечать по сети,
         # хотя оператор режим выключил.
         try:
-            Path("/etc/chrony/conf.d/nvr-allow.conf").unlink(missing_ok=True)
+            remove_chrony_block("allow")
         except OSError as exc:
             log.warning("не удалось удалить правило chrony: %s", exc)
 
         # Перезапуск возвращает chrony в клиентский режим: порт 123
         # закрывается, синхронизация со внешними серверами продолжается.
-        code, _, err = run(["systemctl", "restart", "chrony"], timeout=40)
+        code, _, err = run(["systemctl", "restart", chrony_unit()], timeout=40)
         if code != 0:
             return {"ok": False, "error": err or "не удалось перезапустить chrony"}
 
@@ -887,9 +967,7 @@ def enable_ntp_server(enabled: bool) -> dict:
     if not subnet:
         return {"ok": False, "error": "не удалось определить локальную подсеть"}
 
-    allow_conf = Path("/etc/chrony/conf.d/nvr-allow.conf")
     try:
-        allow_conf.parent.mkdir(parents=True, exist_ok=True)
         # chrony принимает сеть в виде «адрес/маска». Берём подсеть
         # интерфейса: камеры находятся в ней же, а наружу доступ закрыт.
         #
@@ -897,13 +975,12 @@ def enable_ntp_server(enabled: bool) -> dict:
         # локальный порт 323 для управления и на запросы из сети не
         # отвечает. Без этой строки правило allow не даёт эффекта, и
         # камеры получают отказ, хотя настройка записана.
-        content = (
-            "# Разрешение камерам брать время у этого сервера.\n"
-            "# Добавлено из интерфейса NVR.\n"
-            "port 123\n"
-            f"allow {subnet}\n"
-        )
-        allow_conf.write_text(content, encoding="utf-8")
+        write_chrony_block("allow", [
+            "# Разрешение камерам брать время у этого сервера.",
+            "# Добавлено из интерфейса NVR.",
+            "port 123",
+            f"allow {subnet}",
+        ])
     except OSError as exc:
         return {"ok": False, "error": f"не удалось записать настройку chrony: {exc}"}
 
@@ -911,7 +988,7 @@ def enable_ntp_server(enabled: bool) -> dict:
     # за порт и за управление часами.
     run(["systemctl", "disable", "--now", "systemd-timesyncd"], check=False)
 
-    code, _, err = run(["systemctl", "enable", "--now", "chrony"], timeout=40)
+    code, _, err = run(["systemctl", "enable", "--now", chrony_unit()], timeout=40)
     if code != 0:
         # Возвращаем синхронизацию, чтобы сервер не остался без времени.
         run(["systemctl", "enable", "--now", "systemd-timesyncd"], check=False)
@@ -920,7 +997,7 @@ def enable_ntp_server(enabled: bool) -> dict:
     # Перезапускаем, а не перечитываем конфиг: смена порта (client → server)
     # не подхватывается перечитыванием, служба осталась бы слушать только
     # локальный порт управления.
-    code, _, err = run(["systemctl", "restart", "chrony"], timeout=40)
+    code, _, err = run(["systemctl", "restart", chrony_unit()], timeout=40)
     if code != 0:
         return {"ok": False, "error": err or "не удалось перезапустить chrony"}
 
