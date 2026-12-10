@@ -6,22 +6,34 @@
 面向分布式 IP 摄像头（OpenIPC、海康威视、大华、Vivotek、ONVIF）的安防视频服务器，
 具备基于神经网络的人物与声音侦测、人脸与车牌识别、门禁系统集成以及网页界面。
 
-```
-┌──────────────┐  RTSP   ┌────────────┐  MSE/WebRTC  ┌──────────────┐
-│   摄像头     │────────▶│  go2rtc    │─────────────▶│  Web UI      │
-│ OpenIPC/ONVIF│         │ (媒体服务器)│             │  React SPA   │
-└──────────────┘         └─────┬──────┘              └──────┬───────┘
-                               │                            │ REST
-┌──────────────┐   NATS  ┌─────▼────────────────────────────▼───────┐
-│ AI Detector  │────────▶│      Go 后端（API + 业务逻辑）           │
-│ YOLOv8 +     │         └────┬──────────┬───────────┬──────────────┘
-│ YAMNet +     │              │          │           │
-│ InsightFace  │        ┌─────▼───┐ ┌────▼────┐ ┌────▼──────┐
-└──────────────┘        │PostgreSQL│ │ MinIO   │ │   门禁    │
-                        │  元数据  │ │  录像   │ │海康/      │
-                        └──────────┘ └─────────┘ │大华/      │
-                                                  │Promwad    │
-                                                  └───────────┘
+```mermaid
+flowchart TB
+    cam["摄像头<br/>OpenIPC / ONVIF"]
+
+    subgraph MEDIA["媒体"]
+        go2rtc["go2rtc<br/>媒体服务器"]
+    end
+
+    subgraph APP["服务"]
+        web["Web UI<br/>React SPA"]
+        backend["Go 后端<br/>API + 业务逻辑"]
+        ai["AI Detector<br/>YOLOv8 · YAMNet · InsightFace"]
+    end
+
+    subgraph DATA["存储与设备"]
+        pg[("PostgreSQL<br/>元数据")]
+        s3[("MinIO<br/>录像")]
+        acs["门禁<br/>海康 · 大华 · Promwad<br/>ESP32 · Z-5R WEB BT"]
+    end
+
+    cam -->|RTSP| go2rtc
+    go2rtc -->|"MSE / WebRTC"| web
+    go2rtc -->|API| backend
+    web -->|REST| backend
+    ai -->|NATS| backend
+    backend --> pg
+    backend --> s3
+    backend --> acs
 ```
 
 ---

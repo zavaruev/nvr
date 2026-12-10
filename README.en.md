@@ -7,22 +7,34 @@ A video surveillance server for distributed IP cameras (OpenIPC, Hikvision, Dahu
 ONVIF) with neural-network detection of objects and sounds, face and licence plate
 recognition, access control integration and a web interface.
 
-```
-┌──────────────┐  RTSP   ┌────────────┐  MSE/WebRTC  ┌──────────────┐
-│   Cameras    │────────▶│  go2rtc    │─────────────▶│  Web UI      │
-│ OpenIPC/ONVIF│         │(media server)│             │  React SPA   │
-└──────────────┘         └─────┬──────┘              └──────┬───────┘
-                               │                            │ REST
-┌──────────────┐   NATS  ┌─────▼────────────────────────────▼───────┐
-│ AI Detector  │────────▶│        Go Backend (API + logic)          │
-│ YOLOv8 +     │         └────┬──────────┬───────────┬──────────────┘
-│ YAMNet +     │              │          │           │
-│ InsightFace  │        ┌─────▼───┐ ┌────▼────┐ ┌────▼──────┐
-└──────────────┘        │PostgreSQL│ │ MinIO   │ │   ACS     │
-                        │ metadata │ │ archive │ │Hikvision/ │
-                        └──────────┘ └─────────┘ │Dahua/     │
-                                                  │Promwad    │
-                                                  └───────────┘
+```mermaid
+flowchart TB
+    cam["Cameras<br/>OpenIPC / ONVIF"]
+
+    subgraph MEDIA["Media"]
+        go2rtc["go2rtc<br/>media server"]
+    end
+
+    subgraph APP["Services"]
+        web["Web UI<br/>React SPA"]
+        backend["Go Backend<br/>API + logic"]
+        ai["AI Detector<br/>YOLOv8 · YAMNet · InsightFace"]
+    end
+
+    subgraph DATA["Storage & devices"]
+        pg[("PostgreSQL<br/>metadata")]
+        s3[("MinIO<br/>video archive")]
+        acs["ACS<br/>Hikvision · Dahua · Promwad<br/>ESP32 · Z-5R WEB BT"]
+    end
+
+    cam -->|RTSP| go2rtc
+    go2rtc -->|"MSE / WebRTC"| web
+    go2rtc -->|API| backend
+    web -->|REST| backend
+    ai -->|NATS| backend
+    backend --> pg
+    backend --> s3
+    backend --> acs
 ```
 
 ## Voice chat in Telegram

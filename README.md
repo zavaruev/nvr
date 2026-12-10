@@ -7,23 +7,34 @@
 с детекцией объектов и звуков на нейросетях, распознаванием лиц и номеров,
 интеграцией систем контроля доступа и веб-интерфейсом.
 
-```
-┌──────────────┐  RTSP   ┌────────────┐  MSE/WebRTC  ┌──────────────┐
-│   Камеры     │────────▶│  go2rtc    │─────────────▶│  Web UI      │
-│ OpenIPC/ONVIF│         │ (медиасервер)│             │  React SPA   │
-└──────────────┘         └─────┬──────┘              └──────┬───────┘
-                               │                            │ REST
-┌──────────────┐   NATS  ┌─────▼────────────────────────────▼───────┐
-│ AI Detector  │────────▶│        Go Backend (API + логика)         │
-│ YOLOv8 +     │         └────┬──────────┬───────────┬──────────────┘
-│ YAMNet +     │              │          │           │
-│ InsightFace  │        ┌─────▼───┐ ┌────▼────┐ ┌────▼──────┐
-└──────────────┘        │PostgreSQL│ │ MinIO   │ │   СКУД    │
-                        │метаданные│ │  архив  │ │Hikvision/ │
-                        └──────────┘ └─────────┘ │Dahua/     │
-                                                 │/esp32/
-                                                  z5rwebt  │
-                                                 └───────────┘
+```mermaid
+flowchart TB
+    cam["Камеры<br/>OpenIPC / ONVIF"]
+
+    subgraph MEDIA["Медиа"]
+        go2rtc["go2rtc<br/>медиасервер"]
+    end
+
+    subgraph APP["Сервисы"]
+        web["Web UI<br/>React SPA"]
+        backend["Go Backend<br/>API + логика"]
+        ai["AI Detector<br/>YOLOv8 · YAMNet · InsightFace"]
+    end
+
+    subgraph DATA["Данные и устройства"]
+        pg[("PostgreSQL<br/>метаданные")]
+        s3[("MinIO<br/>видеоархив")]
+        acs["СКУД<br/>Hikvision · Dahua · Promwad<br/>ESP32 · Z-5R WEB BT"]
+    end
+
+    cam -->|RTSP| go2rtc
+    go2rtc -->|"MSE / WebRTC"| web
+    go2rtc -->|API| backend
+    web -->|REST| backend
+    ai -->|NATS| backend
+    backend --> pg
+    backend --> s3
+    backend --> acs
 ```
 
 Все компоненты работают **локально**: ни один кадр не уходит в облако,

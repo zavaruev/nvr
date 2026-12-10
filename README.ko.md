@@ -7,22 +7,34 @@
 신경망 기반 객체·소리 감지, 얼굴 및 번호판 인식, 출입 통제 시스템 연동과 웹 인터페이스를
 갖추고 있습니다.
 
-```
-┌──────────────┐  RTSP   ┌────────────┐  MSE/WebRTC  ┌──────────────┐
-│   카메라     │────────▶│  go2rtc    │─────────────▶│  Web UI      │
-│ OpenIPC/ONVIF│         │ (미디어 서버)│             │  React SPA   │
-└──────────────┘         └─────┬──────┘              └──────┬───────┘
-                               │                            │ REST
-┌──────────────┐   NATS  ┌─────▼────────────────────────────▼───────┐
-│ AI Detector  │────────▶│        Go 백엔드 (API + 로직)            │
-│ YOLOv8 +     │         └────┬──────────┬───────────┬──────────────┘
-│ YAMNet +     │              │          │           │
-│ InsightFace  │        ┌─────▼───┐ ┌────▼────┐ ┌────▼──────┐
-└──────────────┘        │PostgreSQL│ │ MinIO   │ │  출입통제 │
-                        │ 메타데이터│ │  녹화   │ │Hikvision/ │
-                        └──────────┘ └─────────┘ │Dahua/     │
-                                                  │Promwad    │
-                                                  └───────────┘
+```mermaid
+flowchart TB
+    cam["카메라<br/>OpenIPC / ONVIF"]
+
+    subgraph MEDIA["미디어"]
+        go2rtc["go2rtc<br/>미디어 서버"]
+    end
+
+    subgraph APP["서비스"]
+        web["Web UI<br/>React SPA"]
+        backend["Go 백엔드<br/>API + 로직"]
+        ai["AI Detector<br/>YOLOv8 · YAMNet · InsightFace"]
+    end
+
+    subgraph DATA["저장소 및 장치"]
+        pg[("PostgreSQL<br/>메타데이터")]
+        s3[("MinIO<br/>녹화 영상")]
+        acs["출입통제<br/>Hikvision · Dahua · Promwad<br/>ESP32 · Z-5R WEB BT"]
+    end
+
+    cam -->|RTSP| go2rtc
+    go2rtc -->|"MSE / WebRTC"| web
+    go2rtc -->|API| backend
+    web -->|REST| backend
+    ai -->|NATS| backend
+    backend --> pg
+    backend --> s3
+    backend --> acs
 ```
 
 ---
