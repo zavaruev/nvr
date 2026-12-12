@@ -1,0 +1,245 @@
+package domain
+
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
+
+// Охрана: зоны, режимы и текущее состояние.
+//
+// Почему код режима, а не только id. Режимы бывают системные (disarmed,
+// perimeter, full) и пользовательские. Системные проверяются в подсистемах
+// по коду — так код не зависит от того, какие строки оказались в базе, а
+// переименование режима в интерфейсе не ломает проверки.
+
+// Системные коды режимов.
+const (
+	// SecurityModeDisarmed — охрана выключена.
+	SecurityModeDisarmed = "disarmed"
+	// SecurityModePerimeter — охраняются только зоны с признаком perimeter.
+	SecurityModePerimeter = "perimeter"
+	// SecurityModeFull — охраняются все зоны режима.
+	SecurityModeFull = "full"
+)
+
+// Уровни реакции режима.
+const (
+	// SecurityLevelSilent — событие пишется в архив, уведомлений нет.
+	SecurityLevelSilent = "silent"
+	// SecurityLevelNotify — плюс уведомления (push, Telegram, MQTT).
+	SecurityLevelNotify = "notify"
+	// SecurityLevelAlarm — плюс озвучка и требование подтверждения.
+	SecurityLevelAlarm = "alarm"
+)
+
+// SecurityZone — именованный набор камер и дверей СКУД.
+type SecurityZone struct {
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
+	// Perimeter — зона считается периметром: в режиме perimeter охраняются
+	// только такие зоны.
+	Perimeter   bool        `json:"perimeter"`
+	Description string      `json:"description"`
+	CameraIDs   []uuid.UUID `json:"camera_ids"`
+	// ControllerIDs — двери СКУД, входящие в зону.
+	ControllerIDs []uuid.UUID `json:"controller_ids"`
+	Active        bool        `json:"active"`
+	CreatedAt     time.Time   `json:"created_at"`
+}
+
+// SecurityMode — режим охраны.
+type SecurityMode struct {
+	ID      uuid.UUID   `json:"id"`
+	Code    string      `json:"code"`
+	Name    string      `json:"name"`
+	ZoneIDs []uuid.UUID `json:"zone_ids"`
+	// Sources — какие источники событий относятся к этому режиму:
+	// detection, acs, external.
+	Sources []string `json:"sources"`
+	Level   string   `json:"level"`
+	// System — режим встроен: его нельзя удалить и нельзя поменять код.
+	System    bool      `json:"system"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// SecurityState — текущее состояние охраны.
+type SecurityState struct {
+	ModeCode  string    `json:"mode_code"`
+	ChangedAt time.Time `json:"changed_at"`
+	// ChangedBy — кто переключил: user:<id>, schedule, mqtt, ha.
+	ChangedBy string `json:"changed_by"`
+	Reason    string `json:"reason"`
+}
+
+// SecurityModeLog — запись журнала переключений.
+type SecurityModeLog struct {
+	ID        int64  `json:"id"`
+	ModeCode  string `json:"mode_code"`
+	Previous  string `json:"previous"`
+	ChangedBy string `json:"changed_by"`
+	// ChangedByName — имя того, кто переключил.
+	//
+	// В базе хранится «user:<uuid>»: идентификатор переживает переименование
+	// учётной записи. Но читать журнал приходит человек, и «user:91ffdea6…»
+	// ему ничего не говорит. Имя подставляется при чтении.
+	ChangedByName string    `json:"changed_by_name,omitempty"`
+	Reason        string    `json:"reason"`
+	ChangedAt     time.Time `json:"changed_at"`
+}
+
+// SecurityOverview — всё, что нужно странице «Охрана».
+type SecurityOverview struct {
+	State SecurityState  `json:"state"`
+	Modes []SecurityMode `json:"modes"`
+	// Zones — только активные: выключенная зона не участвует в охране,
+	// но остаётся в базе, чтобы её можно было вернуть.
+	Zones []SecurityZone `json:"zones"`
+	// ArmedCameraIDs — камеры, которые сейчас под охраной. Готовый список,
+	// чтобы интерфейс не повторял ту же логику, что и сервер.
+	ArmedCameraIDs []uuid.UUID `json:"armed_camera_ids"`
+}
+
+// SecurityZoneRequest — создание и правка зоны.
+type SecurityZoneRequest struct {
+	Name          string      `json:"name"`
+	Perimeter     *bool       `json:"perimeter,omitempty"`
+	Description   string      `json:"description"`
+	CameraIDs     []uuid.UUID `json:"camera_ids"`
+	ControllerIDs []uuid.UUID `json:"controller_ids"`
+	Active        *bool       `json:"active,omitempty"`
+}
+
+// SecurityModeRequest — создание и правка пользовательского режима.
+//
+// Code не принимается: он генерируется на сервере из названия и не меняется —
+// на него могут ссылаться правила и автоматизации.
+type SecurityModeRequest struct {
+	Name    string      `json:"name"`
+	ZoneIDs []uuid.UUID `json:"zone_ids"`
+	Sources []string    `json:"sources"`
+	Level   string      `json:"level"`
+}
+
+// SecuritySwitchRequest — переключение режима.
+type SecuritySwitchRequest struct {
+	// Mode — код режима (disarmed, perimeter, full или код пресета).
+	Mode   string `json:"mode"`
+	Reason string `json:"reason"`
+}
+
+// SecurityRule — правило: при событии в зоне и активном режиме выполнить
+// действия.
+//
+// Правило — пара «условие → действия». Их у зоны может быть несколько:
+// ночью нужен человек с озвучкой, днём — только запись, а открытие ворот
+// пишет другую камеру.
+type SecurityRule struct {
+	ID   uuid.UUID `json:"id"`
+	Name string    `json:"name"`
+	// ModeCodes — режимы, в которых правило работает. Пусто — все, кроме
+	// «снято с охраны»: снятая охрана означает «не реагировать».
+	ModeCodes []string `json:"mode_codes"`
+	// ZoneIDs — зоны правила. Пусто — любая.
+	ZoneIDs []uuid.UUID `json:"zone_ids"`
+	// Source — detection, acs или external.
+	Source string `json:"source"`
+	// ObjectClasses — классы объектов. Пусто — любые.
+	ObjectClasses []string `json:"object_classes"`
+	// MatchTypes — результат справочника: unknown, known, blocked.
+	MatchTypes []string        `json:"match_types"`
+	Actions    SecurityActions `json:"actions"`
+	// CooldownSec — пауза по правилу на камеру.
+	CooldownSec int       `json:"cooldown_sec"`
+	Active      bool      `json:"active"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// SecurityActions — что сделать при срабатывании.
+//
+// Указатели, а не значения: пустое действие должно отличаться от
+// «выполнить с нулевыми полями». Лишнее действие в правиле — это лишняя
+// озвучка ночью.
+type SecurityActions struct {
+	Record  *SecurityRecordAction  `json:"record,omitempty"`
+	Speak   *SecuritySpeakAction   `json:"speak,omitempty"`
+	Notify  *SecurityNotifyAction  `json:"notify,omitempty"`
+	PTZ     *SecurityPTZAction     `json:"ptz,omitempty"`
+	Webhook *SecurityWebhookAction `json:"webhook,omitempty"`
+}
+
+// SecurityRecordAction — запись клипа.
+type SecurityRecordAction struct {
+	// Mode: "cameras" — писать перечисленные камеры; "zone" — все камеры
+	// зоны, в которой случилось событие. Пусто — камера события.
+	Mode      string      `json:"mode,omitempty"`
+	CameraIDs []uuid.UUID `json:"camera_ids,omitempty"`
+	PreSec    int         `json:"pre_sec"`
+	PostSec   int         `json:"post_sec"`
+}
+
+// SecuritySpeakAction — фраза на динамиках камер.
+type SecuritySpeakAction struct {
+	// Text с подстановками {camera}, {object}, {time}.
+	Text  string `json:"text"`
+	Voice string `json:"voice,omitempty"`
+	// CameraIDs — на каких камерах говорить. Пусто — камера события.
+	//
+	// Несколько камер нужны там, где динамик стоит не на каждой: у ворот
+	// и на въезде предупреждение должно звучать одновременно, а событие
+	// приходит с одной камеры.
+	CameraIDs []uuid.UUID `json:"camera_ids,omitempty"`
+	// Repeat — сколько раз повторить фразу (1–5). Человек у калитки
+	// не всегда слышит первую фразу: она звучит, когда он ещё идёт.
+	Repeat int `json:"repeat,omitempty"`
+	// DelaySec — пауза перед первой фразой. Нужна, когда динамик должен
+	// заговорить не сразу: например, через пять секунд после открытия
+	// ворот, когда машина уже въехала.
+	DelaySec int `json:"delay_sec,omitempty"`
+}
+
+// SecurityNotifyAction — уведомление (push, Telegram).
+type SecurityNotifyAction struct {
+	// Detail — текст события. Пусто — соберётся из события.
+	Detail string `json:"detail,omitempty"`
+}
+
+// SecurityPTZAction — поворот камеры в пресет.
+type SecurityPTZAction struct {
+	CameraID uuid.UUID `json:"camera_id"`
+	Preset   string    `json:"preset"`
+}
+
+// SecurityWebhookAction — исходящий вебхук подписчикам.
+type SecurityWebhookAction struct {
+	// Event — тип события для подписчиков, например security.alarm.
+	Event string `json:"event,omitempty"`
+}
+
+// SecuritySchedule — интервал расписания: какой режим включать и когда.
+type SecuritySchedule struct {
+	ID       uuid.UUID `json:"id"`
+	ModeCode string    `json:"mode_code"`
+	// Weekdays — дни недели, 0 = воскресенье … 6 = суббота.
+	Weekdays []int `json:"weekdays"`
+	// StartTime и EndTime — время в формате "HH:MM". Интервал через полночь
+	// (22:00 → 06:00) — штатный случай, а не ошибка ввода.
+	StartTime string `json:"start_time"`
+	EndTime   string `json:"end_time"`
+	// ExceptDates — дни, когда расписание не работает: "2026-12-31".
+	ExceptDates []string  `json:"except_dates"`
+	Priority    int       `json:"priority"`
+	Active      bool      `json:"active"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// SecurityScheduleRequest — создание и правка интервала.
+type SecurityScheduleRequest struct {
+	ModeCode    string   `json:"mode_code"`
+	Weekdays    []int    `json:"weekdays"`
+	StartTime   string   `json:"start_time"`
+	EndTime     string   `json:"end_time"`
+	ExceptDates []string `json:"except_dates"`
+	Priority    int      `json:"priority"`
+	Active      *bool    `json:"active,omitempty"`
+}

@@ -16,6 +16,30 @@ import (
 // TurnCertificateFile — имя файла, из которого coturn берёт сертификат.
 const TurnCertificateFile = "turn.crt"
 
+// TurnKeyFile — имя файла с закрытым ключом для TLS.
+const TurnKeyFile = "turn.key"
+
+// TurnTLSReady сообщает, поднимется ли у coturn TLS-слушатель.
+//
+// Одного сертификата мало: без закрытого ключа coturn пишет «cannot find
+// private key file» и порт 5349 не открывает. Проверено на живом стенде
+// 11.12.2026: сертификат был, ключ потерялся, а приложение продолжало
+// получать в списке ICE путь `turns:` — на закрытый или отфильтрованный порт
+// оно тратило десятки секунд, и звонок из чужой сети не отправлялся вовсе.
+// Поэтому путь TLS предлагаем только тогда, когда он действительно есть.
+func TurnTLSReady(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	for _, name := range []string{TurnCertificateFile, TurnKeyFile} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || info.Size() == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // ReadTurnCertificate читает сертификат TURN и описывает его состояние.
 //
 // Смотрим сам файл, а не базу: coturn пользуется именно файлом, и только он

@@ -614,6 +614,28 @@ async def main():
     # морфологией, и это не должно задерживать приём кадров.
     if enable_plates:
         threading.Thread(target=ensure_plate_model, daemon=True).start()
+        # Файлы OCR3 качаем только при включённом движке: иначе 8 МБ
+        # качает каждый контейнер, которому движок не нужен.
+        if os.getenv("PLATE_OCR_ENGINE", "") == "ocr3":
+            # Закачка с повторами живёт в plate_ocr3, вместе с
+            # контрактом файлов движка; импорт не нужен установкам
+            # без движка.
+            from plate_ocr3 import ensure_ocr3_model
+            threading.Thread(target=ensure_ocr3_model,
+                             daemon=True).start()
+        # Файлы mm2 (~22 МБ веса и таблица пар) — только при включённом
+        # движке марки: остальным контейнерам они не нужны. Импорт —
+        # под страховкой: слом vehicle_make не должен забирать с
+        # собой весь номерной стек, атрибутика — необязательное
+        # дополнение.
+        if os.getenv("PLATE_VEHICLE_MAKE", "") == "mm2":
+            try:
+                from vehicle_make import ensure_mm2_model
+                threading.Thread(target=ensure_mm2_model,
+                                 daemon=True).start()
+            except Exception as e:
+                logger.warning(f"mm2-закачка не стартовала, "
+                               f"атрибутика машин недоступна: {e}")
     for holder in (face_holder, plate_holder, embedder_holder):
         if holder is not None:
             holder.start()
@@ -874,6 +896,57 @@ async def main():
 
     await nc.subscribe("ai.face.analyze", cb=handle_face_analyze)
     logger.info("Subscribed to ai.face.analyze")
+
+    async def handle_vehicle_attrs(msg):
+        """Атрибуты машины по снимку события, присланному бэкендом.
+
+        Зачем. На части камер номер читает сама камера (NPU на борту), и
+        событие приходит в журнал готовым текстом без картинки-разбора.
+        Марка, модель, кузов, цвет и ракурс при этом не считаются вовсе —
+        а оператору нужен именно текст в описании, чтобы искать в архиве
+        «белая камри». Здесь по снимку события находим самую крупную машину
+        и считаем её атрибуты тем же движком mm2, что и на серверном пути.
+
+        Текст номера не пересчитываем: он уже есть от камеры, и второй OCR
+        мог бы дать другой вариант того же знака.
+        """
+        responder = plate_holder.get() if plate_holder is not None else None
+        if responder is None:
+            await msg.respond(json.dumps(
+                {"error": "plate recognition is not ready"}).encode())
+            return
+
+        try:
+            payload = json.loads(msg.data.decode("utf-8"))
+            raw = base64.b64decode(payload.get("image") or "")
+        except Exception:
+            await msg.respond(json.dumps({"error": "bad request"}).encode())
+            return
+
+        if not raw:
+            await msg.respond(json.dumps({"found": False}).encode())
+            return
+
+        # Декодирование и инференс — в отдельном потоке: общий цикл кадров
+        # стоять на этом не должен.
+        def work():
+            nparr = np.frombuffer(raw, np.uint8).copy()
+            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+            if img is None:
+                return None
+            return responder.vehicle_attrs_for_frame(img)
+
+        attrs = await asyncio.get_running_loop().run_in_executor(None, work)
+        if attrs is None:
+            await msg.respond(json.dumps({"found": False}).encode())
+            return
+        await msg.respond(json.dumps({
+            "found": True,
+            "attributes": attrs.metadata(),
+        }).encode())
+
+    await nc.subscribe("ai.vehicle.attrs", cb=handle_vehicle_attrs)
+    logger.info("Subscribed to ai.vehicle.attrs")
 
     # Распознавание речи из голосовых сообщений.
     #
@@ -1163,6 +1236,10 @@ async def main():
                     "confidence": round(probe.confidence, 4),
                     "bbox": probe.bbox,
                 }
+                # Атрибуты машины идут в метаданные события; бэкенд
+                # хранит их как есть, без отдельной схемы.
+                if probe.vehicle is not None:
+                    ev["metadata"].update(probe.vehicle.metadata())
                 logger.info(f"[{camera_id[:8]}] номер: {probe.text} "
                             f"(уверенность {probe.confidence:.2f})")
 
@@ -1600,7 +1677,13 @@ async def main():
                     fmt = build_plate_format(cfg)
                     t_plate = time.perf_counter()
                     plate_probes = await asyncio.to_thread(
-                        plate_rec.detect, img, cfg.plate_zone, fmt)
+                        plate_rec.detect, img, cfg.plate_zone, fmt,
+                        # Атрибуты машины — только если их включили в
+                        # карточке детекции этой камеры: mm2 занимает
+                        # процессор на каждом кадре с номером, и на камере,
+                        # где марку всё равно не разобрать, это отнимает
+                        # кадры у детекции объектов.
+                        cfg.vehicle_attributes)
                     plate_ms = (time.perf_counter() - t_plate) * 1000
                 except Exception as e:
                     logger.debug(f"[{camera_id[:8]}] сбой распознавания номеров: {e}")
@@ -1892,7 +1975,11 @@ async def main():
         try:
             fmt = build_plate_format(cfg)
             # Зона уже вырезана публикатором, повторно не обрезаем.
-            probes = await asyncio.to_thread(plate_rec.detect, img, [], fmt)
+            # Атрибутику машины не спрашиваем: кадр обрезан границей
+            # зоны, и движок читал бы машину с обрезка — атрибуты
+            # вышли бы правдоподобной выдумкой.
+            probes = await asyncio.to_thread(
+                plate_rec.detect, img, [], fmt, vehicle_attrs=False)
         except Exception as e:
             logger.debug(f"[{camera_id[:8]}] сбой распознавания номера: {e}")
             return

@@ -352,7 +352,10 @@ export default function GridPage() {  const toast = useToast()
           ? 'main'
           : 'sub'
 
-  const isOnline = (c: Camera) => c.status === 'online'
+  // Камера в статусе «recording» тоже онлайн: иначе на время записи ячейка
+  // в сетке показывала бы «Офлайн» и не запускала плеер, хотя поток идёт
+  // (согласовано с CameraDetailPage и CamerasPage).
+  const isOnline = (c: Camera) => c.status === 'online' || c.status === 'recording'
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 32px)' }}>

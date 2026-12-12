@@ -9,6 +9,7 @@ import {
 } from '../api/client'
 import ArchivePlayer from '../components/ArchivePlayer'
 import { useToast } from '../context/ToastContext'
+import { vehicleAttrsText, vehicleFromApi } from '../utils/vehicleAttrs'
 import {
   Calendar, ChevronLeft, ChevronRight, Play, Loader2, Film, Clock,
   X, Video, Search, RotateCcw, Bell, Save,
@@ -1859,6 +1860,35 @@ export default function RecordingsPage() {
                       }}
                     >
                       {match.matched_name}
+                    </div>
+                  )}
+                  {/* Номер: по нему оператор и понимает, тот ли это кадр. */}
+                  {match.plate_text && (
+                    <div
+                      style={{
+                        marginTop: 2,
+                        fontFamily: 'ui-monospace, monospace',
+                        fontWeight: 600,
+                        letterSpacing: '0.02em',
+                      }}
+                    >
+                      {match.plate_text}
+                    </div>
+                  )}
+                  {/* Описание машины: по этим признакам и нашёлся кадр на
+                      запрос «белая камри». Без него оператор видит только
+                      класс и процент сходства и не понимает, почему кадр
+                      попал в выдачу. */}
+                  {match.vehicle && vehicleAttrsText(vehicleFromApi(match.vehicle)) && (
+                    <div
+                      title={vehicleAttrsText(vehicleFromApi(match.vehicle))}
+                      style={{
+                        marginTop: 2,
+                        overflow: 'hidden', textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap', color: 'var(--text-primary)',
+                      }}
+                    >
+                      {vehicleAttrsText(vehicleFromApi(match.vehicle))}
                     </div>
                   )}
                   {match.caption && (

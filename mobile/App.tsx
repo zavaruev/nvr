@@ -22,6 +22,7 @@ import LiveScreen from './src/screens/LiveScreen';
 import ArchiveScreen from './src/screens/ArchiveScreen';
 import CameraSettingsScreen from './src/screens/CameraSettingsScreen';
 import AccessScreen from './src/screens/AccessScreen';
+import SecurityScreen from './src/screens/SecurityScreen';
 import CallsScreen from './src/screens/CallsScreen';
 import MissedCallsScreen from './src/screens/MissedCallsScreen';
 import EventsScreen from './src/screens/EventsScreen';
@@ -53,6 +54,7 @@ type Route =
   | { name: 'cameraSettings'; camera: Camera }
   | { name: 'archive'; camera?: Camera }
   | { name: 'access' }
+  | { name: 'security' }
   | { name: 'calls' }
   | { name: 'missed' }
   | { name: 'search' }
@@ -185,6 +187,8 @@ function Router() {
 
     case 'access':
       return <AccessScreen onBack={() => setRoute({ name: 'cameras' })} />;
+    case 'security':
+      return <SecurityScreen onBack={() => setRoute({ name: 'cameras' })} />;
 
     case 'calls':
       return <CallsScreen onBack={() => setRoute({ name: 'cameras' })} />;
@@ -238,6 +242,7 @@ function Router() {
           onOpenCamera={(camera) => setRoute({ name: 'live', camera })}
           onOpenArchive={() => setRoute({ name: 'archive' })}
           onOpenAccess={() => setRoute({ name: 'access' })}
+          onOpenSecurity={() => setRoute({ name: 'security' })}
           onOpenCalls={() => setRoute({ name: 'calls' })}
           onOpenMissed={() => setRoute({ name: 'missed' })}
           onOpenEvents={() => setRoute({ name: 'events' })}

@@ -306,6 +306,17 @@ func main() {
 		if handlers.VoiceRegistryEnabledFromEnv() {
 			detSubscriber.WithVoiceMatcher(voiceSvc)
 		}
+		// Атрибуты машины (марка, цвет, ракурс, год) принимаются по
+		// настройке со страницы распознавания: событие с номером приходит
+		// часто, поэтому ответ кэшируется в адаптере.
+		vehicleAdapter := newVehicleAttributePolicyAdapter(recognitionRepo, detectionSettingsRepo)
+		detSubscriber.WithVehicleAttributes(vehicleAdapter)
+		// Та же настройка, но по камере: галочка в карточке детекции решает,
+		// считать ли атрибуты для этой камеры.
+		detSubscriber.WithVehicleCameraAttributes(vehicleAdapter)
+		// Камеры с NPU читают номер сами и присылают только текст — марку и
+		// цвет для них досчитываем запросом в детектор по снимку события.
+		detSubscriber.WithVehicleAnalyzer(natspkg.NewNATSVehicleAnalyzer(detSubscriber.Conn()))
 	}
 
 	// Запись видео: ffmpeg пишет сегменты, менеджер собирает клипы по событиям.
@@ -1027,6 +1038,76 @@ func main() {
 		}
 	})
 
+	// Охрана: зоны, режимы и текущее состояние.
+	//
+	// Сервис держит состояние в памяти: вопрос «эта камера под охраной?»
+	// задаётся на каждое событие детекции, а режим меняется редко.
+	securitySvc := service.NewSecurityService(postgres.NewSecurityRepo(db))
+	if mqttBridge != nil {
+		// В Home Assistant режим уходит через MQTT: сервер только публикует
+		// состояние, а свет и сирену включают автоматизации HA.
+		securitySvc.WithPublisher(mqttBridge.PublishSecurityMode)
+	}
+
+	// Внешние сигналы охраны: «открылись ворота», шлейф, событие из HA.	//
+	// Сигнал идёт тем же путём, что и детекция: публикуем в
+	// cameras.<id>.detection с классом external — дальше его подхватят
+	// архив, лента, уведомления, вебхуки и задачи наблюдения. Отдельная
+	// ветка означала бы, что половина подписчиков о сигнале не узнает.
+	triggerSvc := service.NewTriggerService(db).
+		WithRecorder(func(ctx context.Context, cameraID uuid.UUID, at time.Time, pre, post int, detail string) {
+			recordingMgr.HandleExternal(ctx, cameraID, at, pre, post, detail)
+		}).
+		// Кадр в момент сигнала: у внешнего события нет детекции, и без
+		// снимка в ленте видно только строку «внешний сигнал». Снимаем
+		// с каждой камеры источника.
+		WithFrameGrabber(func(ctx context.Context, cameraID uuid.UUID) ([]byte, error) {
+			return service.GrabCameraFrame(ctx, cameraSvc, cameraID)
+		})
+	if cfg.NatsURL != "" {
+		triggerNC, ncErr := nats.Connect(cfg.NatsURL, nats.Name("nvr-backend-triggers"))
+		if ncErr != nil {
+			log.Warn().Err(ncErr).Msg("внешние сигналы: нет связи с NATS")
+		} else {
+			defer triggerNC.Close()
+			triggerSvc.WithPublisher(func(cameraID uuid.UUID, payload []byte) {
+				if err := triggerNC.Publish(fmt.Sprintf("cameras.%s.detection", cameraID), payload); err != nil {
+					log.Warn().Err(err).Str("camera_id", cameraID.String()[:8]).
+						Msg("внешний сигнал: публикация события не удалась")
+				}
+			})
+		}
+	}
+
+	// Правила охраны: при событии в зоне и активном режиме выполнить
+	// действия — запись, озвучка, уведомление, пресет PTZ.
+	//
+	// Движок висит на том же событии, что и задачи наблюдения: разбор
+	// события уже сделан, и второй раз его повторять ради правил незачем.
+	securityRules := service.NewSecurityRuleEngine(db, securitySvc).
+		WithActions(speakSvc, recordingMgr, func(ctx context.Context, cameraID uuid.UUID, preset string) error {
+			// Fallback, а не прямой GotoPreset: у части камер токен пресета
+			// в настройках не совпадает с тем, который камера принимает
+			// (см. camera_service.go), и правило должно всё равно сработать.
+			_, err := cameraSvc.PTZGotoPresetFallback(ctx, cameraID, preset)
+			return err
+		}, notifier)
+	if detSubscriber != nil {
+		detSubscriber.WithSecurity(securityRules)
+	}
+	// События доступа тоже идут в правила: проход по чужой карте — повод
+	// для действий независимо от того, видит ли камера человека.
+	acsSvc.WithRuleObserver(securityRules.ObserveACS)
+
+	// Расписание охраны: включает режим по времени суток.
+	//
+	// Отдельная горутина на минуту, а не разовое переключение: сервер
+	// может быть выключен в момент смены режима, а после включения режим
+	// обязан соответствовать текущему времени, а не тому, что остался
+	// в базе с вечера.
+	securityScheduler := service.NewSecurityScheduler(postgres.NewSecurityRepo(db), securitySvc)
+	go securityScheduler.Run(context.Background())
+
 	// Описания событий зрячей моделью. Очередь и фоновый обработчик живут
 	// в пакете caption: событие не должно ждать видеокарту, а при пике
 	// лишние подписи лучше потерять, чем задержать детекцию.
@@ -1139,36 +1220,40 @@ func main() {
 		WGManager:        wgManager,
 		DB:               db,
 		// nil допустим: тогда поиск по описанию отвечает «модель недоступна».
-		Embedder:         embedder,
-		FaceEmbedder:     faceEmbedder,
-		FaceAnalyzer:     faceAnalyzer,
-		RecognitionSvc:   recognitionSvc,
-		VoiceEmbedder:    voiceEmbedder,
-		VoiceSvc:         voiceSvc,
-		TelegramSpeaker:  tgSpeaker,
-		TelegramBot:      tgBot,
-		LLM:              llmClient,
-		SavedSearchSvc:   savedSearchSvc,
-		WatchSvc:         watchSvc,
-		Go2rtcAPI:        cfg.Go2rtcAPI,
-		Go2rtcPublicHost: cfg.Go2rtcPublicHost,
-		NatsURL:          cfg.NatsURL,
-		Scanner:          scanner,
-		VideoRepo:        videoRepo,
-		StorageSvc:       storageSvc,
-		RetentionSvc:     retentionSvc,
-		AudioSvc:         audioSvc,
-		SpeakSvc:         speakSvc,
-		HealthSvc:        healthSvc,
-		SettingsSvc:      settingsSvc,
-		PreviewSvc:       previewSvc,
-		ExternalRTSPSvc:  externalRTSPSvc,
-		LogsSvc:          logSvc,
-		SyslogSrv:        syslogSrv,
-		MajesticSvc:      majesticSvc,
-		MajesticSettings: majesticSettings,
-		SchemaSettings:   schemaSettingsSvc,
-		ImageProfile:     imageProfileSvc,
+		Embedder:          embedder,
+		FaceEmbedder:      faceEmbedder,
+		FaceAnalyzer:      faceAnalyzer,
+		RecognitionSvc:    recognitionSvc,
+		VoiceEmbedder:     voiceEmbedder,
+		VoiceSvc:          voiceSvc,
+		TelegramSpeaker:   tgSpeaker,
+		TelegramBot:       tgBot,
+		LLM:               llmClient,
+		SavedSearchSvc:    savedSearchSvc,
+		WatchSvc:          watchSvc,
+		Go2rtcAPI:         cfg.Go2rtcAPI,
+		Go2rtcPublicHost:  cfg.Go2rtcPublicHost,
+		NatsURL:           cfg.NatsURL,
+		Scanner:           scanner,
+		VideoRepo:         videoRepo,
+		StorageSvc:        storageSvc,
+		RetentionSvc:      retentionSvc,
+		AudioSvc:          audioSvc,
+		SpeakSvc:          speakSvc,
+		SecuritySvc:       securitySvc,
+		TriggerSvc:        triggerSvc,
+		SecurityRules:     securityRules,
+		SecuritySchedules: securityScheduler,
+		HealthSvc:         healthSvc,
+		SettingsSvc:       settingsSvc,
+		PreviewSvc:        previewSvc,
+		ExternalRTSPSvc:   externalRTSPSvc,
+		LogsSvc:           logSvc,
+		SyslogSrv:         syslogSrv,
+		MajesticSvc:       majesticSvc,
+		MajesticSettings:  majesticSettings,
+		SchemaSettings:    schemaSettingsSvc,
+		ImageProfile:      imageProfileSvc,
 		// Сервис создан выше — по нему работает страница уведомлений:
 		// проверка связи и журнал отправок.
 		Notifier:   notifier,

@@ -481,7 +481,7 @@ func validEventType(ev string) bool {
 	switch ev {
 	case string(domain.TriggerObject), string(domain.TriggerLine),
 		string(domain.TriggerFace), string(domain.TriggerPlate),
-		string(domain.TriggerACS), "audio":
+		string(domain.TriggerACS), string(domain.TriggerExternal), "audio":
 		return true
 	}
 	return false

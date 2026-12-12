@@ -1397,6 +1397,26 @@ function RecognitionSettingsPanel() {
               checked={settings.plates.alert_blocked}
               onChange={(v) => update({ plates: { ...settings.plates, alert_blocked: v } })}
             />
+            {/* Атрибуты машины приходят от движка атрибутики вместе с
+                номером. Приём выключен — их не будет ни в журнале, ни в
+                поиске: обещание «не принимаем» не должно оставаться
+                словами. */}
+            <Toggle
+              label={t('recognitionPage.vehicleAttrs')}
+              checked={settings.plates.vehicle_attributes}
+              onChange={(v) => update({ plates: { ...settings.plates, vehicle_attributes: v } })}
+            />
+            {settings.plates.vehicle_attributes && (
+              <Slider
+                label={t('recognitionPage.vehicleThreshold')}
+                value={settings.plates.vehicle_min_confidence}
+                min={0}
+                max={0.9}
+                step={0.05}
+                hint={t('recognitionPage.vehicleHint')}
+                onChange={(v) => update({ plates: { ...settings.plates, vehicle_min_confidence: v } })}
+              />
+            )}
           </section>
 
           <section>

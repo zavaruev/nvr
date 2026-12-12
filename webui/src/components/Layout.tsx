@@ -6,7 +6,7 @@ import {
   LayoutDashboard, Video, AlertTriangle, HardDrive,
   Shield, LogOut, Camera, Search, Settings, ScanFace, Volume2, Share2,
   LayoutGrid, Bell, Server, ScrollText, Activity, Users, Map, EthernetPort, UserCog,
-  PhoneCall, Cpu, BarChart3, Bot, BellRing, UserRound
+  PhoneCall, Cpu, BarChart3, Bot, BellRing, UserRound, ShieldAlert
 } from 'lucide-react'
 
 // Ключи перевода, а не готовые подписи: подпись берётся из словаря
@@ -23,6 +23,9 @@ const navItems = [
   // Задачи наблюдения идут сразу после событий: события — что произошло,
   // задачи — о чём человек просил сообщить. Разбор один и тот же.
   { to: '/watch-tasks', icon: BellRing, key: 'nav.watchTasks', perm: 'events.view' },
+  // Охрана идёт сразу после задач наблюдения: это второй вид реакции на
+  // событие — системный (запись, озвучка, тревога), а не личное сообщение.
+  { to: '/security', icon: ShieldAlert, key: 'nav.security', perm: 'security.view' },
   { to: '/stats', icon: BarChart3, key: 'nav.stats', perm: 'events.view' },
   { to: '/audio-events', icon: Volume2, key: 'nav.audioEvents', perm: 'audio.listen' },
   { to: '/recordings', icon: HardDrive, key: 'nav.recordings', perm: 'archive.view' },

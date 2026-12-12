@@ -105,14 +105,10 @@ func (m *CameraStatusMonitor) syncOnce(ctx context.Context) {
 		return
 	}
 
-	// Ожидаемые имена путей: <uuid> и <uuid>_sub для каждой камеры.
-	// Путь звука (<uuid>_audio) сюда НЕ входит: его создаёт сервис аудио,
-	// и удалять его как «висячий» нельзя.
-	expected := make(map[string]bool, len(cameras)*2)
-	for _, cam := range cameras {
-		expected[cam.ID.String()] = true
-		expected[cam.ID.String()+"_sub"] = true
-	}
+	// Ожидаемые имена путей: <uuid> и <uuid>_sub только для реально настроенных
+	// потоков камеры. Путь звука (<uuid>_audio) сюда НЕ входит: его создаёт
+	// сервис аудио, и удалять его как «висячий» нельзя.
+	expected := expectedStreamPaths(cameras)
 
 	// Восстанавливаем пропавшие пути: go2rtc хранит их в памяти и теряет
 	// при своём перезапуске. Без восстановления камеры остаются без потока
@@ -136,7 +132,7 @@ func (m *CameraStatusMonitor) syncOnce(ctx context.Context) {
 		// Готовность потока здесь НЕ используется: go2rtc подключается к
 		// камере только когда её смотрят. Доступность определяем проверкой
 		// самой камеры — одно TCP-соединение на порт RTSP.
-		online := m.cameraReachable(cam.IP)
+		online := m.cameraReachable(cam)
 
 		// Не трогаем статус, выставленный вручную (например "recording").
 		if cam.Status == "recording" {
@@ -190,6 +186,9 @@ func (m *CameraStatusMonitor) restoreMissingPaths(ctx context.Context, cameras [
 				continue
 			}
 			restored++
+			// onRestore перерегистрирует оба потока камеры за один вызов,
+			// поэтому повторять его для второго пути этой же камеры незачем.
+			break
 		}
 	}
 	if restored > 0 {
@@ -259,16 +258,95 @@ func (m *CameraStatusMonitor) deletePath(ctx context.Context, name string) error
 	return nil
 }
 
+// expectedStreamPaths возвращает карту путей go2rtc, которые должны
+// существовать для переданных камер.
+//
+// Добавляем <uuid> только при наличии основного потока (main_stream или
+// rtsp_url) и <uuid>_sub только при непустом sub_stream: иначе у камер без
+// субпотока монитор каждые 15 секунд считает <uuid>_sub пропавшим и
+// бесконечно перерегистрирует камеру через PUT /api/streams.
+func expectedStreamPaths(cameras []domain.Camera) map[string]bool {
+	expected := make(map[string]bool, len(cameras)*2)
+	for _, cam := range cameras {
+		if strings.TrimSpace(cam.MainStream) != "" || strings.TrimSpace(cam.RTSPUrl) != "" {
+			expected[cam.ID.String()] = true
+		}
+		if strings.TrimSpace(cam.SubStream) != "" {
+			expected[cam.ID.String()+"_sub"] = true
+		}
+	}
+	return expected
+}
+
+// cameraRTSPEndpoint извлекает хост и TCP-порт RTSP для проверки доступности
+// камеры.
+//
+// Камеры за NAT/VPN часто висят на одном домене, но на разных проброшенных
+// портах (например :11554 и :12554), а стандартный порт 554 на шлюзе закрыт.
+// Кроме того, в поле IP иногда попадает значение в формате «host:port» —
+// передавать его напрямую в net.JoinHostPort нельзя (получится невалидный
+// адрес). Поэтому сначала берём хост и порт из URL потоков (main_stream,
+// rtsp_url, sub_stream), затем при необходимости дополняем из cam.IP с
+// разбором host:port, и только если порт нигде не задан, используем 554.
+func cameraRTSPEndpoint(cam domain.Camera) (host, port string) {
+	for _, raw := range []string{cam.MainStream, cam.RTSPUrl, cam.SubStream} {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			continue
+		}
+		if h, p, err := net.SplitHostPort(u.Host); err == nil {
+			if host == "" && h != "" {
+				host = h
+			}
+			if port == "" && p != "" {
+				port = p
+			}
+		} else if host == "" {
+			host = strings.Trim(u.Host, "[]")
+		}
+		if host != "" && port != "" {
+			break
+		}
+	}
+
+	ip := strings.TrimSpace(cam.IP)
+	if ip != "" {
+		if h, p, err := net.SplitHostPort(ip); err == nil {
+			if host == "" {
+				host = h
+			}
+			if port == "" && p != "" {
+				port = p
+			}
+		} else if host == "" {
+			host = strings.Trim(ip, "[]")
+		}
+	}
+
+	if host == "" {
+		return "", ""
+	}
+	if port == "" {
+		port = "554"
+	}
+	return host, port
+}
+
 // cameraReachable проверяет, отвечает ли камера по RTSP-порту.
 //
 // Именно камера, а не медиасервер: go2rtc держит соединение только во время
 // просмотра, поэтому его ответ о готовности потока ничего не говорит о том,
 // работает ли камера. Для оператора же важно ровно это.
-func (m *CameraStatusMonitor) cameraReachable(ip string) bool {
-	if ip == "" {
+func (m *CameraStatusMonitor) cameraReachable(cam domain.Camera) bool {
+	host, port := cameraRTSPEndpoint(cam)
+	if host == "" {
 		return false
 	}
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, "554"), 2*time.Second)
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 2*time.Second)
 	if err != nil {
 		return false
 	}

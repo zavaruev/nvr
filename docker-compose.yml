@@ -517,7 +517,14 @@ services:
     # перезапустится, но не вытеснит хост в global OOM.
     # 4 ГиБ: YOLO, CLIP, InsightFace и OCR занимают 1,1–2,6 ГБ (замер
     # 05.12.2026). Остальное — запас на всплеск снимков событий.
-    mem_limit: 4g
+    #
+    # 5 ГиБ с 12.12.2026: включение атрибутов машины (mm2) вместе с
+    # детекцией по основному потоку довело расход до 3,7 ГиБ из 4 — это
+    # 93 % лимита, и первый же всплеск снимков убивал процесс по OOM.
+    # Прибавка — буферы кадров 1080p и веса mm2 (~110 МБ с рантаймом).
+    # Значение вынесено в переменную: на слабом сервере лимит можно
+    # уменьшить, выключив mm2 или вернув детекцию на субпоток.
+    mem_limit: ${AI_DETECTOR_MEM_LIMIT:-5g}
     environment:
       NATS_URL: "nats://nats:4222"
       # Детектор работает в bridge-сети compose, поэтому обращаемся к Postgres
@@ -639,6 +646,41 @@ services:
       # букву «Т») и на этом не проходила проверку длины. cct-модели ждут
       # ЦВЕТНОЙ кадр — см. PlateRecognizer._neural_read_text.
       PLATE_OCR_MODEL: "${AI_PLATE_OCR_MODEL:-cct-xs-v2-global-model}"
+      # Второй движок OCR — модель OCR3 (см. ai-detector/plate_ocr3.py):
+      # для трёхзначных регионов (116/154/190) cct-xs-v2-global почти
+      # не читает девятый символ. Включается значением «ocr3»; при
+      # пустом — стек прежний. Файлы движка первый старт качает из
+      # релиза OpenIPC/models; свои — том plate_models (/app/models/ocr3/)
+      # или AI_PLATE_OCR3_MODEL_URL (базовый каталог с этими тремя
+      # файлами, имена фиксированы).
+      PLATE_OCR_ENGINE: "${AI_PLATE_OCR_ENGINE:-}"
+      PLATE_OCR3_MODEL: "${AI_PLATE_OCR3_MODEL:-/app/models/ocr3/saved_model.xml}"
+      PLATE_OCR3_PATTERNS: "${AI_PLATE_OCR3_PATTERNS:-/app/models/ocr3/patterns_data.json}"
+      PLATE_OCR3_MODEL_URL: "${AI_PLATE_OCR3_MODEL_URL:-https://github.com/OpenIPC/models/releases/download/plate-ocr3}"
+      # Хеши трёх файлов релиза: закачка не публикует файл, не
+      # прошедший сверку. Свои веса или другой источник — замените
+      # хеши или очистите переменную, без неё проверка выключена.
+      PLATE_OCR3_SHA256: "${AI_PLATE_OCR3_SHA256:-saved_model.xml=52ca0664d4e08c01ddb837e866d578637b6f3ba0bef9981ff36178901fa02160 saved_model.bin=25f297748f7173ab7711607ecc0ab76aca0822626b543d27fef4e66c779c2690 patterns_data.json=8cd3f123565e51c9084ffff3435a43af7faca96b43ab3858927c0ba5158233aa}"
+      # Атрибутика машины в событии о номере — движок mm2
+      # (см. ai-detector/vehicle_make.py): марка, модель, тип кузова,
+      # цвет, ракурс, направление и год считаются по рамке машины,
+      # которую и так ищет детектор номеров. Включается значением
+      # «mm2»; без переменной событие живёт как раньше. Порог
+      # PLATE_MM2_THRESHOLD относится к марке/модели/типу, остальное
+      # публикуется с сырыми оценками. Файлы движка (веса ~22 МБ +
+      # таблицы) качаются из релиза OpenIPC/models; свои — том
+      # plate_models (/app/models/mm2/) или AI_PLATE_MM2_MODEL_URL.
+      PLATE_VEHICLE_MAKE: "${AI_PLATE_VEHICLE_MAKE:-}"
+      PLATE_MM2_MODEL: "${AI_PLATE_MM2_MODEL:-/app/models/mm2/saved_model.xml}"
+      PLATE_MM2_IDS: "${AI_PLATE_MM2_IDS:-/app/models/mm2/model_ids.json}"
+      PLATE_MM2_MODEL_URL: "${AI_PLATE_MM2_MODEL_URL:-https://github.com/OpenIPC/models/releases/download/vehicle-mm2}"
+      PLATE_MM2_THRESHOLD: "${AI_PLATE_MM2_THRESHOLD:-0.5}"
+      # Хеши трёх файлов релиза: закачка не публикует файл, не
+      # прошедший сверку. Свои веса или другой источник — замените
+      # хеши или объявите переменную пустой. Пустое и правда
+      # выключает проверку: запас «-» берёт перечисленное только при
+      # не заданной переменной, «:-» съел бы и пустое значение.
+      PLATE_MM2_SHA256: "${AI_PLATE_MM2_SHA256-saved_model.xml=27bc3a583574d7d73827732b4a155205d7b695ac04bcba039f9ac85bf83f7ac8 saved_model.bin=04e7bb55244a8e4f095b2d42fe189c9ee8a5b4ac257396a5dbd0529aa01d4575 model_ids.json=4ae9684fd5c5cfbf3de038206adde359d617adf8913844ed8b4290c023fc9d94}"
       # Детекция звука (YAMNet): выстрелы, крики, разбитое стекло и т.п.
       # Отключается, если нужен только видеоанализ — экономит CPU.
       ENABLE_AUDIO_DETECTION: "${AI_AUDIO:-true}"
@@ -765,7 +807,16 @@ services:
     # десяти потоках, то есть запас был всего 0,6 ГиБ — меньше одного
     # всплеска одновременных снимков (три ffmpeg по 1920 px). При 5 ГиБ
     # сумма лимитов (≈20,9 ГБ) всё ещё ниже 23 ГБ памяти хоста.
-    mem_limit: 5g
+    #
+    # 7 ГиБ (11.12.2026): контейнер упёрся в 5 ГиБ намертво — 4,997 из 5,
+    # причём 4,75 ГиБ это анонимная память, а не файловый кеш. Виновник —
+    # один ffmpeg на 2,3 ГиБ: он декодировал ОСНОВНОЙ поток камеры
+    # 192.168.1.75 (3840x2160, 40 к/с), потому что процесс остался от
+    # старого запуска. После перезапуска publisher берёт `<id>_sub`
+    # (704x576), тот же поток стоит 203 МБ, и контейнер держится на
+    # 1,4 ГиБ. Лимит оставлен с запасом под всплески одновременных
+    # снимков — не как лечение, а чтобы всплеск не убивал детекцию.
+    mem_limit: ${FRAME_PUBLISHER_MEM_LIMIT:-7g}
     # host-сеть нужна, чтобы дотянуться до камер в локальной сети (порт 554),
     # как это делает backend.
     network_mode: host

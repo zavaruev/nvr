@@ -442,6 +442,85 @@ multicast не доходит даже до него.
 
 ---
 
+## Охрана
+
+Режим объекта, зоны, расписание и правила. Путь `/api/v1/security/...`.
+
+### Состояние
+
+```http
+GET /api/v1/security/overview
+```
+
+```json
+{
+  "state": {"mode_code": "perimeter", "changed_at": "2026-12-11T22:00:12Z",
+            "changed_by": "schedule", "reason": "расписание: perimeter (22:00–07:00)"},
+  "modes": [
+    {"code": "perimeter", "name": "Периметр", "system": true,
+     "level": "notify", "zone_ids": ["…"], "sources": ["detection", "acs"]}
+  ],
+  "zones": [
+    {"id": "…", "name": "Периметр", "perimeter": true,
+     "camera_ids": ["…"], "controller_ids": ["…"], "active": true}
+  ],
+  "armed_camera_ids": ["…"]
+}
+```
+
+`armed_camera_ids` — готовый список камер под охраной: клиенту не нужно
+повторять правило «в режиме perimeter охраняются только зоны с признаком
+perimeter».
+
+### Переключение
+
+```http
+POST /api/v1/security/mode
+{"mode": "full", "reason": "ушли из дома"}
+```
+
+Право `security.control`. Автор записи в журнале — `user:<id>` при вызове
+из API и `schedule` при переключении по расписанию.
+
+### Зоны, режимы, правила, расписание
+
+```http
+GET    /api/v1/security/zones          PUT /api/v1/security/zones/{id}
+GET    /api/v1/security/modes          PUT /api/v1/security/modes/{code}
+GET    /api/v1/security/log?limit=50
+GET    /api/v1/security/rules          PUT /api/v1/security/rules/{id}
+GET    /api/v1/security/schedules      PUT /api/v1/security/schedules/{id}
+```
+
+`PUT` с `id = "new"` создаёт запись. Изменения — с правом
+`security.manage`, чтение — `security.view`.
+
+### Внешние сигналы
+
+```http
+POST /api/v1/hooks/{source}
+X-NVR-Signature: sha256=<HMAC-SHA256 тела запроса секретом источника>
+{"key": "gate_open", "note": "Открытие ворот", "at": "2026-12-11T22:14:00Z"}
+```
+
+Эндпоинт **без авторизации**: подпись и есть авторизация. Ответ `202` —
+принято, `403` — подпись не сошлась. Повтор с тем же `(source, key, at)`
+считается дублем; без `at` защищает окно 10 секунд.
+
+Система с учётной записью (Home Assistant) может отправить сигнал
+авторизованно — тем же путём, но без секрета:
+
+```http
+POST /api/v1/security/signals/{source}
+Authorization: Bearer <токен>
+{"key": "binary_sensor.kalitka=on", "note": "Калитка: on"}
+```
+
+Право `security.control`. Если у источника задан список ключей, чужой
+ключ отклоняется; пустой список означает «любой ключ».
+
+---
+
 ## Служебное
 
 ```http

@@ -161,6 +161,15 @@ class NvrApiClient:
         data = await self._request("GET", f"/api/v1/cameras/{camera_id}/stream")
         return data if isinstance(data, dict) else {}
 
+    async def get_security_overview(self) -> dict[str, Any]:
+        """Состояние охраны: режим, зоны, камеры под охраной.
+
+        Читается вместе с камерами, хотя меняется редко: без этого датчик
+        режима показывал бы состояние только после перезапуска ассистента.
+        """
+        data = await self._request("GET", "/api/v1/security/overview")
+        return data if isinstance(data, dict) else {}
+
     async def get_acs_controllers(self) -> list[dict[str, Any]]:
         data = await self._request("GET", "/api/v1/acs/controllers")
         return data if isinstance(data, list) else []
@@ -179,6 +188,52 @@ class NvrApiClient:
             f"/api/v1/acs/doors/{controller_id}/open",
             json={"door_id": door_id},
         )
+
+    async def get_trigger_sources(self) -> list[dict[str, Any]]:
+        """Источники внешних сигналов на сервере.
+
+        Нужны карточке: сигнал отправляется в конкретный источник, и без
+        списка пришлось бы вводить его код по памяти.
+        """
+        data = await self._request("GET", "/api/v1/security/triggers")
+        if isinstance(data, dict):
+            sources = data.get("sources")
+            return sources if isinstance(sources, list) else []
+        return []
+
+    async def send_signal(
+        self, source: str, key: str, note: str = "", at: str | None = None
+    ) -> dict[str, Any]:
+        """Отправляет сигнал в источник.
+
+        Адрес с учётной записью, а не публичный /hooks: секрет источника
+        пришлось бы держать в конфигурации панели, где его увидит каждый,
+        кто её откроет. Токен интеграции для этого и так есть.
+        """
+        payload: dict[str, Any] = {"key": key}
+        if note:
+            payload["note"] = note
+        if at:
+            payload["at"] = at
+        data = await self._request(
+            "POST",
+            f"/api/v1/security/signals/{source}",
+            json=payload,
+        )
+        return data if isinstance(data, dict) else {}
+
+    async def set_security_mode(self, mode: str, reason: str = "") -> dict[str, Any]:
+        """Переключает режим охраны.
+
+        Причина уходит в журнал сервера вместе с автором: без неё через
+        месяц никто не вспомнит, почему охрану сняли именно в этот момент.
+        """
+        data = await self._request(
+            "POST",
+            "/api/v1/security/mode",
+            json={"mode": mode, "reason": reason},
+        )
+        return data if isinstance(data, dict) else {}
 
     # --- Подписки на события ---
 

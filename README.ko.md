@@ -513,9 +513,28 @@ Android. 이 클라이언트는 우리 서버를 카메라·경보·녹화의 �
 
 ### 설치
 
-HACS 사용: **HACS → 통합 → 사용자 저장소**에서
-`https://github.com/himik19872/OpenIPC-NRV`를 **통합** 유형으로 추가하고,
-**OpenIPC NVR**을 설치한 뒤 Home Assistant를 재시작합니다.
+HACS로 설치합니다. Home Assistant 2026.x에서는 HACS의 저장소 영역이
+**Marketplace**로 바뀌었고, 기존의 "사용자 저장소"는 그 안에 있습니다.
+
+[![Open in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=himik19872&repository=OpenIPC-NRV&category=integration)
+
+위 버튼을 누르면 사용 중인 어시스턴트에서 저장소 추가 창이 열리고
+`http://homeassistant.local:8123` 주소가 자동으로 채워집니다. 버튼이 동작하지
+않으면(로컬 네트워크가 아니거나 My Home Assistant가 없음) 직접 추가하세요.
+
+**HACS(Marketplace) 사용:**
+
+1. **HACS → Marketplace** (구버전에서는 HACS 영역).
+2. 오른쪽 위 점 세 개 메뉴 → **Custom repositories**(사용자 저장소).
+3. 저장소에 `https://github.com/himik19872/OpenIPC-NRV`를 붙여넣고 유형은
+   **Integration**을 선택한 뒤 **Add**를 누릅니다.
+4. 목록에서 **OpenIPC NVR** → **Download** (버전 0.3.1 이상).
+5. **설정 → 시스템 → Home Assistant 재시작.**
+
+대시보드 카드는 통합과 함께 설치되므로 HACS → Frontend에서 따로 찾을 필요가
+없습니다. 재시작 후 카드 목록에 **OpenIPC NVR — events**와
+**OpenIPC NVR — security**가 나타납니다. 보이지 않으면 페이지를 강력 새로고침
+(Ctrl+F5)하세요.
 
 수동 설치: `custom_components/openipc_nvr` 디렉터리를 어시스턴트 설정 디렉터리로 복사하고
 재시작합니다.

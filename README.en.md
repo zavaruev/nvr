@@ -3,6 +3,12 @@
 **Read in another language:**
 [Русский](README.md) · [简体中文](README.zh-CN.md) · [한국어](README.ko.md)
 
+[![Open in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=himik19872&repository=OpenIPC-NRV&category=integration)
+
+*The Home Assistant integration installs with one click — press the badge
+above and your assistant's address is filled in automatically. Details in
+the [Home Assistant section](#home-assistant).*
+
 A video surveillance server for distributed IP cameras (OpenIPC, Hikvision, Dahua, Vivotek,
 ONVIF) with neural-network detection of objects and sounds, face and licence plate
 recognition, access control integration and a web interface.
@@ -592,6 +598,8 @@ event feed with frames.
 | Camera buttons | start the stream, recreate the stream, reboot |
 | Door buttons | one per access control door |
 | Server sensors | cameras online, events in 24 hours, access control, disk |
+| Security mode sensor | one: current mode, who switched it and why |
+| Dashboard cards | two: event feed with frames and security (mode, sensors) |
 
 Events arrive **instantly**: the server pushes them with a request to the
 assistant's address instead of waiting for the next poll. The request is signed
@@ -603,16 +611,44 @@ server.
 
 ### Installation
 
-Through HACS: **HACS → Integrations → Custom repositories**, add
-`https://github.com/himik19872/OpenIPC-NRV` with the type **Integration**,
-install **OpenIPC NVR** and restart Home Assistant.
+Installation goes through HACS. In Home Assistant 2026.x the HACS repository
+section is called **Marketplace** — the old "Custom repositories" live inside
+it.
 
-Manually: copy the `custom_components/openipc_nvr` directory into the
-assistant's configuration directory and restart it.
+[![Open in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=himik19872&repository=OpenIPC-NRV&category=integration)
 
-Setup: **Settings → Devices & Services → Add integration → OpenIPC NVR**. The
-server address, an administrator login and password are needed, and for the
-stream — the external RTSP access credentials.
+The button above opens the repository dialog in your own assistant — the
+`http://homeassistant.local:8123` address is filled in automatically. If it
+does not work (no My Home Assistant, or the assistant is not on the local
+network), add the repository by hand.
+
+**Through HACS (Marketplace), step by step:**
+
+1. **HACS → Marketplace** (in older versions just the HACS section).
+2. Three-dot menu in the top right corner → **Custom repositories**.
+3. Paste `https://github.com/himik19872/OpenIPC-NRV` as the repository, pick
+   the type **Integration**, press **Add**.
+4. Find **OpenIPC NVR** in the list → **Download** (version 0.3.1 or newer).
+5. **Settings → System → Restart Home Assistant.**
+
+The dashboard card ships with the integration — do not look for it under
+HACS → Frontend: after the restart it appears in the dashboard card list as
+**OpenIPC NVR — events** and **OpenIPC NVR — security**. If the cards do not
+show up, reload the page with a cache reset (Ctrl+F5 / Cmd+Shift+R): the card
+file is linked with a version number in its URL.
+
+**Manually** (without HACS): copy the `custom_components/openipc_nvr`
+directory from the repository into the assistant's configuration directory
+and restart it.
+
+**Setup:** **Settings → Devices & Services → Add integration → OpenIPC NVR**.
+The server address, an administrator login and password are needed, and for
+the stream — the external RTSP access credentials.
+
+**Security modes and sensors.** For the security card to forward assistant
+sensors to the server, create a signal source on the server: **Security →
+External signals → Add source**, code e.g. `ha`, the cameras to record and an
+**empty key list** (an empty list means "any key").
 
 Full guide: [docs/HOME-ASSISTANT.md](docs/HOME-ASSISTANT.md) — every entity
 explained, automation examples, card settings, viewing the archive and what to

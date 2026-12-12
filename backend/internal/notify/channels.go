@@ -248,6 +248,8 @@ func buildMaxMessage(ev Event) string {
 		b.WriteString("**Пересечена линия**\n")
 	case string(domain.TriggerACS):
 		b.WriteString("**Событие доступа**\n")
+	case string(domain.TriggerExternal):
+		b.WriteString("**Внешний сигнал**\n")
 	case "audio":
 		b.WriteString("**Звуковое событие**\n")
 	default:

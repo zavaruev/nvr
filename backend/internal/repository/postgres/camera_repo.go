@@ -250,17 +250,17 @@ func (r *CameraRepo) UpdateSettingsKey(ctx context.Context, id uuid.UUID, key st
 	return err
 }
 
-// ListForStatusCheck возвращает минимальный набор полей для проверки доступности.
 // ListForStatusCheck возвращает камеры для монитора статуса.
 //
-// Поле settings читается обязательно: монитор не только выставляет статус,
-// но и восстанавливает пропавшие пути go2rtc. Для этого ему нужны учётные
-// данные камеры — без них RTSP-ссылка уходит без логина и пароля, камера
-// отвечает 401, и путь остаётся нерабочим. Симптом: камеры с учётными
-// данными внутри URL работают, а с данными в отдельных полях — нет.
+// Читаются и settings, и все три поля адресов потоков (rtsp_url, main_stream,
+// sub_stream): монитор не только восстанавливает пути go2rtc с учётными
+// данными из settings, но и определяет нестандартный RTSP-порт камеры из
+// адреса потока — без rtsp_url проверка доступности всегда стучалась бы на
+// порт 554 и оставляла камеры за пробросом портов в статусе offline.
 func (r *CameraRepo) ListForStatusCheck(ctx context.Context) ([]domain.Camera, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT id, name, COALESCE(ip, '') as ip,
+		       COALESCE(rtsp_url, '') as rtsp_url,
 		       COALESCE(main_stream, '') as main_stream,
 		       COALESCE(sub_stream, '') as sub_stream,
 		       status, settings
@@ -278,7 +278,7 @@ func (r *CameraRepo) ListForStatusCheck(ctx context.Context) ([]domain.Camera, e
 	for rows.Next() {
 		var c domain.Camera
 		var settings []byte
-		if err := rows.Scan(&c.ID, &c.Name, &c.IP, &c.MainStream, &c.SubStream,
+		if err := rows.Scan(&c.ID, &c.Name, &c.IP, &c.RTSPUrl, &c.MainStream, &c.SubStream,
 			&c.Status, &settings); err != nil {
 			return nil, err
 		}

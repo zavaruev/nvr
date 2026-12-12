@@ -10,6 +10,7 @@ import player from './player';
 import servers from './servers';
 import archive from './archive';
 import access from './access';
+import security from './security';
 import calls from './calls';
 import missed from './missed';
 import events from './events';
@@ -36,6 +37,7 @@ const en = {
   servers,
   archive,
   access,
+  security,
   calls,
   missed,
   events,

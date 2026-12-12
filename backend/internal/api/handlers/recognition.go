@@ -528,6 +528,13 @@ func (h *RecognitionHandler) UpdateSettings(w http.ResponseWriter, r *http.Reque
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "порог номеров должен быть в диапазоне 0..1"})
 			return
 		}
+		// Порог атрибутов машины — доля уверенности, как и остальные:
+		// значение вне 0..1 либо отбросило бы всё, либо не отсекало ничего,
+		// и в обоих случаях это не то, что хотел оператор.
+		if req.Plates.VehicleMinConfidence < 0 || req.Plates.VehicleMinConfidence > 1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "порог атрибутов машины должен быть в диапазоне 0..1"})
+			return
+		}
 	}
 
 	s, err := h.repo.UpdateRecognitionSettings(r.Context(), req)

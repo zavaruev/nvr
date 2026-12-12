@@ -95,17 +95,35 @@ const WEBRTC_VIDEO_TIMEOUT_MS = 3000
 const MSE_VIDEO_TIMEOUT_MS = 12000
 
 /**
+ * Ступенчатая пауза перед автоматическим повтором подключения (в мс).
+ *
+ * Без паузы плеер при недоступном потоке перезапускает эффект мгновенно
+ * в бесконечном цикле — перегружает сервер запросами и не даёт экрану
+ * ошибки с кнопкой «Повторить» остаться на экране. Верхняя граница в 15 с
+ * позволяет быстро восстановиться, когда камера вернётся в сеть.
+ */
+const RETRY_BACKOFF_MS = [2000, 4000, 8000, 15000]
+
+/**
  * Ждёт, пока в элементе появится настоящее видео.
  *
  * Проверяет не события соединения (они могут сообщить об успехе, даже
  * когда кадры не идут), а фактический размер кадра: пока браузер не
  * получил данные, videoWidth остаётся нулевым.
  *
- * Возвращает false, если видео так и не пошло.
+ * Возвращает false, если видео так и не пошло или сработал сигнал отмены
+ * (например, WebSocket закрылся сразу с 403 — ждать 12 секунд незачем).
  */
-function waitForVideo(video: HTMLVideoElement, timeoutMs: number): Promise<boolean> {
+function waitForVideo(
+  video: HTMLVideoElement,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
   if (video.videoWidth > 0) {
     return Promise.resolve(true)
+  }
+  if (signal?.aborted) {
+    return Promise.resolve(false)
   }
 
   return new Promise((resolve) => {
@@ -117,6 +135,7 @@ function waitForVideo(video: HTMLVideoElement, timeoutMs: number): Promise<boole
       clearTimeout(timer)
       video.removeEventListener('loadedmetadata', onMeta)
       video.removeEventListener('resize', onMeta)
+      signal?.removeEventListener('abort', onAbort)
       resolve(ok)
     }
 
@@ -128,10 +147,13 @@ function waitForVideo(video: HTMLVideoElement, timeoutMs: number): Promise<boole
       }
     }
 
+    const onAbort = () => finish(false)
+
     const timer = setTimeout(() => finish(false), timeoutMs)
 
     video.addEventListener('loadedmetadata', onMeta)
     video.addEventListener('resize', onMeta)
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
 
@@ -154,12 +176,19 @@ export default function LivePlayer({
 
   /** Активное WebRTC-соединение — чтобы закрыть его при размонтировании. */
   const webrtcRef = useRef<RTCPeerConnection | null>(null)
-  /** Активное MSE-соединение: WebSocket и MediaSource. */
-  const mseRef = useRef<{ ws: WebSocket; source: MediaSource } | null>(null)
+  /** Активное MSE-соединение: WebSocket, MediaSource и blob-URL для отзыва. */
+  const mseRef = useRef<{ ws: WebSocket; source: MediaSource; objectUrl: string } | null>(null)
+  /** Таймер отложенного повтора при сбое — сбрасывается при ручном retry и размонтировании. */
+  const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const [transport, setTransport] = useState<'webrtc' | 'mse' | null>(null)
   const [status, setStatus] = useState<'connecting' | 'playing' | 'error' | 'idle'>('idle')
-  const [retryCount, setRetryCount] = useState(0)
+  /** Счётчик подряд идущих неудач (для показа ошибки и выбора паузы backoff). */
+  const [failCount, setFailCount] = useState(0)
+  const failCountRef = useRef(0)
+  /** Монотонный номер запуска: меняется только при повторе, но не сбрасывается
+   *  при успехе — иначе сброс счётчика перезапускал бы эффект и рвал живой поток. */
+  const [runId, setRunId] = useState(0)
   /** Включён ли звук (кнопка динамика). */
   const [soundOn, setSoundOn] = useState(!muted)
   /** Есть ли в потоке звуковая дорожка — по этому показываем кнопку. */
@@ -284,7 +313,8 @@ export default function LivePlayer({
         })
       }
       setStatus('playing')
-      setRetryCount(0)
+      failCountRef.current = 0
+      setFailCount(0)
       return true
     } catch {
       if (webrtcRef.current) {
@@ -295,6 +325,23 @@ export default function LivePlayer({
     }
   }, [webrtcUrl, autoPlay])
 
+  /** Освобождает ресурсы MSE: закрывает сокет, отзывает blob-URL и чистит src. */
+  const cleanupMse = useCallback((video?: HTMLVideoElement | null) => {
+    const current = mseRef.current
+    if (!current) return
+    mseRef.current = null
+    try {
+      current.ws.close()
+    } catch {
+      /* сокет уже закрыт */
+    }
+    URL.revokeObjectURL(current.objectUrl)
+    if (video) {
+      video.removeAttribute('src')
+      video.srcObject = null
+    }
+  }, [])
+
   /**
    * Подключает поток по MSE (Media Source Extensions).
    *
@@ -304,14 +351,21 @@ export default function LivePlayer({
    *
    * Возвращает false, если MSE недоступен или первый кадр не пришёл.
    */
-  const initMse = useCallback(async (video: HTMLVideoElement): Promise<boolean> => {
+  const initMse = useCallback(async (
+    video: HTMLVideoElement,
+    onDisconnect: () => void,
+  ): Promise<boolean> => {
     if (!mseUrl || typeof MediaSource === 'undefined') return false
+
+    const abort = new AbortController()
+    let playing = false
 
     try {
       const source = new MediaSource()
+      const objectUrl = URL.createObjectURL(source)
       const ws = new WebSocket(toWebSocketUrl(withOrigin(mseUrl)))
       ws.binaryType = 'arraybuffer'
-      mseRef.current = { ws, source }
+      mseRef.current = { ws, source, objectUrl }
 
       // Заявляем кодеки, которые умеет и браузер, и мы.
       const supported = (codec: string) =>
@@ -382,32 +436,45 @@ export default function LivePlayer({
         appendNext()
       }
 
-      ws.onerror = () => setStatus('error')
+      // При отказе рукопожатия (например, 403/502) или обрыве до первого кадра
+      // прерываем ожидание сразу, чтобы не держать пользователя 12 секунд на
+      // заведомо мёртвом сокете. Если сокет закрылся уже во время показа
+      // (например, по таймауту прокси), просим эффект переподключиться.
+      ws.onerror = () => {
+        if (!playing) abort.abort()
+      }
+      ws.onclose = () => {
+        if (!playing) {
+          abort.abort()
+          return
+        }
+        if (mseRef.current?.ws === ws) {
+          onDisconnect()
+        }
+      }
 
       // Ссылку на объект-источник отдаём видео — до открытия источника
       // кадров не будет, поэтому ждём метаданные тем же способом, что и
       // в WebRTC: по факту появления размера кадра.
-      video.src = URL.createObjectURL(source)
+      video.src = objectUrl
       video.srcObject = null
 
-      const started = await waitForVideo(video, MSE_VIDEO_TIMEOUT_MS)
+      const started = await waitForVideo(video, MSE_VIDEO_TIMEOUT_MS, abort.signal)
       if (!started) {
-        ws.close()
-        mseRef.current = null
+        cleanupMse(video)
         return false
       }
 
+      playing = true
       setStatus('playing')
-      setRetryCount(0)
+      failCountRef.current = 0
+      setFailCount(0)
       return true
     } catch {
-      if (mseRef.current) {
-        mseRef.current.ws.close()
-        mseRef.current = null
-      }
+      cleanupMse(video)
       return false
     }
-  }, [mseUrl, autoPlay, toWebSocketUrl, withOrigin])
+  }, [mseUrl, autoPlay, toWebSocketUrl, withOrigin, cleanupMse])
 
   /**
    * Выбирает транспорт для просмотра.
@@ -418,6 +485,17 @@ export default function LivePlayer({
    */
   useEffect(() => {
     let cancelled = false
+
+    const scheduleRetry = (delayMs: number) => {
+      if (cancelled) return
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = setTimeout(() => {
+        retryTimerRef.current = null
+        if (!cancelled) {
+          setRunId((r) => r + 1)
+        }
+      }, delayMs)
+    }
 
     const start = async () => {
       const video = videoRef.current
@@ -435,7 +513,14 @@ export default function LivePlayer({
         if (kind === 'webrtc' && !webrtcUrl) continue
         if (kind === 'mse' && !mseUrl) continue
 
-        const ok = kind === 'webrtc' ? await initWebRTC(video) : await initMse(video)
+        const ok = kind === 'webrtc'
+          ? await initWebRTC(video)
+          : await initMse(video, () => {
+              if (cancelled) return
+              cleanupMse(video)
+              setStatus('connecting')
+              scheduleRetry(RETRY_BACKOFF_MS[0])
+            })
         if (cancelled) return
         if (ok) {
           setTransport(kind)
@@ -444,11 +529,15 @@ export default function LivePlayer({
       }
 
       if (!cancelled) {
+        const nextFails = failCountRef.current + 1
+        failCountRef.current = nextFails
+        setFailCount(nextFails)
         setStatus('error')
-        setRetryCount((c) => c + 1)
         // Камеры без микрофона: если звука нет ни в одном транспорте,
         // сообщаем наружу — родитель уберёт кнопку звука.
         onAudioUnavailableRef.current?.()
+        const delay = RETRY_BACKOFF_MS[Math.min(nextFails - 1, RETRY_BACKOFF_MS.length - 1)]
+        scheduleRetry(delay)
       }
     }
 
@@ -456,19 +545,20 @@ export default function LivePlayer({
 
     return () => {
       cancelled = true
+      if (retryTimerRef.current) {
+        clearTimeout(retryTimerRef.current)
+        retryTimerRef.current = null
+      }
       if (webrtcRef.current) {
         webrtcRef.current.close()
         webrtcRef.current = null
       }
-      if (mseRef.current) {
-        mseRef.current.ws.close()
-        mseRef.current = null
-      }
+      cleanupMse(videoRef.current)
       if (videoRef.current) {
         videoRef.current.srcObject = null
       }
     }
-  }, [webrtcUrl, mseUrl, preferMse, initWebRTC, initMse, retryCount])
+  }, [webrtcUrl, mseUrl, preferMse, initWebRTC, initMse, cleanupMse, runId])
 
   // Звук живёт внутри основного потока (и в WebRTC, и в MSE), поэтому
   // им управляет сам <video>. Отдельного аудиоэлемента больше нет.
@@ -494,9 +584,13 @@ export default function LivePlayer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [transport])
 
-  /** Повторная попытка: перезапускаем выбор транспорта. */
+  /** Повторная попытка: отменяем таймер паузы и запускаем выбор транспорта сразу. */
   const retry = useCallback(() => {
-    setRetryCount((c) => c + 1)
+    if (retryTimerRef.current) {
+      clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+    }
+    setRunId((r) => r + 1)
   }, [])
 
   return (
@@ -569,7 +663,7 @@ export default function LivePlayer({
           <span>{t('livePlayer.connecting')}</span>
         </div>
       )}
-      {status === 'error' && retryCount >= 2 && (
+      {status === 'error' && failCount >= 2 && (
         <div className="video-status-overlay">
           <span style={{ color: 'var(--danger)' }}>{t('livePlayer.failed')}</span>
           <button className="btn btn-outline btn-sm" onClick={retry} style={{ marginTop: 8 }}>

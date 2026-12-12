@@ -546,8 +546,15 @@ type DetectionSettings struct {
 	// На камерах OpenIPC с прошивкой Ultimate чтение идёт на их NPU:
 	// камера отдаёт готовый текст, и серверу остаётся только записать
 	// событие. На остальных камерах читает наш OCR.
-	PlateSource string    `json:"plate_source"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	PlateSource string `json:"plate_source"`
+	// DetectSource — из какого потока камеры брать кадры для детекции.
+	//
+	// auto — субпоток, а если он отваливается, основной (прежнее
+	// поведение); sub — только субпоток: дешевле по процессору и памяти;
+	// main — только основной: нужен, когда на субпотоке объекты мелкие и
+	// их не разобрать (дальний забор, номера машин).
+	DetectSource string    `json:"detect_source"`
+	UpdatedAt    time.Time `json:"updated_at"`
 
 	// Фильтры точности: отсекают ложные срабатывания детектора.
 	// MinObjectArea — минимальная площадь объекта в долях от площади кадра.
@@ -574,6 +581,19 @@ type DetectionSettings struct {
 	// срабатываниями: у кошки и у человека они при одном числе разные.
 	// Класс без своей записи считается по MinConfidence.
 	ClassThresholds map[string]float64 `json:"class_thresholds"`
+
+	// VehicleAttributes — считать ли атрибуты машины для номеров этой
+	// камеры (марка, модель, кузов, цвет, ракурс, направление, год).
+	//
+	// Флаг камеры, а не общий: модель mm2 работает по рамке машины и
+	// занимает процессор на каждом кадре с номером. Нужна она там, где
+	// номер виден крупно и машина стоит или едет медленно, — включать её
+	// всему парку значит отнимать кадры у детекции объектов.
+	//
+	// Это ключ «считать». Второй ключ — «принимать»: он в настройках
+	// распознавания (`PlateRecognitionSettings.VehicleAttributes`), и без
+	// него сервер атрибуты не сохранит.
+	VehicleAttributes bool `json:"vehicle_attributes"`
 }
 
 // UpdateDetectionSettingsRequest — частичное обновление настроек детекции.
@@ -601,6 +621,8 @@ type UpdateDetectionSettingsRequest struct {
 	PlateMinConfidence *float64  `json:"plate_min_confidence,omitempty"`
 	// PlateSource — off, server, camera или both. nil = не менять.
 	PlateSource *string `json:"plate_source,omitempty"`
+	// DetectSource — auto, sub или main. nil = не менять.
+	DetectSource *string `json:"detect_source,omitempty"`
 
 	// Фильтры точности. Указатели: nil означает «не менять значение».
 	MinObjectArea      *float64 `json:"min_object_area,omitempty"`
@@ -615,6 +637,10 @@ type UpdateDetectionSettingsRequest struct {
 	// Без omitempty намеренно: пустой объект {} должен доехать до базы как
 	// «очистить пороги», а omitempty выбросил бы его из запроса.
 	ClassThresholds map[string]float64 `json:"class_thresholds"`
+
+	// VehicleAttributes — считать ли атрибуты машины по номерам этой
+	// камеры. nil = не менять.
+	VehicleAttributes *bool `json:"vehicle_attributes,omitempty"`
 }
 
 // StorageConfig — куда складывать записи и снимки.
@@ -1170,6 +1196,23 @@ type PlateRecognitionSettings struct {
 	SnapshotUnknown bool `json:"snapshot_unknown"`
 	// AlertBlocked — помечать события с заблокированными номерами как тревожные.
 	AlertBlocked bool `json:"alert_blocked"`
+
+	// VehicleAttributes — принимать ли атрибуты машины, которые детектор
+	// считает по рамке и присылает вместе с номером: марку, модель, тип
+	// кузова, цвет, ракурс, направление и год.
+	//
+	// Выключено — атрибуты из события выбрасываются целиком, в журнал и в
+	// поиск они не попадают. Такой выключатель нужен не ради экономии
+	// места: это оценки модели на кадре, и на слабых камерах оператор может
+	// предпочесть «не знать», чем видеть ошибочную марку.
+	VehicleAttributes bool `json:"vehicle_attributes"`
+	// VehicleMinConfidence — ниже этого порога атрибут отбрасывается.
+	//
+	// Порог свой, отдельный от PLATE_MM2_THRESHOLD в детекторе: там гейт
+	// решает, что публиковать, а здесь — что принимать на хранение. По
+	// умолчанию 0 — берём всё, что пришло, потому что сырые оценки уже
+	// отфильтрованы гейтом марки на стороне движка.
+	VehicleMinConfidence float64 `json:"vehicle_min_confidence"`
 }
 
 // RecognitionSettings — общие настройки распознавания.
@@ -1204,7 +1247,28 @@ const (
 	// Причина внешняя по отношению к видеоаналитике: сработал считыватель,
 	// кнопка выхода или датчик двери.
 	TriggerACS TriggerType = "acs"
+	// TriggerExternal — запись создана по внешнему сигналу: открытие ворот,
+	// шлейф, событие Home Assistant или другой системы.
+	//
+	// Отдельно от object: в кадре могло не быть ничего, и по одной записи
+	// архива должно быть видно, что её вызвало.
+	TriggerExternal TriggerType = "external"
 )
+
+// ObjectClassExternal — класс события для внешнего сигнала.
+//
+// Внешний сигнал идёт тем же путём, что и детекция (архив, лента,
+// уведомления, вебхуки), поэтому ему нужен класс. Значение зарезервировано:
+// детектор такое имя класса не выдаёт.
+const ObjectClassExternal = "external"
+
+// ObjectClassACS — класс события для прохода по СКУД.
+//
+// Нужен, чтобы правило могло отличить «человек в кадре» от «человек
+// приложил карту»: во втором случае событие приходит из журнала
+// контроллера, а не из видеоаналитики, и условия у него другие — тип
+// события доступа и известность карты, а не класс объекта.
+const ObjectClassACS = "acs"
 
 // EventTrigger — одно срабатывание события.
 //

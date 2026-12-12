@@ -225,6 +225,8 @@ mobile/android/app/google-services.json
 secrets/
 mobile/android/local-maven/
 mobile/nvr-mobile-captions.apk
+mobile/nvr-mobile-security.apk
+mobile/nvr-mobile-security-arm64.apk
 mobile/nvr-mobile-search.apk
 
 # Готовые сборки приложения: их передают на устройство, а не в репозиторий.

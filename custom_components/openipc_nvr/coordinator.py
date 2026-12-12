@@ -60,6 +60,20 @@ class NvrCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._stats_tick += 1
 
             events = await self.client.get_events(page_size=EVENTS_PAGE_SIZE)
+
+            # Состояние охраны опрашивается вместе с событиями: по нему
+            # датчик режима знает, что происходит сейчас, а автоматизации
+            # могут действовать по режиму, а не только по событиям.
+            #
+            # Ошибка здесь не должна ронять весь опрос: на сервере старой
+            # версии раздела охраны нет, и из-за одного датчика перестали бы
+            # работать камеры и события.
+            try:
+                security = await self.client.get_security_overview()
+            except NvrAuthError:
+                raise
+            except NvrConnectionError:
+                security = {}
         except NvrAuthError as err:
             raise UpdateFailed(f"неверные учётные данные: {err}") from err
         except NvrConnectionError as err:
@@ -71,6 +85,7 @@ class NvrCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "cameras": cameras,
             "events": events,
             "stats": self._stats,
+            "security": security,
         }
 
     def _publish_new_events(
@@ -180,3 +195,7 @@ class NvrCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def stats(self) -> dict[str, Any]:
         return (self.data or {}).get("stats") or {}
+
+    @property
+    def security(self) -> dict[str, Any]:
+        return (self.data or {}).get("security") or {}

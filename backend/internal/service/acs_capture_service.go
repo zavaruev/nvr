@@ -355,3 +355,23 @@ func (s *ACSService) AttachClipToEvent(cameraID uuid.UUID, path string, eventTim
 }
 
 var _ = uuid.Nil
+
+// GrabCameraFrame снимает один кадр с камеры по её потоку записи.
+//
+// Отдельная функция, а не метод: кадр нужен разным подсистемам (событие
+// доступа, внешний сигнал), и каждая приносит только идентификатор камеры.
+// Ошибка потока возвращается как есть — вызывающий сам решает, важен ли
+// ему кадр.
+func GrabCameraFrame(ctx context.Context, cameraSvc *CameraService, cameraID uuid.UUID) ([]byte, error) {
+	url, err := cameraSvc.StreamURLForSnapshot(ctx, cameraID)
+	if err != nil {
+		return nil, err
+	}
+	if url == "" {
+		return nil, fmt.Errorf("у камеры нет потока для снимка")
+	}
+	// Срок с запасом: часть камер отдаёт первый кадр основного потока
+	// дольше четырёх секунд (проверено на 192.168.1.117 — 4K/HEVC), и
+	// короткий срок давал пустой кадр без внятной ошибки ffmpeg.
+	return grabFrame(ctx, url, 7*time.Second)
+}

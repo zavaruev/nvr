@@ -469,9 +469,27 @@ Windows、Linux、macOS、Android。它把本服务器作为摄像头、告警�
 
 ### 安装
 
-通过 HACS：**HACS → 集成 → 自定义仓库**，添加
-`https://github.com/himik19872/OpenIPC-NRV`，类型选 **集成**，安装
-**OpenIPC NVR** 并重启 Home Assistant。
+通过 HACS 安装。Home Assistant 2026.x 中 HACS 的仓库区改名为 **Marketplace**，
+原来的“自定义仓库”入口在它里面。
+
+[![Open in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=himik19872&repository=OpenIPC-NRV&category=integration)
+
+上面的按钮会在你的助手中直接打开添加仓库的窗口，`http://homeassistant.local:8123`
+地址会自动填好。如果按钮无效（助手不在本地网络，或没有 My Home Assistant），
+请手动添加。
+
+**通过 HACS（Marketplace）：**
+
+1. **HACS → Marketplace**（旧版本中就是 HACS 分区）。
+2. 右上角三个点菜单 → **Custom repositories**（自定义仓库）。
+3. 仓库地址填 `https://github.com/himik19872/OpenIPC-NRV`，类型选 **Integration**，
+   点击 **Add**。
+4. 在列表中找到 **OpenIPC NVR** → **Download**（版本 0.3.1 或更新）。
+5. **设置 → 系统 → 重启 Home Assistant**。
+
+面板卡片随集成一起安装，不需要在 HACS → Frontend 中单独查找：重启后卡片列表中
+会出现 **OpenIPC NVR — events** 和 **OpenIPC NVR — security**。若没有出现，请
+强制刷新页面（Ctrl+F5）。
 
 手动安装：把 `custom_components/openipc_nvr` 目录复制到助手的配置目录并重启。
 

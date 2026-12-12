@@ -172,6 +172,47 @@ export interface AccessDoor {
 }
 
 /** Событие прохода. */
+/**
+ * Режим охраны.
+ *
+ * `system` — встроенный (disarmed, perimeter, full); остальные заводят
+ * под объект. `level` определяет, что включат автоматизации в ответ.
+ */
+export interface SecurityModeInfo {
+  code: string;
+  name: string;
+  level: string;
+  system?: boolean;
+  zone_ids?: string[];
+}
+
+/** Текущее состояние охраны. */
+export interface SecurityState {
+  mode_code: string;
+  changed_at: string;
+  changed_by: string;
+  reason: string;
+}
+
+/** Всё, что нужно экрану охраны: состояние, режимы и число камер в охране. */
+export interface SecurityOverview {
+  state: SecurityState;
+  modes: SecurityModeInfo[];
+  armed_camera_ids: string[];
+}
+
+/** Запись журнала переключений: кто, когда и почему. */
+export interface SecurityLogItem {
+  id: number;
+  mode_code: string;
+  previous: string;
+  changed_by: string;
+  /** Имя пользователя; пусто для расписания и системы. */
+  changed_by_name?: string;
+  reason: string;
+  changed_at: string;
+}
+
 export interface AccessEvent {
   id: string;
   controller_id: string;

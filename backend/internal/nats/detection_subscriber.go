@@ -97,6 +97,10 @@ type DetectionSubscriber struct {
 	// watch — задачи наблюдения: адресные подписки «сообщи мне, если...».
 	// nil допустим: задач может не быть вовсе.
 	watch WatchObserver
+	// security — правила охраны: запись, озвучка, уведомления, PTZ.
+	// Отдельно от watch: у задач наблюдения адресат-человек, у правил —
+	// системное действие. Оба получают один и тот же разбор события.
+	security WatchObserver
 	// captioner — описания событий зрячей моделью. nil допустим: подписи
 	// выключены, и событие сохраняется без описания.
 	captioner CaptionSink
@@ -107,6 +111,18 @@ type DetectionSubscriber struct {
 	// отклонено и почему. Без них «камера видит машину, а события нет»
 	// неотличимо от поломки.
 	decisions *live.DecisionStore
+	// vehiclePolicy — правила приёма атрибутов машины из события о номере.
+	// nil допустим: тогда сохраняется всё, что прислал детектор.
+	vehiclePolicy VehicleAttributePolicy
+	// vehicleCamera — включён ли расчёт атрибутов на конкретной камере.
+	// nil допустим: тогда считаем, что включён везде, где есть анализатор.
+	vehicleCamera VehicleAttributeCameraPolicy
+	// vehicleAnalyzer — считает атрибуты машины по снимку события.
+	//
+	// Нужен там, где номер прочитала сама камера: текст приходит от неё, а
+	// марку, модель, кузов, цвет и ракурс может дать только модель. nil
+	// допустим: детектор недоступен, и событие сохраняется без атрибутов.
+	vehicleAnalyzer VehicleAttributeAnalyzer
 }
 
 // CaptionSink принимает кадры событий на текстовое описание.
@@ -219,6 +235,15 @@ func (s *DetectionSubscriber) WithStorage(saver SnapshotSaver) *DetectionSubscri
 	return s
 }
 
+// Conn открывает соединение подписчика с шиной.
+//
+// Нужно там, где серверу у самого нужно о чём-то спросить по шине (атрибуты
+// машины у детектора): второе соединение к той же шине ради запроса — лишний
+// ресурс и лишний сокет, а первое уже открыто.
+func (s *DetectionSubscriber) Conn() *nats.Conn {
+	return s.nc
+}
+
 // EventRecorder реагирует на события детекции (сборка видео с пребуфером).
 // Реализуется RecordingManager.
 type EventRecorder interface {
@@ -252,6 +277,16 @@ func (s *DetectionSubscriber) WithSavedSearch(matcher SavedSearchMatcher) *Detec
 // WithWatch подключает задачи наблюдения.
 func (s *DetectionSubscriber) WithWatch(observer WatchObserver) *DetectionSubscriber {
 	s.watch = observer
+	return s
+}
+
+// WithSecurity подключает движок правил охраны.
+//
+// Вызывается на том же событии, что и задачи наблюдения: разбор события
+// (какой класс, что вызвало, кто попал в справочник) уже сделан, и второй
+// раз его повторять ради правил было бы лишней работой.
+func (s *DetectionSubscriber) WithSecurity(observer WatchObserver) *DetectionSubscriber {
+	s.security = observer
 	return s
 }
 
@@ -734,7 +769,18 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 	}
 
 	bboxJSON, _ := json.Marshal(ev.BBox)
-	metaJSON, _ := json.Marshal(ev.Metadata)
+	// Атрибуты машины проходят через настройки приёма: выключенный
+	// приём или порог уверенности решают, попадут ли они в журнал.
+	// Фильтруем до сериализации — в базе не должно оказаться того,
+	// что оператор принимать отказался.
+	meta := ev.Metadata
+	if ev.RecognizePlate != nil {
+		// Сначала досчитываем то, чего у события нет: на камерах с
+		// NPU номер приходит без атрибутов машины.
+		meta = s.enrichVehicleAttributes(ctx, cameraID, ev, captionJPEG)
+		meta = s.filterVehicleAttributes(ctx, meta)
+	}
+	metaJSON, _ := json.Marshal(meta)
 
 	// Сопоставление со справочниками: лицо — по эмбеддингу, номер — по тексту.
 	// Результат кладём в отдельные колонки, чтобы по ним можно было фильтровать
@@ -766,7 +812,7 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 
 	// Признаки для точного поиска — отдельными строками. Ошибка не должна
 	// терять событие: поиск по признакам дополнительный, а детекция — нет.
-	saveAttributes(ctx, s.db, eventID, ev.Metadata, match.Name)
+	saveAttributes(ctx, s.db, eventID, meta, match.Name)
 
 	// Вектор лица сохраняем отдельно: без него нельзя ни показать
 	// неопознанные лица, ни назвать человека задним числом.
@@ -842,7 +888,7 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 	// Задачи наблюдения: «сообщи, если увидишь номер 132». Проверяем после
 	// сохранения и после сохранённых поисков: подписка ссылается на уже
 	// существующее событие, и доставка идёт конкретному человеку.
-	if s.watch != nil {
+	if s.watch != nil || s.security != nil {
 		watchTriggers := make([]WatchTrigger, 0, len(triggers))
 		for _, tr := range triggers {
 			watchTriggers = append(watchTriggers, WatchTrigger{
@@ -855,7 +901,7 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 		if ev.RecognizePlate != nil {
 			plateText = ev.RecognizePlate.Text
 		}
-		s.watch.Observe(context.Background(), WatchEvent{
+		watchEvent := WatchEvent{
 			EventID:        eventID,
 			CameraID:       cameraID,
 			CameraName:     cameraName,
@@ -873,7 +919,16 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 			EmbeddingModel: ev.EmbeddingModel,
 			Time:           eventTime,
 			Snapshot:       SnapshotFromBase64(ev.SnapshotJPEG),
-		})
+		}
+		if s.watch != nil {
+			s.watch.Observe(context.Background(), watchEvent)
+		}
+		// Правила охраны — после задач наблюдения: человек получает
+		// сообщение независимо от того, сработало ли правило, а действия
+		// правила (запись, озвучка) уже не влияют на доставку.
+		if s.security != nil {
+			s.security.Observe(context.Background(), watchEvent)
+		}
 	}
 
 	// Уведомление о событии. Снимок передаём уже декодированным: для
@@ -1029,6 +1084,29 @@ func (s *DetectionSubscriber) triggersFor(ev *DetectionEvent,
 		out = append(out, domain.EventTrigger{Type: t, Detail: detail})
 	}
 
+	// Внешний сигнал (ворота, шлейф, событие Home Assistant) приходит в тот
+	// же канал, что и детекция, но его причина — не объект в кадре. Если
+	// пропустить его дальше, в архиве появится «объект: external», и по
+	// записи нельзя будет понять, что это был сигнал от чужой системы.
+	if ev.ObjectClass == domain.ObjectClassExternal {
+		detail := ""
+		if ev.Metadata != nil {
+			if v, ok := ev.Metadata["external_note"].(string); ok && v != "" {
+				detail = v
+			}
+			if detail == "" {
+				if v, ok := ev.Metadata["external_key"].(string); ok {
+					detail = v
+				}
+			}
+		}
+		if detail == "" {
+			detail = "внешний сигнал"
+		}
+		add(domain.TriggerExternal, detail)
+		return out
+	}
+
 	// Справочник отвечает по одному срабатыванию: если в кадре и номер, и
 	// лицо, совпадение относится к номеру — его проверяют первым.
 	matchedPlate := match.Type != domain.MatchUnknown && ev.RecognizePlate != nil
@@ -1115,7 +1193,195 @@ func (s *DetectionSubscriber) Close() {
 // Список фиксирован намеренно: имя атрибута — часть схемы поиска, а не
 // произвольный ключ из метаданных. Новый признак добавляется здесь и в
 // разборе запроса, но не появляется сам собой из чужого JSON.
-var attributeNames = []string{"color", "color_top", "color_bottom", "plate_text"}
+//
+// Атрибуты машины идут с префиксом vehicle_ — так они не смешиваются с
+// color (доминирующий цвет выреза по своей палитре) и сразу видно, что
+// значение пришло от движка атрибутики, а не посчитано по гистограмме.
+var attributeNames = []string{"color", "color_top", "color_bottom", "plate_text",
+	"vehicle_make", "vehicle_model", "vehicle_body", "vehicle_color",
+	"vehicle_orientation"}
+
+// VehicleAttributePolicy отвечает, принимать ли атрибуты машины.
+//
+// Нужен интерфейс, а не готовая структура: подписчик не должен знать про
+// таблицу настроек, а настройки читаются с кэшем — иначе каждое событие с
+// номером давало бы лишний запрос к базе.
+type VehicleAttributePolicy interface {
+	VehicleAttributes(ctx context.Context) (enabled bool, minConfidence float64)
+}
+
+// VehicleAttributeCameraPolicy сообщает, включён ли расчёт атрибутов машины
+// на конкретной камере.
+//
+// Отдельный интерфейс, а не второй метод политики: политика отвечает за
+// приём (глобальная настройка распознавания), а здесь — за расчёт по
+// камере (галочка в карточке детекции). Разные настройки, разные таблицы.
+type VehicleAttributeCameraPolicy interface {
+	CameraComputesVehicleAttributes(ctx context.Context, cameraID uuid.UUID) bool
+}
+
+// VehicleAttributeAnalyzer считает атрибуты машины по снимку события.
+//
+// Реализация ходит в детектор по шине: модели живут там, у сервера своего
+// инференса нет. Возвращает метаданные с ключами `vehicle_*` — теми же,
+// что приходят с серверного пути чтения номеров, чтобы поиск в архиве
+// работал одинаково для обоих путей.
+type VehicleAttributeAnalyzer interface {
+	VehicleAttributes(ctx context.Context, jpeg []byte) (map[string]any, error)
+}
+
+// WithVehicleAttributes подключает правила приёма атрибутов машины.
+//
+// Без политики атрибуты сохраняются как пришли: это состояние «сервер
+// настроек не знает», и терять данные из-за этого незачем.
+func (s *DetectionSubscriber) WithVehicleAttributes(policy VehicleAttributePolicy) *DetectionSubscriber {
+	s.vehiclePolicy = policy
+	return s
+}
+
+// WithVehicleCameraAttributes подключает настройку расчёта атрибутов по
+// камерам.
+//
+// Без неё атрибуты считаются для всех событий, где номер прочитала камера:
+// это состояние «настройки камеры сервер не знает», и терять данные из-за
+// собственного старта незачем.
+func (s *DetectionSubscriber) WithVehicleCameraAttributes(policy VehicleAttributeCameraPolicy) *DetectionSubscriber {
+	s.vehicleCamera = policy
+	return s
+}
+
+// WithVehicleAnalyzer подключает расчёт атрибутов машины по снимку.
+//
+// Без анализатора события от камер, читающих номера сами, сохраняются как
+// раньше — с номером, но без марки и цвета.
+func (s *DetectionSubscriber) WithVehicleAnalyzer(a VehicleAttributeAnalyzer) *DetectionSubscriber {
+	s.vehicleAnalyzer = a
+	return s
+}
+
+// vehicleAnalyzeTimeout — сколько ждём детектор на расчёт атрибутов.
+//
+// Восемь секунд, а не две: первый запрос после перезапуска детектора платит
+// за ленивую загрузку моделей — замер 12.12.2026 дал 6,2 с на первом вызове и
+// 0,05–0,2 с на последующих. Меньший таймаут означал бы, что первое событие
+// после каждого перезапуска остаётся без атрибутов. Дольше держать событие в
+// ожидании нельзя: без атрибутов оно неполное, а не потерянное.
+const vehicleAnalyzeTimeout = 8 * time.Second
+
+// enrichVehicleAttributes дополняет метаданные события о номере, которое
+// прочитала сама камера.
+//
+// Зачем отдельный путь. На серверном чтении атрибуты считает детектор — он
+// и так разбирает кадр ради номера. На камере с NPU номер приходит готовым
+// текстом, детектор кадр не видит вовсе, и марка с цветом не появляются
+// нигде. Здесь снимок события уходит в детектор отдельным запросом.
+//
+// Ошибка, таймаут и выключенная настройка камеры — не причина терять
+// событие: возвращаем метаданные как были.
+func (s *DetectionSubscriber) enrichVehicleAttributes(ctx context.Context, cameraID uuid.UUID, ev *DetectionEvent, jpeg []byte) map[string]any {
+	meta := ev.Metadata
+	if s.vehicleAnalyzer == nil || len(jpeg) == 0 || ev.RecognizePlate == nil {
+		return meta
+	}
+	// Только события самой камеры: серверный путь уже посчитал атрибуты, и
+	// второй расчёт по снимку дал бы другие числа в том же событии.
+	if native, _ := meta["native"].(bool); !native {
+		return meta
+	}
+	if s.vehicleCamera != nil && !s.vehicleCamera.CameraComputesVehicleAttributes(ctx, cameraID) {
+		return meta
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, vehicleAnalyzeTimeout)
+	defer cancel()
+	attrs, err := s.vehicleAnalyzer.VehicleAttributes(reqCtx, jpeg)
+	if err != nil {
+		log.Debug().Err(err).Str("camera_id", ev.CameraID[:8]).
+			Msg("атрибуты машины: детектор не ответил, событие сохраняется без них")
+		return meta
+	}
+	if len(attrs) == 0 {
+		return meta
+	}
+
+	out := make(map[string]any, len(meta)+len(attrs))
+	for k, v := range meta {
+		out[k] = v
+	}
+	for k, v := range attrs {
+		out[k] = v
+	}
+	log.Debug().Str("camera_id", ev.CameraID[:8]).Int("полей", len(attrs)).
+		Msg("атрибуты машины: получены от детектора по снимку события")
+	return out
+}
+
+// vehicleAttributeGroups — группы атрибутов машины и их оценки уверенности.
+//
+// Группа отбрасывается целиком, если её оценка ниже порога: половина
+// атрибутов от одной машины хуже, чем их отсутствие — по марке без года
+// оператор не поймёт, ошибка это или машина правда такая.
+var vehicleAttributeGroups = [][]string{
+	{"vehicle_make", "vehicle_model", "vehicle_body", "vehicle_make_confidence"},
+	{"vehicle_color", "vehicle_color_confidence"},
+	{"vehicle_orientation", "vehicle_orientation_confidence"},
+	{"vehicle_direction", "vehicle_direction_confidence"},
+	{"vehicle_year_from", "vehicle_year_to", "vehicle_year_confidence"},
+}
+
+// filterVehicleAttributes применяет настройку приёма к метаданным события.
+//
+// Выключенный приём выбрасывает атрибуты целиком: обещание «не принимаем»
+// должно означать, что их нет ни в журнале, ни в поиске, ни в API.
+func (s *DetectionSubscriber) filterVehicleAttributes(ctx context.Context, meta map[string]any) map[string]any {
+	if len(meta) == 0 {
+		return meta
+	}
+	enabled, minConfidence := true, 0.0
+	if s.vehiclePolicy != nil {
+		enabled, minConfidence = s.vehiclePolicy.VehicleAttributes(ctx)
+	}
+
+	out := make(map[string]any, len(meta))
+	for k, v := range meta {
+		if !strings.HasPrefix(k, "vehicle_") {
+			out[k] = v
+		}
+	}
+	if !enabled {
+		return out
+	}
+	for _, group := range vehicleAttributeGroups {
+		confKey := group[len(group)-1]
+		conf, ok := numberFromMeta(meta[confKey])
+		if !ok || conf < minConfidence {
+			continue
+		}
+		for _, key := range group {
+			if v, exists := meta[key]; exists {
+				out[key] = v
+			}
+		}
+	}
+	return out
+}
+
+// numberFromMeta достаёт число из метаданных (JSON даёт float64).
+func numberFromMeta(raw any) (float64, bool) {
+	switch v := raw.(type) {
+	case float64:
+		return v, true
+	case float32:
+		return float64(v), true
+	case int:
+		return float64(v), true
+	case json.Number:
+		f, err := v.Float64()
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
 
 // saveAttributes сохраняет признаки события для точного поиска по архиву.
 //

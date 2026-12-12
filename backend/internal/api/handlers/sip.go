@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -1025,7 +1026,8 @@ func (h *SipHandler) MyLine(w http.ResponseWriter, r *http.Request) {
 		// Приложение само решать ничего не должно: набор ICE-серверов
 		// задаёт сервер, потому что только он знает свой внешний адрес и
 		// заведённые учётные данные TURN.
-		"ice_servers": buildIceServers(settings),
+		"ice_servers": buildIceServers(settings, iceTurnHost(settings, h.requestAddress(r), clientInLocalNet(r, settings)),
+			service.TurnTLSReady(h.turnCertsDir)),
 	})
 }
 
@@ -1037,7 +1039,11 @@ func (h *SipHandler) MyLine(w http.ResponseWriter, r *http.Request) {
 // Возвращаются адреса по возрастанию шансов пройти через чужую сеть —
 // сначала прямой путь, затем TURN по UDP/TCP, и последним TURN поверх TLS:
 // он проходит чаще всего, но заметно дороже по задержке.
-func buildIceServers(s *domain.SipSettings) []map[string]any {
+//
+// turnHost — адрес релея именно для этого клиента (см. iceTurnHost):
+// внутри своей сети домен TURN может не резолвиться или вести на роутер.
+// tlsReady — есть ли у релея рабочий TLS-слушатель (сертификат и ключ).
+func buildIceServers(s *domain.SipSettings, turnHost string, tlsReady bool) []map[string]any {
 	servers := []map[string]any{}
 	if s == nil {
 		return servers
@@ -1048,7 +1054,7 @@ func buildIceServers(s *domain.SipSettings) []map[string]any {
 		}
 		servers = append(servers, map[string]any{"urls": []string{"stun:" + stun}})
 	}
-	turnHost := strings.TrimSpace(s.TurnServer)
+	turnHost = strings.TrimSpace(turnHost)
 	if turnHost == "" {
 		return servers
 	}
@@ -1060,7 +1066,12 @@ func buildIceServers(s *domain.SipSettings) []map[string]any {
 		fmt.Sprintf("turn:%s:%d?transport=udp", turnHost, turnPort),
 		fmt.Sprintf("turn:%s:%d?transport=tcp", turnHost, turnPort),
 	}
-	if s.TurnTLSPort > 0 {
+	// TURN поверх TLS оставляем только для внешнего имени: сертификат
+	// выписан на домен, и по локальному адресу проверка имени не пройдёт —
+	// клиент будет молча ждать этот путь и задерживать сбор кандидатов.
+	// И только если TLS-слушатель действительно поднят: мёртвый адрес в
+	// списке ICE откладывает звонок сильнее, чем его отсутствие.
+	if s.TurnTLSPort > 0 && tlsReady && !isIPLiteral(turnHost) {
 		urls = append(urls, fmt.Sprintf("turns:%s:%d?transport=tcp", turnHost, s.TurnTLSPort))
 	}
 	entry := map[string]any{"urls": urls}
@@ -1070,6 +1081,61 @@ func buildIceServers(s *domain.SipSettings) []map[string]any {
 	}
 	return append(servers, entry)
 }
+
+// iceTurnHost решает, какой адрес релея сообщить этому клиенту.
+//
+// Проверено на живом стенде 11.12.2026: телефон в домашней сети получал
+// адрес релея по имени `nvr.example.org`, а это имя на роутере резолвится
+// в адрес самого роутера. Запрос на релей уходил в никуда,
+// сбор ICE-кандидатов не завершался, и звонок не отправлялся вовсе —
+// снаружи это «исходящие не работают», а входящие «звонят, но не
+// соединяются». Клиенту из своей сети отдаём локальный адрес сервера:
+// он резолвится всегда и не зависит от настроек DNS на роутере.
+func iceTurnHost(s *domain.SipSettings, lanHost string, clientIsLocal bool) string {
+	if s == nil {
+		return ""
+	}
+	if clientIsLocal && lanHost != "" {
+		return lanHost
+	}
+	return strings.TrimSpace(s.TurnServer)
+}
+
+// clientInLocalNet сообщает, пришёл ли запрос из своей сети.
+//
+// Сеть берётся из настроек телефонии (поле «Свои сети»): список сетей задаёт
+// оператор, и он же используется станцией для выбора адреса в SDP.
+func clientInLocalNet(r *http.Request, s *domain.SipSettings) bool {
+	if s == nil {
+		return false
+	}
+	ip := remoteIP(r)
+	if ip == nil {
+		return false
+	}
+	for _, item := range strings.Split(s.LocalNet, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		if _, network, err := net.ParseCIDR(item); err == nil && network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// remoteIP достаёт адрес клиента из запроса.
+func remoteIP(r *http.Request) net.IP {
+	host := r.RemoteAddr
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return net.ParseIP(strings.Trim(host, "[]"))
+}
+
+// isIPLiteral сообщает, задан ли адрес как IP, а не как имя.
+func isIPLiteral(host string) bool { return net.ParseIP(host) != nil }
 
 // isRegistered сообщает, на связи ли линия прямо сейчас.
 //

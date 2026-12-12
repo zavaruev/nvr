@@ -303,6 +303,15 @@ func validateDetectionSettings(req *domain.UpdateDetectionSettingsRequest) error
 			return errStr("plate_source must be one of: off, server, camera, both")
 		}
 	}
+	// Источник кадров: основной поток в разы дороже по процессору и памяти,
+	// поэтому значение проверяем — опечатка молча включила бы худший режим.
+	if req.DetectSource != nil {
+		switch *req.DetectSource {
+		case "auto", "sub", "main":
+		default:
+			return errStr("detect_source must be one of: auto, sub, main")
+		}
+	}
 
 	// --- Фильтры точности ---
 	// Границы площадей заданы долями кадра, поэтому допустимы только 0..1.

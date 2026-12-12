@@ -46,6 +46,14 @@ class DetectionConfig:
     plate_max_length: int = 12
     plate_pattern: str = ""
     plate_min_confidence: float = 0.3
+    # Считать ли атрибуты машины по рамке (марка, модель, кузов, цвет,
+    # ракурс, направление, год) движком mm2.
+    #
+    # Флаг камеры, а не общий: mm2 считает по кропу машины и занимает
+    # процессор на каждом кадре с номером. На камере, где машины проезжают
+    # мелко или редко, полезного текста не будет, а кадры она отнимет у
+    # детекции объектов.
+    vehicle_attributes: bool = False
 
     # --- Фильтры точности ---
     # Минимальная площадь объекта в долях от площади кадра. Отсекает мелкие
@@ -208,6 +216,7 @@ class DetectionConfigStore:
                            d.max_aspect_ratio, d.static_seconds,
                            d.face_min_confidence, d.face_requires_person,
                            COALESCE(d.class_thresholds, '{}'::jsonb) AS class_thresholds,
+                           COALESCE(d.vehicle_attributes, false) AS vehicle_attributes,
                            COALESCE(a.enabled AND a.detect_audio, false) AS audio_enabled,
                            COALESCE(a.audio_events, ARRAY[]::text[]) AS audio_events,
                            COALESCE(a.audio_threshold, 0.5) AS audio_threshold
@@ -235,6 +244,8 @@ class DetectionConfigStore:
                         plate_max_length=row.get("plate_max_length") or 12,
                         plate_pattern=row.get("plate_pattern") or "",
                         plate_min_confidence=float(row.get("plate_min_confidence") or 0.3),
+                        vehicle_attributes=bool(row.get("vehicle_attributes")
+),
                         min_object_area=float(row.get("min_object_area") or 0.004),
                         max_object_area=float(row.get("max_object_area") or 0.9),
                         max_aspect_ratio=float(row.get("max_aspect_ratio") or 5.0),

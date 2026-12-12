@@ -35,6 +35,12 @@ type archiveSearch struct {
 	// Ignored — слова, которые распознаны как признак, но использовать
 	// их нельзя: детектор их не сохраняет.
 	Ignored []string
+
+	// Vehicle — марка и модель машины латиницей, как их хранит движок
+	// атрибутики. Из русского запроса их переводит модель («Тойота
+	// Камри» → toyota, camry): в metadata значения латиницей, и без
+	// перевода запрос по-русски не совпадёт ни с чем.
+	Vehicle []string
 }
 
 // archiveSynonyms — стемы слов, за которыми стоит класс объекта детектора.
@@ -164,7 +170,7 @@ func (s archiveSearch) where(alias string, nextArg int) (string, []any) {
 	if len(s.Classes) > 0 {
 		classPlaceholder = nextArg
 		anyParts = append(anyParts, alias+"object_class = ANY($"+strconv.Itoa(nextArg)+")")
-		args = append(args, s.Classes)
+		args = append(args, classesWithVehicleAlias(s.Classes))
 		nextArg++
 	}
 	colorPlaceholder := -1
@@ -191,6 +197,55 @@ func (s archiveSearch) where(alias string, nextArg int) (string, []any) {
 	)
 	args = append(args, pattern)
 	nextArg++
+
+	// Атрибуты машины: марка, модель, тип кузова, цвет, ракурс. Ищем
+	// каждым словом запроса отдельно («тойота камри» — это тойота И камри,
+	// а не подстрока «тойота камри»), по строкам event_attributes с
+	// префиксом vehicle_. Слова короче трёх букв пропускаем: предлог «в»
+	// совпадёт с чем угодно и принесёт весь архив.
+	words := strings.Fields(s.Query)
+	vehicleConds := make([]string, 0, len(words))
+	vehicleArgs := make([]any, 0, len(words))
+	vehiclePlaceholder := nextArg
+	for _, word := range words {
+		if len([]rune(word)) < 3 {
+			continue
+		}
+		vehicleConds = append(vehicleConds,
+			"EXISTS (SELECT 1 FROM event_attributes va WHERE va.event_id = "+
+				alias+"id AND va.name LIKE 'vehicle\\_%' AND va.value ILIKE $"+
+				strconv.Itoa(vehiclePlaceholder)+")")
+		vehicleArgs = append(vehicleArgs, "%"+word+"%")
+		vehiclePlaceholder++
+	}
+	if len(vehicleConds) > 0 {
+		anyParts = append(anyParts, "("+strings.Join(vehicleConds, " AND ")+")")
+		args = append(args, vehicleArgs...)
+		nextArg = vehiclePlaceholder
+	}
+
+	// Марка и модель, переведённые моделью из русского запроса. Проверяем
+	// и метаданные, и признаки: первые есть всегда, вторые — когда атрибут
+	// прошёл настройку приёма и попал в поиск.
+	parsedVehicleConds := make([]string, 0, len(s.Vehicle))
+	parsedVehicleArgs := make([]any, 0, len(s.Vehicle))
+	parsedVehiclePlaceholder := nextArg
+	for _, word := range s.Vehicle {
+		if len([]rune(word)) < 2 {
+			continue
+		}
+		ph := strconv.Itoa(parsedVehiclePlaceholder)
+		parsedVehicleConds = append(parsedVehicleConds,
+			"(COALESCE("+alias+"metadata->>'vehicle_make','') ILIKE $"+ph+
+				" OR COALESCE("+alias+"metadata->>'vehicle_model','') ILIKE $"+ph+")")
+		parsedVehicleArgs = append(parsedVehicleArgs, "%"+word+"%")
+		parsedVehiclePlaceholder++
+	}
+	if len(parsedVehicleConds) > 0 {
+		anyParts = append(anyParts, "("+strings.Join(parsedVehicleConds, " AND ")+")")
+		args = append(args, parsedVehicleArgs...)
+		nextArg = parsedVehiclePlaceholder
+	}
 
 	// Имя или владельца из справочника ищем и по частям: оператор помнит
 	// «Катя» или «Иванов», а в справочнике записано «Катя Смирнова» или
@@ -245,8 +300,9 @@ func (s archiveSearch) where(alias string, nextArg int) (string, []any) {
 func colorMatchCondition(alias string, placeholder int) string {
 	ref := "$" + strconv.Itoa(placeholder) + "::text[]"
 	return "(" + alias + "metadata->>'color' = ANY(" + ref + ")" +
+		" OR " + alias + "metadata->>'vehicle_color' = ANY(" + ref + ")" +
 		" OR EXISTS (SELECT 1 FROM event_attributes ca WHERE ca.event_id = " +
-		alias + "id AND ca.name IN ('color', 'color_top', 'color_bottom')" +
+		alias + "id AND ca.name IN ('color', 'color_top', 'color_bottom', 'vehicle_color')" +
 		" AND ca.value = ANY(" + ref + ")))"
 }
 
@@ -289,4 +345,25 @@ func archiveColorFor(word string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// classesWithVehicleAlias добавляет plate к классу car.
+//
+// Событие о номере — это тоже событие о машине: детектор пишет его
+// отдельным классом, и оператор, ищущий «машину» или «белую машину», ждёт
+// увидеть проезд с номером, а не только детекцию объекта «car».
+func classesWithVehicleAlias(classes []string) []string {
+	for _, class := range classes {
+		if class == "plate" {
+			return classes
+		}
+	}
+	for _, class := range classes {
+		if class == "car" {
+			out := make([]string, 0, len(classes)+1)
+			out = append(out, classes...)
+			return append(out, "plate")
+		}
+	}
+	return classes
 }

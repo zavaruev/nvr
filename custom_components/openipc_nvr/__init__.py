@@ -13,14 +13,24 @@ from __future__ import annotations
 import logging
 
 import aiohttp
+import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_PORT, CONF_USERNAME
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import NvrApiClient, NvrAuthError, NvrConnectionError
-from .const import DEFAULT_PORT, DOMAIN, PLATFORMS
+from .const import (
+    DEFAULT_PORT,
+    DOMAIN,
+    PLATFORMS,
+    SERVICE_SET_FORWARDED_SENSORS,
+    SERVICE_SET_SECURITY_MODE,
+)
 from .coordinator import NvrCoordinator
+from .forwarding import SensorForwarder
 from .frontend import async_setup_frontend
 from .snapshot import async_setup_snapshot_webhook
 from .webhook import WebhookRegistration, async_setup_webhook
@@ -75,11 +85,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: OpenIpvNvrConfigEntry) -
     # координаторе: датчик событий строит по нему ссылки для панели.
     coordinator.snapshot_webhook_id = await async_setup_snapshot_webhook(hass, client)
 
+    # Пересылка датчиков ассистента на сервер. Живёт на координаторе,
+    # чтобы карточка могла прочитать текущий выбор через своё
+    # представление, не заводя второй источник правды.
+    forwarder = SensorForwarder(hass, client)
+    await forwarder.async_load()
+    coordinator.forwarder = forwarder
+
     # Файл карточки и её подключение к панели. Едет вместе с интеграцией,
     # чтобы установка через HACS сразу давала и сущности, и карточку.
     await async_setup_frontend(hass)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    # Службы регистрируются здесь, а не в async_setup: пока нет ни одного
+    # сервера, вызывать их не на что. Повторная настройка второго сервера
+    # не должна падать с «служба уже есть» — поэтому проверка.
+    _async_register_services(hass)
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
     return True
@@ -118,3 +140,109 @@ async def _async_update_listener(
 ) -> None:
     """Перезагружает интеграцию после изменения настроек."""
     await hass.config_entries.async_reload(entry.entry_id)
+
+# Схема службы выбора датчиков для пересылки.
+#
+# Список сущностей обязателен: пустой список — это осознанное «ничего не
+# пересылать», и его тоже нужно уметь задать.
+SERVICE_SET_FORWARDED_SENSORS_SCHEMA = vol.Schema(
+    {
+        vol.Required("entities"): vol.All(cv.ensure_list, [cv.entity_id]),
+        vol.Required("source"): cv.string,
+    }
+)
+
+
+# Схема службы переключения режима.
+#
+# Режим обязателен, причина — нет: она попадает в журнал сервера, и
+# заставлять вводить её в каждой автоматизации значило бы получать
+# однообразные «автоматизация». Пустая причина честнее выдуманной.
+SERVICE_SET_SECURITY_MODE_SCHEMA = vol.Schema(
+    {
+        vol.Required("mode"): cv.string,
+        vol.Optional("reason", default=""): cv.string,
+    }
+)
+
+
+def _first_coordinator(hass: HomeAssistant) -> NvrCoordinator | None:
+    """Первый настроенный сервер.
+
+    В хранилище интеграции лежат не только координаторы, но и подписки на
+    вебхуки, поэтому перебираем значения по типу, а не берём первое
+    попавшееся.
+    """
+    for value in hass.data.get(DOMAIN, {}).values():
+        if isinstance(value, NvrCoordinator):
+            return value
+    return None
+
+
+def _async_register_services(hass: HomeAssistant) -> None:
+    """Регистрирует службы интеграции.
+
+    Каждая служба проверяется отдельно: общая проверка «хоть одна уже есть»
+    оставила бы вторую незарегистрированной, если первая осталась от
+    прежней загрузки компонента.
+    """
+    if not hass.services.has_service(DOMAIN, SERVICE_SET_SECURITY_MODE):
+        _register_security_mode_service(hass)
+    if not hass.services.has_service(DOMAIN, SERVICE_SET_FORWARDED_SENSORS):
+        _register_forwarded_sensors_service(hass)
+
+
+def _register_security_mode_service(hass: HomeAssistant) -> None:
+    """Служба переключения режима охраны."""
+
+    async def _set_security_mode(call: ServiceCall) -> None:
+        coordinator = _first_coordinator(hass)
+        if coordinator is None:
+            raise HomeAssistantError("Сервер OpenIPC NVR не настроен")
+
+        try:
+            await coordinator.client.set_security_mode(
+                str(call.data["mode"]), str(call.data.get("reason") or "")
+            )
+        except NvrAuthError as err:
+            raise HomeAssistantError(f"Сервер отклонил учётные данные: {err}") from err
+        except NvrConnectionError as err:
+            raise HomeAssistantError(f"Не удалось переключить режим: {err}") from err
+
+        # Опрос сразу после переключения: иначе датчик режима показал бы
+        # старое значение до следующего цикла, и автоматизация, сработавшая
+        # по датчику, приняла бы решение по устаревшим данным.
+        await coordinator.async_request_refresh()
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_SECURITY_MODE,
+        _set_security_mode,
+        schema=SERVICE_SET_SECURITY_MODE_SCHEMA,
+    )
+
+
+def _register_forwarded_sensors_service(hass: HomeAssistant) -> None:
+    """Служба выбора датчиков для пересылки в сервер."""
+
+    async def _set_forwarded_sensors(call: ServiceCall) -> None:
+        coordinator = _first_coordinator(hass)
+        forwarder = getattr(coordinator, "forwarder", None) if coordinator else None
+        if forwarder is None:
+            raise HomeAssistantError("Сервер OpenIPC NVR не настроен")
+
+        await forwarder.async_set(
+            list(call.data["entities"]), str(call.data["source"])
+        )
+        _LOGGER.info(
+            "Датчики: пересылка настроена — %d шт., источник %s",
+            len(forwarder.entities),
+            forwarder.source,
+        )
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SET_FORWARDED_SENSORS,
+        _set_forwarded_sensors,
+        schema=SERVICE_SET_FORWARDED_SENSORS_SCHEMA,
+    )

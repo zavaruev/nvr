@@ -443,7 +443,11 @@ def load_cameras(db_url: str) -> list[dict]:
                        -- Включено ли PTZ-слежение: таким камерам нужен
                        -- более частый поток кадров.
                        COALESCE((c.settings->'ptz_track'->>'enabled')::boolean, false)
-                           AS wants_tracking
+                           AS wants_tracking,
+                       -- Из какого потока брать кадры детекции. Решается
+                       -- для каждой камеры отдельно: субпоток дешевле, но
+                       -- на нём не всякую цель разобрать.
+                       COALESCE(d.detect_source, 'auto') AS detect_source
                 FROM cameras c
                 LEFT JOIN detection_settings d ON d.camera_id = c.id
                 WHERE COALESCE(NULLIF(c.sub_stream, ''), NULLIF(c.main_stream, ''), c.rtsp_url) IS NOT NULL
@@ -457,7 +461,8 @@ def load_cameras(db_url: str) -> list[dict]:
                 {"id": r[0], "name": r[1], "stream": r[2], "main_stream": r[3],
                  "username": r[4], "password": r[5], "ip": r[6],
                  "plate_zone": r[7], "wants_plates": r[8],
-                 "wants_detection": r[9], "wants_tracking": r[10]}
+                 "wants_detection": r[9], "wants_tracking": r[10],
+                 "detect_source": r[11]}
                 for r in cur.fetchall()
             ]
 
@@ -474,6 +479,10 @@ class FramePublisher:
         self.interval = interval
         self.width = width
         self.reload_every = reload_every
+        # Последний применённый источник кадров по камере. Нужен, чтобы
+        # смена настройки в карточке применялась без перезапуска сервиса:
+        # задача камеры пересоздаётся, когда источник меняется.
+        self.sources: dict[str, str] = {}
         self.ffmpeg_timeout = ffmpeg_timeout
         # Снимки событий «по запросу»: детектор просит кадр основного
         # потока, а мы отдаём его отдельным сообщением.
@@ -671,6 +680,7 @@ class FramePublisher:
             cam_id = key.split(":", 1)[0]
             if cam_id not in wanted:
                 self.tasks.pop(key).cancel()
+                self.sources.pop(cam_id, None)
                 logger.info(f"[{cam_id[:8]}] камера удалена — публикация остановлена")
 
         # Запускаем воркеры для новых камер.
@@ -693,8 +703,19 @@ class FramePublisher:
             if not publish_all and not cam.get("wants_detection"):
                 skipped += 1
                 continue
+            # Смена источника кадров в карточке камеры должна работать без
+            # перезапуска сервиса: адрес потока задан ffmpeg при старте,
+            # поэтому задачу пересоздаём.
+            applied = self.sources.get(cam_id)
+            now_source = (cam.get("detect_source") or "auto").strip().lower()
+            if cam_id in self.tasks and applied is not None and applied != now_source:
+                self.tasks.pop(cam_id).cancel()
+                logger.info(f"[{cam_id[:8]}] {cam['name']}: источник кадров "
+                            f"сменён ({applied} → {now_source}), поток "
+                            f"перезапускается")
             if cam_id not in self.tasks:
                 self.tasks[cam_id] = asyncio.create_task(self._camera_loop(cam))
+                self.sources[cam_id] = now_source
                 logger.info(f"[{cam_id[:8]}] {cam['name']}: публикация запущена")
         if skipped:
             logger.info(f"кадры не публикуются для {skipped} камер без "
@@ -835,7 +856,16 @@ class FramePublisher:
         # детектор запрашивает отдельно и только на время события
         # (см. _snapshot_loop) — постоянной нагрузки «на всякий случай» нет.
         source = os.getenv("DETECT_SOURCE_STREAM", "sub").strip().lower()
-        use_main = source == "main" and bool(cam.get("main_stream"))
+        # Выбор камеры важнее общего правила: у одной субпоток 704x576 и
+        # детекция на нём работает, у другой объекты мелкие и нужен
+        # основной поток, даже если это дороже по процессору.
+        cam_source = (cam.get("detect_source") or "auto").strip().lower()
+        if cam_source == "main":
+            use_main = True
+        elif cam_source == "sub":
+            use_main = False
+        else:
+            use_main = source == "main" and bool(cam.get("main_stream"))
         # Внутренний поток go2rtc: он уже подключён к камере и раздаёт
         # кадры многим потребителям, поэтому не занимает новую сессию.
         url = internal_stream_url(cam, sub=not use_main)
@@ -852,6 +882,10 @@ class FramePublisher:
         # камера без детекции хуже, поэтому при устойчивых отказах
         # возвращаемся к основному потоку.
         main_url = internal_stream_url(cam, sub=False)
+        if cam_source == "sub":
+            # Камера просила строго субпоток: молча переводить её на
+            # основной нельзя — именно этого владелец и хотел избежать.
+            main_url = ""
         if not main_url and source != "main" and cam.get("main_stream"):
             main_url = build_rtsp_url(cam["main_stream"], cam["username"], cam["password"])
         # Не логируем URL целиком — в нём пароль

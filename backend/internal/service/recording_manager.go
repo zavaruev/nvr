@@ -382,8 +382,97 @@ func (m *RecordingManager) HandleEventPriority(ctx context.Context, cameraID uui
 		singleTrigger(triggerType, triggerDetail), true)
 }
 
-func (m *RecordingManager) handleEvent(ctx context.Context, cameraID uuid.UUID,
-	eventTime time.Time, triggers []domain.EventTrigger,
+// HandleExternal собирает клип по внешнему сигналу.
+//
+// Отличие от HandleEvent: пишем независимо от того, включена ли у камеры
+// запись по детекции. Сигнал «открылись ворота» сам по себе — повод для
+// записи; ждать, что камера в этот момент увидит объект, бессмысленно:
+// человек мог пройти вне поля зрения, а событие уже произошло.
+//
+// Буферы приходят из правила: у ворот нужно видеть машину до открытия,
+// а у калитки хватает нескольких секунд.
+func (m *RecordingManager) HandleExternal(ctx context.Context, cameraID uuid.UUID,
+	eventTime time.Time, preSec, postSec int, detail string) {
+
+	m.HandleRuleClip(ctx, cameraID, eventTime, preSec, postSec,
+		domain.TriggerExternal, detail)
+}
+
+// HandleRuleClip собирает клип по решению правила охраны.
+//
+// Триггер передаётся явно: правило может писать и по детекции (тогда в
+// архиве будет object/person), и по внешнему сигналу — сводить их к одному
+// типу значило бы соврать в журнале записей.
+func (m *RecordingManager) HandleRuleClip(ctx context.Context, cameraID uuid.UUID,
+	eventTime time.Time, preSec, postSec int, trigger domain.TriggerType, detail string) {
+
+	if trigger == "" {
+		trigger = domain.TriggerObject
+	}
+	if preSec <= 0 {
+		preSec = 5
+	}
+	if postSec <= 0 {
+		postSec = 30
+	}
+
+	key := cameraID.String()
+	// started — запись началась прямо сейчас, ради этого сигнала.
+	started := false
+	if !m.recorder.IsWriting(cameraID) {
+		url, err := m.cameras.StreamURLForRecord(ctx, cameraID)
+		if err != nil || url == "" {
+			log.Warn().Err(err).Str("camera_id", key[:8]).
+				Msg("нет RTSP для записи по внешнему сигналу")
+			return
+		}
+		if err := m.recorder.StartWriting(cameraID, url, "event"); err != nil {
+			log.Warn().Err(err).Str("camera_id", key[:8]).
+				Msg("не удалось начать запись по внешнему сигналу")
+			return
+		}
+		started = true
+	}
+
+	// Свой контекст: сборка клипа продолжается после возврата обработчика.
+	saveCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	triggers := singleTrigger(trigger, detail)
+	go func() {
+		defer cancel()
+		m.clipSem <- struct{}{}
+		defer func() { <-m.clipSem }()
+
+		window := eventTime
+		// Сегментов ДО события может не хватить: запись могла начаться
+		// секунду назад (её запускают и мы, и синхронизация настроек), и
+		// сборка падала с «пребуфер не набран» — клипа не было вовсе.
+		//
+		// Поэтому проверяем, покрывает ли буфер нужное окно, и если нет —
+		// ждём недостающее время, после чего снимаем то, что происходит
+		// сейчас: сигнал «ворота открылись» длится, а не заканчивается
+		// в секунду прихода.
+		if oldest, _ := m.recorder.SegmentCoverage(cameraID); !oldest.IsZero() {
+			need := eventTime.Add(-time.Duration(preSec) * time.Second)
+			if oldest.After(need) {
+				wait := oldest.Sub(need) + 2*time.Second
+				if wait > 25*time.Second {
+					wait = 25 * time.Second
+				}
+				log.Info().Str("camera_id", key[:8]).Dur("wait", wait).Bool("started", started).
+					Msg("клип по сигналу: буфер ещё не покрывает окно, ждём")
+				select {
+				case <-saveCtx.Done():
+					return
+				case <-time.After(wait):
+				}
+				window = time.Now()
+			}
+		}
+		m.collectAndSave(saveCtx, cameraID, window, preSec, postSec, triggers)
+	}()
+}
+
+func (m *RecordingManager) handleEvent(ctx context.Context, cameraID uuid.UUID, eventTime time.Time, triggers []domain.EventTrigger,
 	bypassCooldown bool) {
 
 	cfg, err := m.settingsFor(ctx, cameraID)

@@ -484,8 +484,13 @@ func (r *RecognitionRepo) Counts(ctx context.Context) (faces int, plates int, er
 // Отсутствующие ключи дают значения по умолчанию (распознавание выключено).
 func (r *RecognitionRepo) GetRecognitionSettings(ctx context.Context) (*domain.RecognitionSettings, error) {
 	out := &domain.RecognitionSettings{
-		Faces:  domain.FaceRecognitionSettings{Threshold: 0.45, SnapshotUnknown: true, AlertBlocked: true},
-		Plates: domain.PlateRecognitionSettings{Threshold: 0.75, Region: "ru", SnapshotUnknown: true, AlertBlocked: true},
+		Faces: domain.FaceRecognitionSettings{Threshold: 0.45, SnapshotUnknown: true, AlertBlocked: true},
+		// Атрибуты машины принимаем по умолчанию: движок сам решает, что
+		// публиковать (гейт марки — его PLATE_MM2_THRESHOLD), а сервер
+		// хранит то, что пришло. Выключается на странице распознавания,
+		// если оператор не хочет ошибочных марок в журнале.
+		Plates: domain.PlateRecognitionSettings{Threshold: 0.75, Region: "ru", SnapshotUnknown: true, AlertBlocked: true,
+			VehicleAttributes: true},
 	}
 
 	rows, err := r.db.Query(ctx, `

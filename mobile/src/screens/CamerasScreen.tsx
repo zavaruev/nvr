@@ -196,6 +196,7 @@ export default function CamerasScreen({
   onOpenCamera,
   onOpenArchive,
   onOpenAccess,
+  onOpenSecurity,
   onOpenServers,
   onOpenCalls,
   onOpenMissed,
@@ -208,6 +209,8 @@ export default function CamerasScreen({
   onOpenArchive: () => void;
   /** Контроль доступа: двери и журнал проходов. */
   onOpenAccess: () => void;
+  /** Охрана: режим объекта и журнал переключений. */
+  onOpenSecurity: () => void;
   onOpenServers: () => void;
   /** Звонки: домофония и своя линия. */
   onOpenCalls: () => void;
@@ -304,6 +307,11 @@ export default function CamerasScreen({
               оператор заходит регулярно, и прятать их в меню незачем. */}
           <Pressable style={styles.archiveButton} onPress={onOpenAccess}>
             <Text style={styles.archiveButtonText}>{t('cameras.access')}</Text>
+          </Pressable>
+          {/* Охрана рядом с доступом: оба раздела про безопасность объекта,
+              и поставить объект под охрану с телефона нужно за секунды. */}
+          <Pressable style={styles.archiveButton} onPress={onOpenSecurity}>
+            <Text style={styles.archiveButtonText}>{t('cameras.security')}</Text>
           </Pressable>
           {/* Звонки — третий частый раздел: ответить на вызов с калитки
               должно быть не глубже одного касания от списка камер. */}

@@ -155,9 +155,17 @@ func TestWhereColorCondition(t *testing.T) {
 		t.Errorf("цвет должен быть обязательным условием: %s", condition)
 	}
 	// Класс, цвет, по аргументу на каждое слово запроса (поиск по имени
-	// из справочника идёт по частям), шаблон текста и запрос
-	// к полнотекстовому индексу подписей.
-	expected := 2 + len(strings.Fields(parsed.Query)) + 2
+	// из справочника идёт по частям), шаблон текста, запрос
+	// к полнотекстовому индексу подписей и ещё по аргументу на каждое
+	// слово для атрибутов машины (слова короче трёх букв пропускаются).
+	parts := strings.Fields(parsed.Query)
+	vehicleArgs := 0
+	for _, word := range parts {
+		if len([]rune(word)) >= 3 {
+			vehicleArgs++
+		}
+	}
+	expected := 2 + len(parts) + 2 + vehicleArgs
 	if len(args) != expected {
 		t.Errorf("аргументов %d, ожидалось %d", len(args), expected)
 	}

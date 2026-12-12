@@ -502,7 +502,7 @@ func (s *CameraService) RecreateStream(ctx context.Context, id uuid.UUID) (*Stre
 
 	// Поток не поднялся. Проверяем связь с камерой, чтобы дать точный
 	// совет: при недоступной камере перезапуск её стримера бесполезен.
-	result.Reachable = s.cameraReachable(ctx, cam.IP)
+	result.Reachable = s.cameraReachable(ctx, cam)
 	if !result.Reachable {
 		result.Detail = fmt.Sprintf(
 			"камера %s не отвечает по сети: поток не поднять, пока не восстановится связь. "+
@@ -530,14 +530,21 @@ type StreamRecreateResult struct {
 // или камера на связи, но отвергла подключение (тогда поможет перезапуск
 // стримера на самой камере). Сам go2rtc этого не различает: у него
 // online=true даже для выключенной камеры.
-func (s *CameraService) cameraReachable(ctx context.Context, ip string) bool {
-	if ip == "" {
+//
+// Адрес и порт извлекаем общим разборщиком cameraRTSPEndpoint, а не
+// зашитым портом 554: камеры за NAT/VPN используют нестандартные порты.
+func (s *CameraService) cameraReachable(ctx context.Context, cam *domain.Camera) bool {
+	if cam == nil {
+		return false
+	}
+	host, port := cameraRTSPEndpoint(*cam)
+	if host == "" {
 		return false
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", net.JoinHostPort(ip, "554"))
+	conn, err := (&net.Dialer{}).DialContext(dialCtx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return false
 	}
@@ -651,6 +658,27 @@ func (s *CameraService) StreamURLForRecord(ctx context.Context, cameraID uuid.UU
 	}
 	username, password := credentialsFromSettings(cam.Settings)
 	return EmbedCredentials(source, username, password), nil
+}
+
+// StreamURLForSnapshot отдаёт адрес потока для одиночного кадра.
+//
+// Берём субпоток: он отдаёт первый кадр заметно быстрее основного (проверено
+// на 192.168.1.117 — 4K/HEVC отдавал первый кадр дольше семи секунд, кадр
+// события оставался пустым), а для превью в ленте разрешения субпотока
+// достаточно. Если субпотока нет, возвращается основной.
+func (s *CameraService) StreamURLForSnapshot(ctx context.Context, cameraID uuid.UUID) (string, error) {
+	cam, err := s.repo.GetByID(ctx, cameraID)
+	if err != nil {
+		return "", err
+	}
+	if cam.SubStream != "" {
+		if s.go2rtcRTSP != "" {
+			return fmt.Sprintf("rtsp://%s/%s_sub", s.go2rtcRTSP, cam.ID), nil
+		}
+		username, password := credentialsFromSettings(cam.Settings)
+		return EmbedCredentials(cam.SubStream, username, password), nil
+	}
+	return s.StreamURLForRecord(ctx, cameraID)
 }
 
 // DirectStreamURL отдаёт прямой адрес потока камеры с учётными данными.

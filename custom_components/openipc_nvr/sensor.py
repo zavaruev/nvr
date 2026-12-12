@@ -86,6 +86,7 @@ async def async_setup_entry(
                 device_class=SensorDeviceClass.DATA_SIZE,
             ),
             NvrEventsSensor(coordinator),
+            NvrSecurityModeSensor(coordinator),
         ],
         update_before_add=True,
     )
@@ -162,6 +163,79 @@ class NvrSimpleSensor(CoordinatorEntity[NvrCoordinator], SensorEntity):
         if self._key == "acs_online":
             return {"total": stats.get("acs_total")}
         return {}
+
+
+class NvrSecurityModeSensor(CoordinatorEntity[NvrCoordinator], SensorEntity):
+    """Текущий режим охраны.
+
+    Значение — человеческое название режима («Периметр»), а не код
+    `perimeter`: в автоматизациях по режиму приходится писать условия,
+    и сравнивать там удобнее с тем, что видно в интерфейсе ассистента.
+    Код всё равно доступен в описании — по нему строятся те автоматизации,
+    которым важна устойчивость к переименованию режима.
+    """
+
+    _attr_has_entity_name = True
+    _attr_name = "Режим охраны"
+    _attr_icon = "mdi:shield-home"
+
+    def __init__(self, coordinator: NvrCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{DOMAIN}_sensor_security_mode"
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        return DeviceInfo(
+            identifiers={(DOMAIN, "server")},
+            name="Сервер видеонаблюдения",
+            manufacturer="OpenIPC NVR",
+            configuration_url=self.coordinator.client.base_url,
+        )
+
+    @property
+    def native_value(self) -> Any:
+        overview = self.coordinator.security
+        state = overview.get("state") or {}
+        code = state.get("mode_code") or ""
+        if not code:
+            return None
+        for mode in overview.get("modes") or []:
+            if mode.get("code") == code:
+                return mode.get("name") or code
+        return code
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        overview = self.coordinator.security
+        state = overview.get("state") or {}
+        code = state.get("mode_code") or ""
+        level = ""
+        for mode in overview.get("modes") or []:
+            if mode.get("code") == code:
+                level = mode.get("level") or ""
+                break
+        # Список режимов нужен карточке охраны: по нему она рисует кнопки
+        # переключения, не запрашивая сервер ради каждого изменения.
+        modes = [
+            {
+                "code": m.get("code"),
+                "name": m.get("name") or m.get("code"),
+                "level": m.get("level") or "",
+            }
+            for m in overview.get("modes") or []
+        ]
+        return {
+            "mode": code,
+            "level": level,
+            "modes": modes,
+            "changed_at": state.get("changed_at"),
+            "changed_by": state.get("changed_by"),
+            "reason": state.get("reason"),
+            # Число камер под охраной — самое часто нужное число в
+            # автоматизациях: «если под охраной ноль камер, а режим не
+            # снят — предупредить».
+            "armed_cameras": len(overview.get("armed_camera_ids") or []),
+        }
 
 
 class NvrEventsSensor(CoordinatorEntity[NvrCoordinator], SensorEntity):

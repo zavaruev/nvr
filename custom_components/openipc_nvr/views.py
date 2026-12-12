@@ -132,6 +132,80 @@ class NvrEventsView(HomeAssistantView):
         return self.json({"events": out, "count": len(out)})
 
 
+class NvrSecurityView(HomeAssistantView):
+    """Отдаёт карточке состояние охраны, режимы и источники сигналов.
+
+    Зачем своё представление, если датчик режима уже есть. Датчик отдаёт
+    только текущее состояние и список кодов режимов; карточке нужны ещё
+    названия режимов, источники сигналов и сохранённый выбор датчиков.
+    Собирать это из нескольких сущностей значило бы держать логику
+    в карточке и расходиться с сервером при каждом изменении.
+    """
+
+    url = f"/api/{DOMAIN}/security"
+    name = f"api:{DOMAIN}:security"
+    requires_auth = True
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+
+    async def get(self, request: web.Request) -> web.Response:
+        """Возвращает состояние охраны и настройку пересылки датчиков."""
+        client = _find_client(self.hass)
+        if client is None:
+            return self.json_message("Интеграция не загружена", status_code=503)
+
+        overview: dict[str, Any] = {}
+        sources: list[dict[str, Any]] = []
+        warning = ""
+        try:
+            overview = await client.get_security_overview()
+        except Exception as err:  # noqa: BLE001
+            warning = str(err)
+            _LOGGER.warning("Карточка охраны: состояние не получено: %s", err)
+        try:
+            sources = await client.get_trigger_sources()
+        except Exception as err:  # noqa: BLE001
+            # Источники — отдельная настройка: без них карточка покажет
+            # режимы и события, и это полезнее пустого экрана.
+            _LOGGER.warning("Карточка охраны: источники не получены: %s", err)
+
+        forwarder = _find_forwarder(self.hass)
+        return self.json(
+            {
+                "state": overview.get("state") or {},
+                "modes": overview.get("modes") or [],
+                "armed_camera_ids": overview.get("armed_camera_ids") or [],
+                "sources": [
+                    {
+                        "code": s.get("code"),
+                        "name": s.get("name") or s.get("code"),
+                        # Список разрешённых ключей отдаём карточке: у
+                        # источника с заполненным списком сигнал датчика
+                        # будет отклонён, и без этой подсказки человек
+                        # узнает об этом только по тишине в уведомлениях.
+                        "keys": list(s.get("keys") or []),
+                    }
+                    for s in sources
+                ],
+                "forwarded": {
+                    "entities": list(forwarder.entities) if forwarder else [],
+                    "source": forwarder.source if forwarder else "",
+                },
+                "warning": warning,
+            }
+        )
+
+
+def _find_forwarder(hass: HomeAssistant):
+    """Находит пересылку датчиков."""
+    for value in (hass.data.get(DOMAIN) or {}).values():
+        forwarder = getattr(value, "forwarder", None)
+        if forwarder is not None:
+            return forwarder
+    return None
+
+
 def _find_client(hass: HomeAssistant):
     """Находит клиент API интеграции."""
     for value in (hass.data.get(DOMAIN) or {}).values():

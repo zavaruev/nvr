@@ -32,8 +32,10 @@ FRONTEND_DIR = Path(__file__).parent / "frontend"
 # панели, поэтому адрес карточки — это префикс плюс имя файла.
 FRONTEND_URL_PREFIX = f"/{DOMAIN}"
 
-# Адрес, по которому отдаётся файл карточки.
+# Адреса файлов карточек. Каждый подключается к панели отдельно: это
+# разные карточки с разными именами, и браузер должен загрузить обе.
 CARD_URL_PATH = f"{FRONTEND_URL_PREFIX}/openipc-nvr-card.js"
+SECURITY_CARD_URL_PATH = f"{FRONTEND_URL_PREFIX}/openipc-nvr-security-card.js"
 
 # Ключ, по которому видно, что файлы панели уже подключены. Регистрация
 # идёт один раз на весь ассистент: записей конфигурации может быть
@@ -71,9 +73,10 @@ async def async_setup_frontend(hass: HomeAssistant) -> None:
     # Адрес, по которому карточка запрашивает события. Регистрируется
     # здесь же: он относится к панели, а не к отдельной записи настройки,
     # и нужен ровно один на весь ассистент.
-    from .views import NvrEventsView
+    from .views import NvrEventsView, NvrSecurityView
 
     hass.http.register_view(NvrEventsView(hass))
+    hass.http.register_view(NvrSecurityView(hass))
 
     try:
         await hass.http.async_register_static_paths(
@@ -97,4 +100,5 @@ async def async_setup_frontend(hass: HomeAssistant) -> None:
         _LOGGER.debug("Адрес карточки уже зарегистрирован")
 
     frontend.add_extra_js_url(hass, f"{CARD_URL_PATH}?v={VERSION}")
+    frontend.add_extra_js_url(hass, f"{SECURITY_CARD_URL_PATH}?v={VERSION}")
     hass.data[_FRONTEND_KEY] = True

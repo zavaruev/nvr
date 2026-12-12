@@ -4,8 +4,9 @@ import { camerasAPI, eventsAPI, DetectionEvent, TriggerType } from '../api/clien
 import { useAsync } from '../hooks/useApi'
 import { useLiveEvents } from '../hooks/useLiveEvents'
 import { TriggerBadges } from '../components/TriggerBadges'
-import { AlertTriangle, Car, User, Dog, Package, Eye, X, Download } from 'lucide-react'
+import { AlertTriangle, Car, User, Dog, Package, Eye, X, Download, DoorOpen } from 'lucide-react'
 import { authToken } from '../host/hostBridge'
+import { vehicleAttrsText, vehicleFromMetadata } from '../utils/vehicleAttrs'
 
 const classIcons: Record<string, any> = {
   person: User,
@@ -13,6 +14,9 @@ const classIcons: Record<string, any> = {
   truck: Car,
   dog: Dog,
   package: Package,
+  // Внешний сигнал: событие без объекта в кадре (ворота, шлейф, HA).
+  // Своя иконка нужна, чтобы в ленте оно не путалось с детекцией.
+  external: DoorOpen,
 }
 
 const classColors: Record<string, string> = {
@@ -21,6 +25,7 @@ const classColors: Record<string, string> = {
   truck: '#ff6b35',
   dog: '#34c759',
   package: '#af52de',
+  external: '#ffd60a',
 }
 
 /// Классы объектов в фильтре: код и ключ перевода.
@@ -312,7 +317,11 @@ export default function EventsPage() {
                       <td>
                         <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <Icon size={18} style={{ color }} />
-                          <span style={{ textTransform: 'capitalize' }}>{ev.object_class}</span>
+                          <span style={{ textTransform: 'capitalize' }}>
+                            {ev.object_class === 'external'
+                              ? t('eventsPage.classExternal')
+                              : ev.object_class}
+                          </span>
                           {ev.track_id && (
                             <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
                               ID:{ev.track_id}
@@ -445,6 +454,12 @@ function SnapshotModal({ event, onClose }: { event: DetectionEvent; onClose: () 
   const plateText = (event.metadata as any)?.plate_text as string | undefined
   const trigger = (event as any).trigger_type as TriggerType | undefined
 
+  // Атрибуты машины приходят от движка атрибутики вместе с номером.
+  // Собираем строку только из того, что определено: движок отдаёт поля по
+  // отдельности, и отсутствие года или цвета — нормальное состояние, а не
+  // повод рисовать прочерки.
+  const vehicleText = vehicleAttrsText(vehicleFromMetadata(event.metadata))
+
   return (
     <div
       onClick={onClose}
@@ -505,6 +520,12 @@ function SnapshotModal({ event, onClose }: { event: DetectionEvent; onClose: () 
               <strong style={{ fontFamily: 'monospace' }}>{plateText}</strong>
             </span>
           )}
+          {vehicleText && (
+            <span>
+              <span style={{ color: 'var(--text-secondary)' }}>{t('eventsPage.vehicle')}: </span>
+              {vehicleText}
+            </span>
+          )}
           {event.match_type && event.match_type !== 'unknown' && (
             <span style={{ color: event.match_type === 'blocked' ? 'var(--danger)' : 'var(--success)' }}>
               {event.match_type === 'blocked' ? t('eventsPage.blocked') : t('eventsPage.fromDirectory')}
@@ -521,3 +542,7 @@ function SnapshotModal({ event, onClose }: { event: DetectionEvent; onClose: () 
     </div>
   )
 }
+
+// Описание машины в карточке события собирает общий помощник
+// (utils/vehicleAttrs): то же описание показывают результаты поиска по
+// архиву, и две разные сборки одного текста разошлись бы при первой правке.

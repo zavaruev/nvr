@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -258,6 +259,10 @@ func (s *SpeakService) Enqueue(ctx context.Context, cameraID uuid.UUID, text, vo
 	if launch {
 		go s.drain(cameraID, q)
 	}
+	// Журнал нужен сценариям: правило охраны не отвечает HTTP-запросу, и
+	// без этой строки в логе нельзя понять, дошла ли фраза до камеры.
+	log.Info().Str("camera_id", cameraID.String()[:8]).Str("text", text).
+		Msg("озвучка поставлена в очередь")
 
 	if wait <= 0 {
 		return nil
@@ -268,6 +273,105 @@ func (s *SpeakService) Enqueue(ctx context.Context, cameraID uuid.UUID, text, vo
 	case <-time.After(wait):
 		return nil
 	}
+}
+
+// Пределы сценария «сказать на нескольких камерах».
+const (
+	// maxSpeakRepeat — сколько раз повторять фразу. Пять — уже навязчиво:
+	// человек у калитки успевает уйти, а динамик продолжает говорить.
+	maxSpeakRepeat = 5
+	// maxSpeakDelay — пауза перед фразой.
+	maxSpeakDelay = 10 * time.Minute
+	// speakManyTimeout — общий срок сценария: повторы и паузы не должны
+	// жить дольше, чем актуален повод.
+	speakManyTimeout = 15 * time.Minute
+)
+
+// SpeakMany произносит фразу на нескольких камерах, при необходимости
+// несколько раз и с задержкой.
+//
+// Зачем отдельный метод, а не цикл в вызывающем коде. Правило охраны
+// не должно ждать, пока камеры проговорят: пауза между повторами и
+// проигрывание занимают десятки секунд. Всё это живёт в горутине, а
+// вызывающий получает ответ сразу и видит в журнале, что поставлено
+// в очередь.
+func (s *SpeakService) SpeakMany(ctx context.Context, cameras []uuid.UUID, text, voice string, repeat int, delay time.Duration) error {
+	if !s.Available() {
+		return fmt.Errorf("озвучка недоступна")
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	if len([]rune(text)) > MaxSpeakChars {
+		text = string([]rune(text)[:MaxSpeakChars])
+	}
+	if repeat < 1 {
+		repeat = 1
+	}
+	if repeat > maxSpeakRepeat {
+		repeat = maxSpeakRepeat
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	if delay > maxSpeakDelay {
+		delay = maxSpeakDelay
+	}
+
+	// Камеры без динамика отбрасываем заранее: одна такая камера не должна
+	// отменять фразу на остальных.
+	playable := make([]uuid.UUID, 0, len(cameras))
+	seen := make(map[uuid.UUID]bool, len(cameras))
+	for _, id := range cameras {
+		if id == uuid.Nil || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if !s.HasSpeaker(id) {
+			log.Warn().Str("camera_id", id.String()[:8]).
+				Msg("озвучка: у камеры нет динамика, пропускаем")
+			continue
+		}
+		playable = append(playable, id)
+	}
+	if len(playable) == 0 {
+		return ErrNoSpeaker
+	}
+
+	go func() {
+		runCtx, cancel := context.WithTimeout(context.Background(), speakManyTimeout)
+		defer cancel()
+
+		if delay > 0 {
+			select {
+			case <-runCtx.Done():
+				return
+			case <-time.After(delay):
+			}
+		}
+
+		// Пауза между повторами — по оценке длительности фразы: 14 знаков
+		// в секунду и секунда запаса на «хвост» из буфера камеры.
+		phrase := time.Duration(len([]rune(text))/14)*time.Second + time.Second
+
+		for i := 0; i < repeat; i++ {
+			for _, id := range playable {
+				if err := s.Enqueue(runCtx, id, text, voice, 0); err != nil {
+					log.Warn().Err(err).Str("camera_id", id.String()[:8]).
+						Msg("озвучка на камере не поставлена в очередь")
+				}
+			}
+			if i+1 < repeat {
+				select {
+				case <-runCtx.Done():
+					return
+				case <-time.After(phrase):
+				}
+			}
+		}
+	}()
+	return nil
 }
 
 // drain последовательно проигрывает фразы одной камеры.
@@ -311,6 +415,12 @@ func (s *SpeakService) drain(cameraID uuid.UUID, q *speakQueue) {
 
 // play синтезирует фразу и проигрывает её на динамике камеры.
 func (s *SpeakService) play(ctx context.Context, cameraID uuid.UUID, text, voice string) error {
+	// Пустой голос — голос по умолчанию. Правило может не указывать его,
+	// а синтезатор пустую строку не понимает: получили бы отказ синтеза
+	// вместо фразы, и оператор искал бы причину в камере.
+	if strings.TrimSpace(voice) == "" {
+		voice = DefaultTTSVoice
+	}
 	// Не перебиваем оператора: если он сейчас говорит через двустороннюю
 	// связь, ждём. Его слова важнее автоматической фразы, и камера всё
 	// равно не примет два потока одновременно.
@@ -448,11 +558,29 @@ func streamG711(ctx context.Context, session *Backchannel, audio []byte) error {
 // {camera}» не надо переписывать для каждой камеры. Неизвестные
 // подстановки остаются как есть — так опечатка видна в логе, а не
 // превращается в пустоту посреди фразы.
+// fallbackPattern ищет подстановки вида {name|гость}.
+var fallbackPattern = regexp.MustCompile(`\{([a-z_]+)\|([^}]*)\}`)
+
 func RenderSpeakText(tpl string, vars map[string]string) string {
 	if tpl == "" {
 		return ""
 	}
 	out := tpl
+
+	// Подстановка с запасным значением: {name|гость}.
+	//
+	// Нужна для фраз, где имя обязательно по смыслу: «Добро пожаловать,
+	// {name}» без имени превращается в «Добро пожаловать,» — обрыв на
+	// середине. Запасное слово делает фразу целой и для незнакомой карты.
+	fallback := fallbackPattern.FindAllStringSubmatch(out, -1)
+	for _, m := range fallback {
+		value := vars[m[1]]
+		if strings.TrimSpace(value) == "" {
+			value = m[2]
+		}
+		out = strings.ReplaceAll(out, m[0], value)
+	}
+
 	for k, v := range vars {
 		if v == "" {
 			continue
@@ -461,7 +589,7 @@ func RenderSpeakText(tpl string, vars map[string]string) string {
 	}
 	// Пустые подстановки, которые не заменились, убираем: «камера »
 	// с висящим предлогом звучит как обрыв.
-	for _, k := range []string{"camera", "object", "name", "plate", "time", "detail"} {
+	for _, k := range []string{"camera", "object", "name", "plate", "time", "detail", "card", "user"} {
 		out = strings.ReplaceAll(out, "{"+k+"}", "")
 	}
 	out = strings.Join(strings.Fields(out), " ")

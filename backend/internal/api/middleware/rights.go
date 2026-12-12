@@ -58,11 +58,22 @@ var routeRules = []Rule{
 
 	// Открытие двери — действие, а не просмотр: у диспетчера есть, у
 	// наблюдателя нет.
-	{Prefix: "/api/v1/acs/doors/", Method: http.MethodPost, Perm: domain.PermACSOpen},
-	// Планы помещений живут в разделе СКУД, но это отдельная сущность со
+	{Prefix: "/api/v1/acs/doors/", Method: http.MethodPost, Perm: domain.PermACSOpen}, // Планы помещений живут в разделе СКУД, но это отдельная сущность со
 	// своими правами: диспетчер смотрит планы, не имея доступа к картам.
 	{Prefix: "/api/v1/acs/plans", Method: http.MethodGet, Perm: domain.PermPlansView},
 	{Prefix: "/api/v1/acs/plans", Perm: domain.PermPlansManage},
+
+	// Охрана: переключение режима отдельно от правки структуры. Оператор
+	// на посту включает и снимает охрану, но состав зон и пресеты задаёт
+	// администратор: ошибка в зоне периметра оставит часть объекта без
+	// охраны, и заметить это можно только ночью.
+	{Prefix: "/api/v1/security/mode", Method: http.MethodPost, Perm: domain.PermSecurityControl},
+	// Сигнал из системы с учётной записью — действие, как и переключение
+	// режима: диспетчер может отправить «открылись ворота» от интеграции,
+	// а наблюдатель — нет.
+	{Prefix: "/api/v1/security/signals", Method: http.MethodPost, Perm: domain.PermSecurityControl},
+	{Prefix: "/api/v1/security", Method: http.MethodGet, Perm: domain.PermSecurityView},
+	{Prefix: "/api/v1/security", Perm: domain.PermSecurityManage},
 
 	// Внутри камеры — сначала частные действия.
 	{Prefix: "/api/v1/cameras/", Contains: "/ptz/", Perm: domain.PermPTZControl},

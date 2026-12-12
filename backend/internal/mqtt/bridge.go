@@ -510,6 +510,25 @@ func (b *Bridge) publishRetained(topic string, payload []byte) {
 	b.mu.Unlock()
 }
 
+// PublishSecurityMode сообщает текущий режим охраны.
+//
+// Сервер только публикует состояние: что включить в ответ — свет, сирену,
+// уведомление — решают автоматизации Home Assistant. Обратных команд нет.
+func (b *Bridge) PublishSecurityMode(code, name, level string) {
+	if b == nil || b.pub == nil {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"mode":  code,
+		"name":  name,
+		"level": level,
+	})
+	if err != nil {
+		return
+	}
+	b.publishRetained(b.topics.SecurityMode(), payload)
+}
+
 // clearCameraTopics очищает retained-темы камеры, которая переименована
 // или удалена, и останавливает её таймеры.
 func (b *Bridge) clearCameraTopics(slug string) {

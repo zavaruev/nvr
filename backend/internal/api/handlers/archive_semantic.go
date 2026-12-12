@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -130,6 +131,144 @@ type SemanticResult struct {
 	// MatchedName — имя из справочника: человек или владелец номера.
 	// По нему оператор и ищет «когда видели Катю».
 	MatchedName string `json:"matched_name,omitempty"`
+	// Vehicle — описание машины из события о номере: то, что насчитала
+	// модель атрибутов (марка, модель, кузов, цвет, ракурс, год).
+	//
+	// Нужно результатам поиска: запрос «белая камри» находит кадры по этим
+	// признакам, и оператор должен видеть, по чему именно совпало. Пусто,
+	// если событие не о номере или атрибуты на камере выключены.
+	Vehicle *VehicleDescription `json:"vehicle,omitempty"`
+	// PlateText — номер, прочитанный детектором или самой камерой.
+	//
+	// В выдаче поиска он нужен рядом с описанием машины: по номеру
+	// оператор и понимает, тот ли это кадр, что он искал.
+	PlateText string `json:"plate_text,omitempty"`
+}
+
+// VehicleDescription — атрибуты машины из метаданных события.
+//
+// Поля отдельные, а не готовая строка: интерфейс собирает из них подпись
+// сам, как и в журнале событий, а API не должен диктовать оформление.
+type VehicleDescription struct {
+	Make        string `json:"make,omitempty"`
+	Model       string `json:"model,omitempty"`
+	Body        string `json:"body,omitempty"`
+	Color       string `json:"color,omitempty"`
+	Orientation string `json:"orientation,omitempty"`
+	// Год выпуска — диапазоном: оценка модели, а не точная дата.
+	YearFrom int `json:"year_from,omitempty"`
+	YearTo   int `json:"year_to,omitempty"`
+}
+
+// vehicleFromMetadata собирает описание машины из метаданных события.
+//
+// Возвращает nil, если ни одного атрибута нет: пустой объект в ответе
+// выглядел бы как «модель посмотрела и ничего не сказала», хотя чаще всего
+// атрибуты на этой камере просто не считаются.
+func vehicleFromMetadata(raw []byte) *VehicleDescription {
+	if len(raw) == 0 {
+		return nil
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return nil
+	}
+	text := func(key string) string {
+		if v, ok := meta[key].(string); ok {
+			return v
+		}
+		return ""
+	}
+	number := func(key string) int {
+		if v, ok := meta[key].(float64); ok {
+			return int(v)
+		}
+		return 0
+	}
+	out := VehicleDescription{
+		Make:        text("vehicle_make"),
+		Model:       text("vehicle_model"),
+		Body:        text("vehicle_body"),
+		Color:       text("vehicle_color"),
+		Orientation: text("vehicle_orientation"),
+		YearFrom:    number("vehicle_year_from"),
+		YearTo:      number("vehicle_year_to"),
+	}
+	if out == (VehicleDescription{}) {
+		return nil
+	}
+	return &out
+}
+
+// plateFromMetadata достаёт текст номера из метаданных события.
+func plateFromMetadata(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var meta struct {
+		PlateText string `json:"plate_text"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(meta.PlateText)
+}
+
+// attachVehicle дополняет результаты описанием машины.
+//
+// Один запрос на все результаты, а не по одному на событие: у поиска бывает
+// сорок находок, и сорок обращений к базе ради подписи — лишняя работа на
+// каждый запрос оператора.
+func (h *ArchiveSearchHandler) attachVehicle(ctx context.Context, results []SemanticResult) {
+	if len(results) == 0 {
+		return
+	}
+
+	ids := make([]uuid.UUID, 0, len(results))
+	for _, result := range results {
+		if id, err := uuid.Parse(result.EventID); err == nil {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+
+	rows, err := h.db.Query(ctx, `
+		SELECT id, metadata FROM detection_events WHERE id = ANY($1::uuid[])`, ids)
+	if err != nil {
+		// Описание машины — дополнение: без него результат поиска всё равно
+		// полезен, кадр и время на месте.
+		log.Warn().Err(err).Msg("не удалось прочитать атрибуты машины для результатов поиска")
+		return
+	}
+	defer rows.Close()
+
+	byID := make(map[string]*VehicleDescription, len(results))
+	plateByID := make(map[string]string, len(results))
+	for rows.Next() {
+		var (
+			id  uuid.UUID
+			raw []byte
+		)
+		if scanErr := rows.Scan(&id, &raw); scanErr != nil {
+			continue
+		}
+		if vehicle := vehicleFromMetadata(raw); vehicle != nil {
+			byID[id.String()] = vehicle
+		}
+		if plate := plateFromMetadata(raw); plate != "" {
+			plateByID[id.String()] = plate
+		}
+	}
+	for i := range results {
+		if vehicle, ok := byID[results[i].EventID]; ok {
+			results[i].Vehicle = vehicle
+		}
+		if plate, ok := plateByID[results[i].EventID]; ok {
+			results[i].PlateText = plate
+		}
+	}
 }
 
 // Search ищет события по текстовому описанию.
@@ -417,6 +556,10 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	}
 	h.attachRecordings(r.Context(), results)
 	h.attachCaptions(r.Context(), results)
+	// Описание машины — после подписей: это отдельный запрос по найденным
+	// событиям, и делать его раньше, чем список сокращён до страницы,
+	// значило бы читать метаданные сотен отброшенных событий.
+	h.attachVehicle(r.Context(), results)
 
 	// Пустые фильтры отдаём пустыми массивами, а не null: интерфейс
 	// обращается к длине и рисовал бы чипы по null как по ошибке.
@@ -697,7 +840,10 @@ func (h *ArchiveSearchHandler) parseQueryDetailed(ctx context.Context,
 
 	classes := normalizeVocab(parsed.Classes, archiveObjectClasses)
 	colors := normalizeVocab(parsed.Colors, archiveColorNames())
-	if len(classes) == 0 && len(colors) == 0 {
+	// Марку и модель модель переводит в латиницу: в метаданных они так и
+	// хранятся, и запрос «тойота камри» иначе не совпадёт ни с чем.
+	vehicle := normalizeVehicleWords(parsed.Vehicle)
+	if len(classes) == 0 && len(colors) == 0 && len(vehicle) == 0 {
 		// Модель не добавила ничего, чего не нашёл словарь: не выдаём
 		// словарь за работу модели.
 		return byDictionary, "dictionary", "", time.Since(started)
@@ -709,6 +855,9 @@ func (h *ArchiveSearchHandler) parseQueryDetailed(ctx context.Context,
 	}
 	if len(colors) > 0 {
 		merged.Colors = colors
+	}
+	if len(vehicle) > 0 {
+		merged.Vehicle = vehicle
 	}
 	h.storeParseResult(query, merged, "llm")
 	return merged, "llm", "", time.Since(started)
@@ -1410,4 +1559,27 @@ func intersectCameras(requested, allowed []uuid.UUID) []uuid.UUID {
 		}
 	}
 	return result
+}
+
+// normalizeVehicleWords приводит марку и модель к тому виду, в котором их
+// хранит движок атрибутики: латиница, нижний регистр.
+//
+// Перевод делает модель, а не мы: таблицы соответствий «камри» → «camry»
+// не существует, и придумывать её — значит гарантированно отставать от
+// списка моделей.
+func normalizeVehicleWords(raw []string) []string {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		word := strings.ToLower(strings.TrimSpace(item))
+		if len([]rune(word)) < 2 {
+			continue
+		}
+		if _, ok := seen[word]; ok {
+			continue
+		}
+		seen[word] = struct{}{}
+		out = append(out, word)
+	}
+	return out
 }

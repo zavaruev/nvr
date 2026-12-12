@@ -10,6 +10,7 @@ const cameras = {
   servers: 'Серверы',
   archive: 'Архив записей',
   access: 'Доступ',
+  security: 'Охрана',
   calls: 'Звонки',
   events: 'События',
   search: 'Поиск',

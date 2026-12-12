@@ -48,6 +48,20 @@ func (t Topics) OnConnect() string { return t.path("onConnect") }
 // Access — события СКУД: тема NVR, аналога у Frigate нет.
 func (t Topics) Access() string { return t.path("access") }
 
+// SecurityMode — текущий режим охраны (retained).
+//
+// Retained намеренно: Home Assistant и чужие системы подписываются в любой
+// момент и должны сразу узнать режим, а не ждать следующего переключения.
+func (t Topics) SecurityMode() string { return t.path("security", "mode") }
+
+// SecurityAlarm — тревога: событие в охраняемой зоне.
+func (t Topics) SecurityAlarm() string { return t.path("security", "alarm") }
+
+// SecurityTrigger — приём внешних сигналов (gate_open и подобные).
+func (t Topics) SecurityTrigger(source string) string {
+	return t.path("trigger", source)
+}
+
 // Camera — корень тем камеры.
 func (t Topics) Camera(slug string) string { return t.path(slug) }
 

@@ -118,7 +118,21 @@ android {
          * ещё много, поэтому 32-битные библиотеки кладём всегда.
          */
         ndk {
-            abiFilters "arm64-v8a", "armeabi-v7a"
+            /*
+             * Список архитектур можно сузить свойством сборки:
+             *
+             *   ./gradlew assembleRelease -PabiFilters=arm64-v8a \
+             *       -PreactNativeArchitectures=arm64-v8a
+             *
+             * Зачем: APK с двумя архитектурами весит больше 60 МБ, а Bot API
+             * Telegram принимает файлы не больше 50 МБ — отправить сборку
+             * в чат иначе нельзя. Для телефонов и приставок последних лет
+             * хватает arm64-v8a; полная сборка остаётся вариантом
+             * по умолчанию для раздачи файлом.
+             */
+            def abis = (project.findProperty("abiFilters") ?: "arm64-v8a,armeabi-v7a")
+                    .toString().split(",").collect { it.trim() }
+            abiFilters(*abis)
         }
     }
     signingConfigs {

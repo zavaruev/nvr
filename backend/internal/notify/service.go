@@ -661,6 +661,8 @@ func buildMessage(ev Event) string {
 		b.WriteString("Пересечена линия")
 	case string(domain.TriggerACS):
 		b.WriteString("Событие доступа")
+	case string(domain.TriggerExternal):
+		b.WriteString("Внешний сигнал")
 	case "audio":
 		b.WriteString("Звуковое событие")
 	default:

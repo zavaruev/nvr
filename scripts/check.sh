@@ -35,7 +35,7 @@ echo "== детектор: юнит-тесты =="
 # test_pipeline.py сюда НЕ входит: это ручная проверка живой камеры через
 # NATS, а не юнит-тест.
 if docker image inspect nvr-ai-detector:latest >/dev/null 2>&1; then
-    for t in test_detection_config.py test_detection_engines.py test_plate_format.py test_asr.py test_tts.py; do
+    for t in test_detection_config.py test_detection_engines.py test_plate_format.py test_plate_ocr3.py test_vehicle_make.py test_asr.py test_tts.py; do
         echo "--- $t"
         docker run --rm --entrypoint python3 \
             -v "$PWD/ai-detector":/app -w /app \

@@ -66,6 +66,31 @@ type ACSService struct {
 	// идентификатор записи, поэтому связь устанавливается по факту сохранения.
 	pendingMu    sync.Mutex
 	pendingClips map[uuid.UUID][]pendingClip
+
+	// ruleObserver получает сохранённые события доступа для правил охраны.
+	//
+	// Подключается снаружи (WithRuleObserver), потому что движок правил
+	// создаётся позже сервиса СКУД и знает о камерах, динамиках и записи —
+	// сервису СКУД эта связь в обратную сторону не нужна.
+	ruleObserver func(ctx context.Context, ev domain.ACSEvent, ctrl domain.ACSController)
+}
+
+// WithRuleObserver подключает отправку событий доступа в правила охраны.
+func (s *ACSService) WithRuleObserver(fn func(ctx context.Context, ev domain.ACSEvent, ctrl domain.ACSController)) *ACSService {
+	s.ruleObserver = fn
+	return s
+}
+
+// notifyRules передаёт сохранённое событие правилам охраны.
+//
+// Вызывается только после успешной записи в журнал: правило должно
+// реагировать на то, что уже видно оператору, иначе уведомление придёт
+// о событии, которого нет в списке.
+func (s *ACSService) notifyRules(ctx context.Context, ev domain.ACSEvent, ctrl domain.ACSController) {
+	if s.ruleObserver == nil {
+		return
+	}
+	s.ruleObserver(ctx, ev, ctrl)
 }
 
 // WithCardCapture подключает сбор карт со считывателя.
@@ -223,6 +248,10 @@ func (s *ACSService) subscribeController(parent context.Context, ctrl domain.ACS
 							// Съёмка идёт в фоне и не задерживает опрос
 							// журнала: клип собирается несколько секунд.
 							s.CaptureForEvent(ev, fresh)
+
+							// Правила охраны — после записи события: они читают
+							// журнал и справочник карт, а событие там уже есть.
+							s.notifyRules(ctx, ev, fresh)
 						}
 					}
 				}
@@ -836,6 +865,7 @@ func (s *ACSService) OpenDoor(ctx context.Context, controllerID uuid.UUID, doorI
 		log.Info().Str("контроллер", ctrl.Name).Str("дверь", doorID).
 			Msg("дверь открыта из интерфейса")
 		s.CaptureForEvent(ev, *ctrl)
+		s.notifyRules(ctx, ev, *ctrl)
 	}
 
 	return nil

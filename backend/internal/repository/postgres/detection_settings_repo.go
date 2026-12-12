@@ -33,9 +33,10 @@ func (r *DetectionSettingsRepo) Get(ctx context.Context, cameraID uuid.UUID) (*d
 		          zone, ignore_zones, line, line_direction, save_snapshots, record_mode,
 		          prebuffer_sec, postbuffer_sec, cooldown_sec,
 		          plate_zone, plate_min_length, plate_max_length, plate_pattern,
-		          plate_min_confidence, plate_source,
+		          plate_min_confidence, plate_source, detect_source,
 		          min_object_area, max_object_area, max_aspect_ratio, static_seconds,
-		          face_min_confidence, face_requires_person, class_thresholds, updated_at`
+		          face_min_confidence, face_requires_person, class_thresholds,
+		          vehicle_attributes, updated_at`
 
 	var s domain.DetectionSettings
 	var zoneRaw, ignoreZonesRaw, lineRaw, plateZoneRaw, classThresholdsRaw []byte
@@ -44,9 +45,10 @@ func (r *DetectionSettingsRepo) Get(ctx context.Context, cameraID uuid.UUID) (*d
 		&zoneRaw, &ignoreZonesRaw, &lineRaw, &s.LineDirection, &s.SaveSnapshots, &s.RecordMode,
 		&s.PrebufferSec, &s.PostbufferSec, &s.CooldownSec,
 		&plateZoneRaw, &s.PlateMinLength, &s.PlateMaxLength, &s.PlatePattern,
-		&s.PlateMinConfidence, &s.PlateSource,
+		&s.PlateMinConfidence, &s.PlateSource, &s.DetectSource,
 		&s.MinObjectArea, &s.MaxObjectArea, &s.MaxAspectRatio, &s.StaticSeconds,
-		&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw, &s.UpdatedAt,
+		&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw,
+		&s.VehicleAttributes, &s.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get detection settings: %w", err)
@@ -68,9 +70,10 @@ func (r *DetectionSettingsRepo) GetIfExists(ctx context.Context, cameraID uuid.U
 		       zone, ignore_zones, line, line_direction, save_snapshots, record_mode,
 		       prebuffer_sec, postbuffer_sec, cooldown_sec,
 		       plate_zone, plate_min_length, plate_max_length, plate_pattern,
-		       plate_min_confidence, plate_source,
+		       plate_min_confidence, plate_source, detect_source,
 		       min_object_area, max_object_area, max_aspect_ratio, static_seconds,
-		       face_min_confidence, face_requires_person, class_thresholds, updated_at
+			       face_min_confidence, face_requires_person, class_thresholds,
+			       vehicle_attributes, updated_at
 		FROM detection_settings WHERE camera_id = $1`
 
 	var s domain.DetectionSettings
@@ -80,9 +83,10 @@ func (r *DetectionSettingsRepo) GetIfExists(ctx context.Context, cameraID uuid.U
 		&zoneRaw, &ignoreZonesRaw, &lineRaw, &s.LineDirection, &s.SaveSnapshots, &s.RecordMode,
 		&s.PrebufferSec, &s.PostbufferSec, &s.CooldownSec,
 		&plateZoneRaw, &s.PlateMinLength, &s.PlateMaxLength, &s.PlatePattern,
-		&s.PlateMinConfidence, &s.PlateSource,
+		&s.PlateMinConfidence, &s.PlateSource, &s.DetectSource,
 		&s.MinObjectArea, &s.MaxObjectArea, &s.MaxAspectRatio, &s.StaticSeconds,
-		&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw, &s.UpdatedAt,
+		&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw,
+		&s.VehicleAttributes, &s.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -107,9 +111,10 @@ func (r *DetectionSettingsRepo) ListEnabled(ctx context.Context) ([]domain.Detec
 		       zone, ignore_zones, line, line_direction, save_snapshots, record_mode,
 		       prebuffer_sec, postbuffer_sec, cooldown_sec,
 		       plate_zone, plate_min_length, plate_max_length, plate_pattern,
-		       plate_min_confidence, plate_source,
+		       plate_min_confidence, plate_source, detect_source,
 		       min_object_area, max_object_area, max_aspect_ratio, static_seconds,
-		       face_min_confidence, face_requires_person, class_thresholds, updated_at
+		       face_min_confidence, face_requires_person, class_thresholds,
+		       vehicle_attributes, updated_at
 		FROM detection_settings WHERE enabled = true`
 
 	rows, err := r.db.Query(ctx, q)
@@ -127,9 +132,10 @@ func (r *DetectionSettingsRepo) ListEnabled(ctx context.Context) ([]domain.Detec
 			&zoneRaw, &ignoreZonesRaw, &lineRaw, &s.LineDirection, &s.SaveSnapshots, &s.RecordMode,
 			&s.PrebufferSec, &s.PostbufferSec, &s.CooldownSec,
 			&plateZoneRaw, &s.PlateMinLength, &s.PlateMaxLength, &s.PlatePattern,
-			&s.PlateMinConfidence, &s.PlateSource,
+			&s.PlateMinConfidence, &s.PlateSource, &s.DetectSource,
 			&s.MinObjectArea, &s.MaxObjectArea, &s.MaxAspectRatio, &s.StaticSeconds,
-			&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw, &s.UpdatedAt,
+			&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw,
+			&s.VehicleAttributes, &s.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan detection settings: %w", err)
 		}
@@ -188,6 +194,7 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 			plate_pattern       = COALESCE($17, detection_settings.plate_pattern),
 			plate_min_confidence = COALESCE($18, detection_settings.plate_min_confidence),
 			plate_source         = COALESCE($27, detection_settings.plate_source),
+			detect_source        = COALESCE($28, detection_settings.detect_source),
 			min_object_area      = COALESCE($19, detection_settings.min_object_area),
 			max_object_area      = COALESCE($20, detection_settings.max_object_area),
 			max_aspect_ratio     = COALESCE($21, detection_settings.max_aspect_ratio),
@@ -195,15 +202,17 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 			face_min_confidence  = COALESCE($23, detection_settings.face_min_confidence),
 			face_requires_person = COALESCE($24, detection_settings.face_requires_person),
 			class_thresholds     = COALESCE($25::jsonb, detection_settings.class_thresholds),
+			vehicle_attributes   = COALESCE($29, detection_settings.vehicle_attributes),
 			updated_at     = now()
 		WHERE camera_id = $1
 		RETURNING camera_id, enabled, object_classes, min_confidence, detect_types,
 		          zone, ignore_zones, line, line_direction, save_snapshots, record_mode,
 		          prebuffer_sec, postbuffer_sec, cooldown_sec,
 		          plate_zone, plate_min_length, plate_max_length, plate_pattern,
-		          plate_min_confidence, plate_source,
+		          plate_min_confidence, plate_source, detect_source,
 		          min_object_area, max_object_area, max_aspect_ratio, static_seconds,
-		          face_min_confidence, face_requires_person, class_thresholds, updated_at`
+		          face_min_confidence, face_requires_person, class_thresholds,
+		          vehicle_attributes, updated_at`
 
 	var zoneJSON, ignoreZonesJSON, lineJSON, plateZoneJSON *string
 	if req.Zone != nil {
@@ -248,15 +257,16 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 		req.PlateMinConfidence,
 		req.MinObjectArea, req.MaxObjectArea, req.MaxAspectRatio, req.StaticSeconds,
 		req.FaceMinConfidence, req.FaceRequiresPerson, classThresholdsJSON, ignoreZonesJSON,
-		req.PlateSource,
+		req.PlateSource, req.DetectSource, req.VehicleAttributes,
 	).Scan(
 		&s.CameraID, &s.Enabled, &s.ObjectClasses, &s.MinConfidence, &s.DetectTypes,
 		&zoneRaw, &ignoreZonesRaw, &lineRaw, &s.LineDirection, &s.SaveSnapshots, &s.RecordMode,
 		&s.PrebufferSec, &s.PostbufferSec, &s.CooldownSec,
 		&plateZoneRaw, &s.PlateMinLength, &s.PlateMaxLength, &s.PlatePattern,
-		&s.PlateMinConfidence, &s.PlateSource,
+		&s.PlateMinConfidence, &s.PlateSource, &s.DetectSource,
 		&s.MinObjectArea, &s.MaxObjectArea, &s.MaxAspectRatio, &s.StaticSeconds,
-		&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw, &s.UpdatedAt,
+		&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw,
+		&s.VehicleAttributes, &s.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("update detection settings: %w", err)

@@ -17,6 +17,8 @@ import type {
   RecordingsPage,
   SipAccountBrief,
   SipCallRecord,
+  SecurityLogItem,
+  SecurityOverview,
   SipGroupBrief,
   StreamInfo,
 } from '../types';
@@ -1000,6 +1002,39 @@ export class ApiClient {
   }
 
   /** Последние события проходов. */
+  /** Состояние охраны: режим, список режимов, камеры под охраной. */
+  async getSecurityOverview(): Promise<SecurityOverview> {
+    const response = await this.http.get('/security/overview');
+    if (response.status !== 200) {
+      throw toApiError(response.status, response.data, new Error('security'));
+    }
+    return response.data as SecurityOverview;
+  }
+
+  /**
+   * Переключение режима охраны.
+   *
+   * Причина необязательна, но попадает в журнал: через месяц по ней видно,
+   * почему охрану сняли именно в этот момент.
+   */
+  async setSecurityMode(mode: string, reason = ''): Promise<SecurityOverview> {
+    const response = await this.http.post('/security/mode', { mode, reason });
+    if (response.status !== 200) {
+      throw toApiError(response.status, response.data, new Error('security'));
+    }
+    return response.data as SecurityOverview;
+  }
+
+  /** Журнал переключений: кто ставил и снимал охрану. */
+  async listSecurityLog(limit = 50): Promise<SecurityLogItem[]> {
+    const response = await this.http.get('/security/log', { params: { limit } });
+    if (response.status !== 200) {
+      throw toApiError(response.status, response.data, new Error('security'));
+    }
+    const data = response.data as { items?: SecurityLogItem[] };
+    return data.items ?? [];
+  }
+
   async listAccessEvents(limit = 30): Promise<AccessEvent[]> {
     const response = await this.http.get('/acs/events', { params: { limit } });
     if (response.status !== 200) {

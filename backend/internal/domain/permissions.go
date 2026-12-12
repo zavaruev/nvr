@@ -58,6 +58,18 @@ const (
 	// Отдельно от просмотра: добавление абонента меняет то, куда будут
 	// звонить панели на объекте, а это действие, а не наблюдение.
 	PermSIPManage = "sip.manage"
+
+	// PermSecurityView — раздел «Охрана»: режим, зоны, журнал.
+	PermSecurityView = "security.view"
+	// PermSecurityControl — включение и снятие с охраны.
+	//
+	// Отдельно от управления структурой: оператор на посту переключает
+	// режим, но не решает, какие камеры входят в периметр.
+	PermSecurityControl = "security.control"
+	// PermSecurityManage — создание и правка режимов (пресетов) и зон.
+	// Только администратор: ошибка в зоне периметра означает, что часть
+	// объекта останется без охраны.
+	PermSecurityManage = "security.manage"
 )
 
 // Роли. role=admin означает полный доступ и не перечисляется в permissions:
@@ -84,6 +96,7 @@ var AllPermissions = []string{
 	PermPlansView, PermPlansManage,
 	PermSwitchesManage, PermSettingsManage, PermLogsView, PermUsersManage,
 	PermSIPView, PermSIPManage,
+	PermSecurityView, PermSecurityControl, PermSecurityManage,
 }
 
 // RolePresets — наборы прав для готовых ролей.
@@ -103,6 +116,9 @@ var RolePresets = map[string][]string{
 	// и справочников не входит.
 	RoleDispatcher: {
 		PermCamerasView, PermArchiveView, PermPlansView, PermACSView, PermACSOpen,
+		// Диспетчер ведёт объект посменно: он включает и снимает охрану,
+		// но структуру зон не меняет.
+		PermSecurityView, PermSecurityControl,
 		// Диспетчер принимает вызовы с панели — ему нужен раздел домофонии
 		// на просмотр. Правка абонентов и групп остаётся администратору:
 		// ошибка в группе вызова отправит звонок не туда.
@@ -113,7 +129,7 @@ var RolePresets = map[string][]string{
 	RoleOperator: {
 		PermCamerasView, PermPTZControl, PermAudioListen, PermAudioTalk,
 		PermArchiveView, PermEventsView, PermACSView, PermPlansView,
-		PermSIPView,
+		PermSIPView, PermSecurityView, PermSecurityControl,
 	},
 	// Наблюдатель: только просмотр, без действий.
 	RoleViewer: {

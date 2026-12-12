@@ -19,6 +19,10 @@ export const EVENT_OPTIONS: { value: string; key: string }[] = [
   { value: 'face', key: 'notificationsPage.events.face' },
   { value: 'line', key: 'notificationsPage.events.line' },
   { value: 'acs', key: 'notificationsPage.events.acs' },
+  // Внешние сигналы — ворота, геркон, датчик протечки из Home Assistant.
+  // Без отдельного пункта правило охраны могло требовать уведомление,
+  // а канал молча выбрасывал его как «тип не выбран».
+  { value: 'external', key: 'notificationsPage.events.external' },
   { value: 'audio', key: 'notificationsPage.events.audio' },
 ]
 

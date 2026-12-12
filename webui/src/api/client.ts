@@ -2501,6 +2501,21 @@ export interface SemanticMatch {
   caption?: string
   /** Имя из справочника: человек или владелец номера. */
   matched_name?: string
+  /**
+   * Описание машины из события о номере: марка, модель, кузов, цвет,
+   * ракурс, год. Приходит только для событий, где считаются атрибуты.
+   */
+  vehicle?: {
+    make?: string
+    model?: string
+    body?: string
+    color?: string
+    orientation?: string
+    year_from?: number
+    year_to?: number
+  }
+  /** Номер, прочитанный детектором или самой камерой. */
+  plate_text?: string
 }
 
 export interface SemanticSearchData {
@@ -3128,6 +3143,9 @@ export type LineDirection = 'both' | 'forward' | 'backward'
  */
 export type PlateSource = 'off' | 'server' | 'camera' | 'both'
 
+/** Из какого потока камеры брать кадры для детекции. */
+export type DetectSource = 'auto' | 'sub' | 'main'
+
 export interface DetectionSettings {
   camera_id: string
   enabled: boolean
@@ -3158,6 +3176,20 @@ export interface DetectionSettings {
    * серверное чтение только дублирует работу, и его выключают.
    */
   plate_source: PlateSource
+  /**
+   * Из какого потока камеры брать кадры для детекции.
+   *
+   * auto — субпоток, а если он отваливается, основной; sub — только
+   * субпоток (дешевле всего); main — только основной (когда на субпотоке
+   * объекты мелкие и их не разобрать).
+   */
+  detect_source: DetectSource
+  // vehicle_attributes — считать ли атрибуты машины для номеров этой
+  // камеры: марка, модель, кузов, цвет, ракурс, направление, год.
+  //
+  // Это ключ «считать»; второй ключ — «принимать» в настройках
+  // распознавания (`PlateRecognitionSettings.vehicle_attributes`).
+  vehicle_attributes?: boolean
 
   // Фильтры точности: отсекают ложные срабатывания детектора.
   // min_object_area — минимальная площадь объекта в долях от площади кадра.
@@ -3574,6 +3606,10 @@ export interface PlateRecognitionSettings {
   region: string
   snapshot_unknown: boolean
   alert_blocked: boolean
+  /** Принимать ли атрибуты машины, которые детектор присылает с номером. */
+  vehicle_attributes: boolean
+  /** Ниже этого порога атрибут отбрасывается; 0 — принимаем всё. */
+  vehicle_min_confidence: number
 }
 
 export interface RecognitionSettings {
@@ -4329,4 +4365,186 @@ export const watchAPI = {
   /** История срабатываний. before — время самой ранней показанной записи. */
   hits: (id: string, params?: { limit?: number; before?: string }) =>
     api.get<{ hits: WatchHit[] }>(`/watch-tasks/${id}/hits`, { params: params ?? {} }),
+}
+
+/** Зона охраны: набор камер и дверей СКУД. */
+export interface SecurityZone {
+  id: string
+  name: string
+  /** Периметр: в режиме «Периметр» охраняются только такие зоны. */
+  perimeter: boolean
+  description: string
+  camera_ids: string[]
+  controller_ids: string[]
+  active: boolean
+  created_at: string
+}
+
+/** Режим охраны: системный (disarmed/perimeter/full) или пресет. */
+export interface SecurityMode {
+  id: string
+  code: string
+  name: string
+  zone_ids: string[]
+  /** Источники событий: detection, acs, external. */
+  sources: string[]
+  /** Уровень реакции: silent | notify | alarm. */
+  level: string
+  system: boolean
+  created_at: string
+}
+
+export interface SecurityState {
+  mode_code: string
+  changed_at: string
+  /** user:<id>, schedule, mqtt, ha. */
+  changed_by: string
+  reason: string
+}
+
+export interface SecurityOverview {
+  state: SecurityState
+  modes: SecurityMode[]
+  zones: SecurityZone[]
+  /** Камеры, которые сейчас под охраной — уже посчитано сервером. */
+  armed_camera_ids: string[]
+}
+
+export interface SecurityLogItem {
+  id: number
+  mode_code: string
+  previous: string
+  changed_by: string
+  // Имя того, кто переключил: в changed_by лежит «user:<uuid>» либо
+  // «schedule» для расписания.
+  changed_by_name?: string
+  reason: string
+  changed_at: string
+}
+
+/**
+ * Охрана: режимы, зоны и журнал.
+ *
+ * Переключение режима (POST /security/mode) отделено от правки структуры:
+ * оператор на посту включает охрану, состав зон задаёт администратор.
+ */
+export const securityAPI = {
+  overview: () => api.get<SecurityOverview>('/security/overview'),
+  setMode: (mode: string, reason = '') =>
+    api.post<SecurityOverview>('/security/mode', { mode, reason }),
+  modes: () => api.get<{ modes: SecurityMode[] }>('/security/modes'),
+  saveMode: (code: string, data: {
+    name: string; zone_ids: string[]; sources: string[]; level: string
+  }) => api.put<SecurityMode>(`/security/modes/${code}`, data),
+  removeMode: (code: string) => api.delete(`/security/modes/${code}`),
+  zones: () => api.get<{ zones: SecurityZone[] }>('/security/zones'),
+  saveZone: (id: string, data: {
+    name: string; perimeter: boolean; description: string
+    camera_ids: string[]; controller_ids: string[]; active: boolean
+  }) => api.put<SecurityZone>(`/security/zones/${id}`, data),
+  removeZone: (id: string) => api.delete(`/security/zones/${id}`),
+  log: (limit = 100) => api.get<{ items: SecurityLogItem[] }>('/security/log', {
+    params: { limit },
+  }),
+}
+
+/** Внешний источник сигналов: ворота, шлейф, Home Assistant. */
+export interface TriggerSource {
+  id: string
+  code: string
+  name: string
+  /** Секрет заведён. Сам секрет приходит только при создании. */
+  has_secret: boolean
+  keys: string[]
+  camera_ids: string[]
+  pre_sec: number
+  post_sec: number
+  active: boolean
+  created_at: string
+  last_at?: string
+  count: number
+  /** Секрет показывается один раз — в ответе на создание. */
+  secret?: string
+}
+
+export interface TriggerEventItem {
+  source: string
+  key: string
+  note: string
+  at: string
+  received_at: string
+  cameras: number
+}
+
+/**
+ * Внешние сигналы: приём по адресу /api/v1/hooks/{source} с подписью.
+ *
+ * Настройка источников — раздел охраны: у сигнала есть камеры и буферы
+ * записи, а значит это правило охраны, а не общая настройка сервера.
+ */
+export const triggersAPI = {
+  list: () => api.get<{ sources: TriggerSource[] }>('/security/triggers'),
+  save: (code: string, data: {
+    code?: string; name: string; secret?: string; keys: string[]
+    camera_ids: string[]; pre_sec: number; post_sec: number; active: boolean
+  }) => api.put<TriggerSource>(`/security/triggers/${code}`, data),
+  remove: (code: string) => api.delete(`/security/triggers/${code}`),
+  events: (limit = 50) =>
+    api.get<{ items: TriggerEventItem[] }>('/security/trigger-events', {
+      params: { limit },
+    }),
+}
+
+/** Правило охраны: условие события → действия. */
+export interface SecurityRule {
+  id: string
+  name: string
+  mode_codes: string[]
+  zone_ids: string[]
+  source: 'detection' | 'acs' | 'external' | string
+  object_classes: string[]
+  match_types: string[]
+  actions: {
+    record?: { mode?: string; camera_ids?: string[]; pre_sec: number; post_sec: number }
+    speak?: {
+      text: string
+      voice?: string
+      // Камеры, на которых говорить. Пусто — камера события.
+      camera_ids?: string[]
+      // Повторы фразы (1–5) и пауза перед первой фразой.
+      repeat?: number
+      delay_sec?: number
+    }
+    notify?: { detail?: string }
+    ptz?: { camera_id: string; preset: string }
+  }
+  cooldown_sec: number
+  active: boolean
+  created_at: string
+}
+
+export const securityRulesAPI = {
+  list: () => api.get<{ rules: SecurityRule[] }>('/security/rules'),
+  save: (id: string, rule: Omit<SecurityRule, 'id' | 'created_at'>) =>
+    api.put<SecurityRule>(`/security/rules/${id}`, rule),
+  remove: (id: string) => api.delete(`/security/rules/${id}`),
+}
+
+export interface SecuritySchedule {
+  id: string
+  mode_code: string
+  weekdays: number[]
+  start_time: string
+  end_time: string
+  except_dates: string[]
+  priority: number
+  active: boolean
+  created_at: string
+}
+
+export const securitySchedulesAPI = {
+  list: () => api.get<{ schedules: SecuritySchedule[] }>('/security/schedules'),
+  save: (id: string, s: Omit<SecuritySchedule, 'id' | 'created_at'>) =>
+    api.put<SecuritySchedule>(`/security/schedules/${id || 'new'}`, s),
+  remove: (id: string) => api.delete(`/security/schedules/${id}`),
 }

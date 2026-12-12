@@ -144,6 +144,15 @@ type RouterConfig struct {
 	// SpeakSvc проговаривает фразы на динамике камеры: ручная озвучка
 	// из интерфейса и охраные сценарии. nil — кнопка не показывается.
 	SpeakSvc *service.SpeakService
+	// SecuritySvc — режимы охраны: зоны, переключение и журнал.
+	// nil допустим: раздел просто не работает, остальная система — работает.
+	SecuritySvc *service.SecurityService
+	// TriggerSvc принимает внешние сигналы: ворота, шлейф, Home Assistant.
+	TriggerSvc *service.TriggerService
+	// SecurityRules — правила охраны: условие → действия.
+	SecurityRules *service.SecurityRuleEngine
+	// SecuritySchedules — расписание переключения режимов по времени.
+	SecuritySchedules *service.SecurityScheduler
 	// HealthSvc собирает показатели здоровья камер OpenIPC (Majestic)
 	HealthSvc *service.CameraHealthService
 	// SettingsSvc меняет настройки камеры через HTTP API вместо SSH
@@ -354,6 +363,13 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	watchH := handlers.NewWatchTaskHandler(cfg.WatchSvc)
 	// Озвучка фраз на динамике камеры: текст → речь → обратный канал.
 	speakH := handlers.NewSpeakHandler(cfg.SpeakSvc)
+	// Охрана: режимы, зоны и журнал переключений.
+	securityH := handlers.NewSecurityHandler(cfg.SecuritySvc)
+	// Внешние сигналы: приём по подписи и настройка источников.
+	triggerH := handlers.NewTriggerHandler(cfg.TriggerSvc)
+	// Правила охраны: что делать при событии в зоне.
+	securityRulesH := handlers.NewSecurityRulesHandler(cfg.SecurityRules)
+	securitySchedulesH := handlers.NewSecuritySchedulesHandler(cfg.SecuritySchedules)
 
 	// Проверка доступа к объектам — одна на все обработчики, которые
 	// показывают камеру, её поток, её записи или контроллер СКУД.
@@ -549,6 +565,10 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		// Публичные
 		r.Get("/health", healthOK)
 		r.Post("/auth/login", authH.Login)
+		// Приём внешних сигналов: у реле и Home Assistant нет учётной
+		// записи на сервере. Вместо неё — подпись тела секретом источника,
+		// поэтому маршрут публичный (проверка внутри обработчика).
+		r.Post("/hooks/{source}", triggerH.Hook)
 		// Вход по коду подключения приложения: код приходит из QR-кода,
 		// который показал администратор. Публичный по той же причине, что
 		// и вход по паролю: токена у клиента ещё нет.
@@ -1073,6 +1093,43 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			r.Get("/watch-tasks/{id}/hits", watchH.Hits)
 			r.Patch("/watch-tasks/{id}", watchH.Update)
 			r.Delete("/watch-tasks/{id}", watchH.Delete)
+
+			// Охрана: режимы, зоны и журнал переключений.
+			//
+			// Режим — состояние объекта, а не настройка камеры, поэтому
+			// отдельный раздел: переключать его может оператор на посту,
+			// а править зоны — только администратор (права в rights.go).
+			r.Get("/security/overview", securityH.Overview)
+			r.Post("/security/mode", securityH.SetMode)
+			r.Get("/security/modes", securityH.Modes)
+			r.Put("/security/modes/{code}", securityH.SaveMode)
+			r.Delete("/security/modes/{code}", securityH.DeleteMode)
+			r.Get("/security/zones", securityH.Zones)
+			r.Put("/security/zones/{id}", securityH.SaveZone)
+			r.Delete("/security/zones/{id}", securityH.DeleteZone)
+			r.Get("/security/log", securityH.Log)
+
+			// Внешние сигналы: источники и журнал принятых сигналов.
+			// Приём — публичный /hooks/{source}, здесь только настройка.
+			r.Get("/security/triggers", triggerH.Sources)
+			r.Put("/security/triggers/{code}", triggerH.SaveSource)
+			r.Delete("/security/triggers/{code}", triggerH.DeleteSource)
+			r.Get("/security/trigger-events", triggerH.Events)
+
+			// Правила охраны: условие события → действия (запись, озвучка,
+			// уведомление, пресет PTZ).
+			r.Get("/security/rules", securityRulesH.List)
+			r.Put("/security/rules/{id}", securityRulesH.Save)
+			r.Delete("/security/rules/{id}", securityRulesH.Delete)
+
+			r.Get("/security/schedules", securitySchedulesH.List)
+			r.Put("/security/schedules/{id}", securitySchedulesH.Save)
+			r.Delete("/security/schedules/{id}", securitySchedulesH.Delete)
+
+			// Сигнал от системы с учётной записью (Home Assistant и
+			// подобные): тот же путь, что у публичного /hooks, но без
+			// секрета в конфигурации чужой системы.
+			r.Post("/security/signals/{source}", triggerH.Signal)
 
 			// СКУД
 			r.Get("/acs/controllers", acsH.ListControllers)

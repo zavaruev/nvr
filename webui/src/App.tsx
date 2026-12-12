@@ -10,6 +10,7 @@ import CameraDetailPage from './pages/CameraDetailPage'
 import ScannerPage from './pages/ScannerPage'
 import EventsPage from './pages/EventsPage'
 import WatchTasksPage from './pages/WatchTasksPage'
+import SecurityPage from './pages/SecurityPage'
 import DetectionStatsPage from './pages/DetectionStatsPage'
 import AudioEventsPage from './pages/AudioEventsPage'
 import RecordingsPage from './pages/RecordingsPage'
@@ -137,6 +138,17 @@ export default function App() {
                   element={
                     <RequirePermission perm="events.view">
                       <WatchTasksPage />
+                    </RequirePermission>
+                  }
+                />
+                {/* Охрана: режим объекта, зоны и журнал переключений.
+                    Стоит рядом с задачами наблюдения: и то, и другое —
+                    про реакции на события, только адресат разный. */}
+                <Route
+                  path="/security"
+                  element={
+                    <RequirePermission perm="security.view">
+                      <SecurityPage />
                     </RequirePermission>
                   }
                 />
