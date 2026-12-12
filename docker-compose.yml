@@ -381,6 +381,10 @@ services:
       TURN_CERTS_DIR: "/turn/certs"
       UPDATE_REPO_URL: "${UPDATE_REPO_URL:-}"
       UPDATE_BRANCH: "${UPDATE_BRANCH:-main}"
+      # Внешний синтез речи (профиль tts, сервис silero-tts ниже). Пусто —
+      # синтез прежним путём, в детекторе. Бэкенд в host-сети, поэтому
+      # адрес — петля хоста, а не имя сервиса в docker-сети.
+      SILERO_TTS_URL: "${SILERO_TTS_URL:-}"
       # Обнаружение сервера в локальной сети (mDNS). Включено по
       # умолчанию: клиент находит сервер сам, без набора адреса.
       # Выключают там, где multicast закрыт правилами сети, — тогда
@@ -929,6 +933,35 @@ services:
       timeout: 5s
       retries: 3
       start_period: 60s
+  # Внешний синтез речи (silero-tts): русский Silero v5_6, английский
+  # Silero v3_en и Piper-голоса для корейского/китайского. Отдельный
+  # профиль: образ тяжёлый (CUDA), а нужен только там, где озвучка
+  # камер и голосовые ответы бота важнее встроенного в детектор
+  # v4_ru. Включается явно, затем в .env ставится адрес петли хоста:
+  #   docker compose --profile tts up -d silero-tts
+  #   SILERO_TTS_URL=http://127.0.0.1:5053
+  # Модели запечены в образ; том silero_models переживает пересборку
+  # и хранит копии, обновлённые при старте (см. silero-tts/README.md).
+  silero-tts:
+    profiles: ["tts"]
+    build:
+      context: ./silero-tts
+      dockerfile: Dockerfile
+      args:
+        BASE_IMAGE: "${TTS_BASE_IMAGE:-nvidia/cuda:12.6.2-cudnn-runtime-ubuntu22.04}"
+        TORCH_INDEX_URL: "${TTS_TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu126}"
+    restart: unless-stopped
+    logging: *default-logging
+    # Только петля хоста: бэкенд работает в host-сети и ходит сюда по
+    # 127.0.0.1:5053; наружу порт не публикуем — синтезу доступ не нужен.
+    ports:
+      - "127.0.0.1:5053:8000"
+    environment:
+      # Проверка обновлений моделей при старте; 0 — только запечённые.
+      SILERO_AUTOUPDATE: "${SILERO_AUTOUPDATE:-1}"
+    volumes:
+      - silero_models:/models
+
   # Языковая модель для разбора запросов к архиву. Отдельный профиль:
   # на сервере без видеокарты она не обязательна, а на слабом процессоре
   # отнимала бы ядра у детекции. Включается явно:
@@ -1007,6 +1040,9 @@ volumes:
   asr_cache:
   # Голоса синтеза речи (Silero): качаются один раз.
   tts_cache:
+  # Модели внешнего синтеза речи: запечённые в образ плюс обновления
+  # при старте, скачанные один раз и переживающие пересборку.
+  silero_models:
   # Модели языкового разбора запросов (Ollama): скачиваются один раз.
   ollama_models:
   # Локальные снимки и записи (при backend: local в настройках сервера)

@@ -2262,6 +2262,8 @@ export interface TTSVoice {
   label: string
   /** male | female — подсказка для выбора тона охранных фраз. */
   gender: string
+  /** Язык голоса (ru/en/ko/zh), если сервер его объявляет. */
+  lang?: string
 }
 
 /**

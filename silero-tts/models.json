@@ -1,0 +1,52 @@
+{
+  "models": [
+    {
+      "name": "ru",
+      "kind": "silero",
+      "file": "v5_6_ru.pt",
+      "url": "https://models.silero.ai/models/tts/ru/v5_6_ru.pt",
+      "sha256": "04cc9b1d08ce38bcaa9d02c488d80d3e6806d17f7eaa7c95982f36a3cbf50b2e",
+      "size": 147664410,
+      "last_modified": "Thu, 15 Oct 2026 14:24:25 GMT"
+    },
+    {
+      "name": "en",
+      "kind": "silero",
+      "file": "v3_en.pt",
+      "url": "https://models.silero.ai/models/tts/en/v3_en.pt",
+      "sha256": "02b71034d9f13bc4001195017bac9db1c6bb6115e03fea52983e8abcff13b665",
+      "size": 57194546,
+      "last_modified": "Thu, 15 Jan 2026 08:05:17 GMT"
+    },
+    {
+      "name": "ko",
+      "kind": "hf",
+      "repo": "rhasspy/piper-voices",
+      "files": [
+        {
+          "path": "ko/ko_KR/kss/medium/ko_KR-kss-medium.onnx",
+          "sha256": "4c734a734ae97d708ef94f147ad920d92b625a8a195b2c045ab3064c29ee0281"
+        },
+        {
+          "path": "ko/ko_KR/kss/medium/ko_KR-kss-medium.onnx.json",
+          "sha256": "e48e17b31111ab49e1f2f22cd93954fb0cfdd22a5df338673ef776fd4d4d6508"
+        }
+      ]
+    },
+    {
+      "name": "zh",
+      "kind": "hf",
+      "repo": "rhasspy/piper-voices",
+      "files": [
+        {
+          "path": "zh/zh_CN/huayan/medium/zh_CN-huayan-medium.onnx",
+          "sha256": "9929917bf8cabb26fd528ea44d3a6699c11e87317a14765312420be230be0f3d"
+        },
+        {
+          "path": "zh/zh_CN/huayan/medium/zh_CN-huayan-medium.onnx.json",
+          "sha256": "d521dc45504a8ccc99e325822b35946dd701840bfb07e3dbb31a40929ed6a82b"
+        }
+      ]
+    }
+  ]
+}

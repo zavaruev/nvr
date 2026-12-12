@@ -82,6 +82,36 @@ except ValueError as e:
 audio, duration = recognizer.synthesize("")
 check("пустой текст — пустой звук", audio == b"" and duration == 0.0)
 
+
+print("== пустой результат модели ==")
+
+
+class _EmptyTensor:
+    """Ответ модели без звука: та же цепочка detach/cpu/numpy."""
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return np.zeros(0, dtype=np.float32)
+
+
+class _EmptyModel:
+    def apply_tts(self, text, speaker, sample_rate):
+        return _EmptyTensor()
+
+
+recognizer._model = _EmptyModel()
+try:
+    recognizer.synthesize("This area is guarded, please leave")
+    check("пустой звук модели — ошибка, а не пустой успех", False)
+except ValueError as e:
+    check("пустой звук модели — ошибка, а не пустой успех",
+          "пустой звук" in str(e), str(e))
+
 print()
 if failures:
     print(f"провалено: {len(failures)}")
