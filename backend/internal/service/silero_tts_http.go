@@ -42,13 +42,16 @@ func NewHTTPTTS(baseURL string) *HTTPTTS {
 	}
 }
 
-// WithFormat задаёт response_format внешнего сервиса и возвращает
-// тот же синтезатор для цепочки вызовов при создании.
+// WithFormat задаёт response_format внешнего сервиса. Возвращает
+// КОПИЮ: исходный синтезатор остаётся с прежним форматом. Иначе
+// tgSpeaker (ogg для Telegram) и speakSynth (wav для камер) делили
+// бы один указатель, и второй запрос молча уезжал бы в ogg.
 func (t *HTTPTTS) WithFormat(format string) *HTTPTTS {
+	cp := *t
 	if strings.TrimSpace(format) != "" {
-		t.format = strings.TrimSpace(format)
+		cp.format = strings.TrimSpace(format)
 	}
-	return t
+	return &cp
 }
 
 type httpTTSRequest struct {
@@ -64,9 +67,8 @@ func (t *HTTPTTS) Speak(ctx context.Context, text, voice string) ([]byte, error)
 	if t == nil || t.baseURL == "" {
 		return nil, fmt.Errorf("синтез речи не настроен: не задан адрес silero-tts")
 	}
-	if strings.TrimSpace(voice) == "" {
-		voice = DefaultTTSVoice
-	}
+	// Пустой голос не подменяем русским дефолтом: синтезатор сам
+	// выберет голос языка текста (en/ko/zh с aidar получили бы 400).
 	format := t.format
 	if format == "" {
 		format = "wav"

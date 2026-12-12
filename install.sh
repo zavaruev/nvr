@@ -47,6 +47,11 @@ ENABLE_AUDIO="${NVR_DETECT_AUDIO:-1}"
 # Внешний доступ: TLS-прокси (nginx с сертификатом) и MinIO.
 ENABLE_TLS="${NVR_ENABLE_TLS:-0}"
 ENABLE_MINIO="${NVR_ENABLE_MINIO:-0}"
+# Внешний синтез речи (профиль tts): на обновлении сохраняется из
+# прежнего COMPOSE_PROFILES как остальные профили, иначе следующий
+# прогон установщика молча выключил бы сервис, на который указывает
+# SILERO_TTS_URL в .env.
+ENABLE_TTS="${NVR_ENABLE_TTS:-0}"
 # Показ решений без изменений в системе: делает мастер установки перед тем,
 # как что-либо менять, и этим же проверяется установка на новой машине.
 DRY_RUN="${NVR_DRY_RUN:-0}"
@@ -119,6 +124,7 @@ SIP_EXPLICIT=0
 DETECTION_EXPLICIT=0
 MINIO_EXPLICIT=0
 TLS_EXPLICIT=0
+TTS_EXPLICIT=0
 
 # Файл ответов читаем до разбора параметров — тогда ключ командной строки
 # перекрывает ответ мастера. Так одну и ту же установку можно повторить
@@ -161,6 +167,7 @@ while [ $# -gt 0 ]; do
         --no-audio) ENABLE_AUDIO=0; shift ;;
         --minio) ENABLE_MINIO=1; MINIO_EXPLICIT=1; shift ;;
         --tls) ENABLE_TLS=1; TLS_EXPLICIT=1; shift ;;
+        --tts) ENABLE_TTS=1; TTS_EXPLICIT=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --bundle) BUNDLE_DIR="$2"; shift 2 ;;
         --bundle=*) BUNDLE_DIR="${1#--bundle=}"; shift ;;
@@ -261,6 +268,7 @@ if [ -n "$ANSWERS_FILE" ]; then
     if grep -qE '^NVR_ENABLE_DETECTION=|^NVR_DETECT_MODE=' "$ANSWERS_FILE"; then DETECTION_EXPLICIT=1; fi
     if grep -q '^NVR_ENABLE_MINIO=' "$ANSWERS_FILE"; then MINIO_EXPLICIT=1; fi
     if grep -q '^NVR_ENABLE_TLS=' "$ANSWERS_FILE"; then TLS_EXPLICIT=1; fi
+    if grep -q '^NVR_ENABLE_TTS=' "$ANSWERS_FILE"; then TTS_EXPLICIT=1; fi
 fi
 
 EXISTING_PROFILES=""
@@ -276,6 +284,7 @@ if [ -n "$EXISTING_PROFILES" ]; then
             sip) if [ "$SIP_EXPLICIT" -eq 0 ]; then ENABLE_SIP=1; fi ;;
             minio) if [ "$MINIO_EXPLICIT" -eq 0 ]; then ENABLE_MINIO=1; fi ;;
             tls) if [ "$TLS_EXPLICIT" -eq 0 ]; then ENABLE_TLS=1; fi ;;
+            tts) if [ "$TTS_EXPLICIT" -eq 0 ]; then ENABLE_TTS=1; fi ;;
         esac
     done
     # Прежнее состояние переносим и в решения: выключенная детекция не должна
@@ -971,6 +980,7 @@ fi
 # пишется COMPOSE_PROFILES — один раз и целиком.
 if [ "$ENABLE_MINIO" -eq 1 ]; then add_profile minio; fi
 if [ "$ENABLE_TLS" -eq 1 ]; then add_profile tls; fi
+if [ "$ENABLE_TTS" -eq 1 ]; then add_profile tts; fi
 
 if [ -n "$PROFILE_LIST" ]; then
     echo "Профили compose: $PROFILE_LIST"

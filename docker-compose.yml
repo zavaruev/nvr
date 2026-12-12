@@ -941,7 +941,7 @@ services:
   #   docker compose --profile tts up -d silero-tts
   #   SILERO_TTS_URL=http://127.0.0.1:5053
   # Модели запечены в образ; том silero_models переживает пересборку
-  # и хранит копии, обновлённые при старте (см. silero-tts/README.md).
+  # и хранит копии, обновлённые при старте (см. docs/SILERO-TTS.md).
   silero-tts:
     profiles: ["tts"]
     build:

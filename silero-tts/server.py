@@ -5,8 +5,8 @@
 детектор Silero v4_ru не умеет ударения/ё и перевод цифр словами, а на
 тексте не русскими буквами молча отдавал пустой звук — вызывающий
 видел «успех» и ничего не произносил. Здесь каждая ошибка — громкий
-HTTP-ответ: неизвестный голос — 400 со списком своихблоки, пустой
-результат модели — 500, а не пустой файл.
+HTTP-ответ: неизвестный голос — 400 со списком доступных для языка,
+пустой результат модели — 500, а не пустой файл.
 
 Язык определяется по письменности текста, а не по голосу: кириллица —
 русская Silero v5_6 (ударения, ё, омографы, цифры словами до синтеза),
@@ -21,6 +21,7 @@ updater раскладывает запечённые копии и провер
 import io
 import logging
 import os
+import random
 import re
 import subprocess
 import tempfile
@@ -41,6 +42,9 @@ PORT = int(os.getenv("PORT", "8000"))
 MANIFEST = os.getenv("SILERO_MANIFEST", "/opt/models/manifest.json")
 BAKED_DIR = os.getenv("SILERO_BAKED_DIR", "/opt/models")
 VOLUME_DIR = os.getenv("SILERO_MODELS_DIR", "/models")
+# 600 символов — прежний лимит детекторного синтеза: бот длиннее
+# отвечал текстом, камеры ограничены 300 символами в бэкенде. Длиннее
+# синтез только дольше держит очередь, а голосом это уже не слушают.
 MAX_CHARS = int(os.getenv("SILERO_MAX_CHARS", "600"))
 SAMPLE_RATE = 48000
 
@@ -50,11 +54,13 @@ SAMPLE_RATE = 48000
 DEFAULT_SPEAKERS = {"ru": os.getenv("SILERO_VOICE", "aidar"),
                     "en": "en_1", "ko": "ko_kss", "zh": "zh_huayan"}
 FALLBACK_SPEAKERS = {
-    "ru": ["aidar", "baya", "kseniya", "xenia", "eugene"],
-    "en": ["en_0", "en_1"],
+    "ru": ["aidar", "baya", "kseniya", "xenia", "eugene", "random"],
+    "en": ["en_0", "en_1", "random"],
     "ko": ["ko_kss"],
     "zh": ["zh_huayan"],
 }
+# Файлы Silero-моделей по языкам в томе.
+SILERO_FILES = {"ru": "v5_6_ru.pt", "en": "v3_en.pt"}
 # Имена файлов голосов Piper в томе: модель и её конфиг.
 PIPER_FILES = {
     "ko_kss": ("ko", "ko_KR-kss-medium.onnx"),
@@ -66,9 +72,14 @@ logging.basicConfig(level=logging.INFO,
 log = logging.getLogger("silero")
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+# 4 потока: синтез не должен отнимать все ядра у детектора и
+# публикатора кадров на общем хосте; интонации от числа потоков нет.
 torch.set_num_threads(4)
 
 _lock = threading.Lock()          # один синтез за раз: модели не потокобезопасны при записи
+# Допуск к синтезу ограничен: иначе отключившийся вызывающий всё равно
+# проезжает в очередь и держит живые запросы позади себя до 60 с.
+_admission = threading.BoundedSemaphore(8)
 _load_locks = {}
 _models = {}                      # lang -> загруженная модель (silero) или PiperVoice
 _speakers = {}                    # lang -> актуальный список спикеров загруженной модели
@@ -93,9 +104,13 @@ def _load_silero(lang: str, filename: str):
         importer = torch.package.PackageImporter(path)
         model = importer.load_pickle("tts_models", "model")
         model.to(device)
+        # random не выкидываем: модель его понимает (случайный спикер
+        # этого языка), а настройки бота его предлагают — выкинутый
+        # random превращал голосовые ответы в текст после переключения
+        # провайдера.
         speakers = [s for s in (getattr(model, "speakers", None)
                                 or FALLBACK_SPEAKERS[lang])
-                    if s and s != "random"]
+                    if s]
         _speakers[lang] = speakers or FALLBACK_SPEAKERS[lang]
         _models[lang] = model
         return model
@@ -188,8 +203,30 @@ def _piper_pcm(voice, text: str) -> tuple[np.ndarray, int]:
 
 def synthesize(text: str, voice: str) -> tuple[np.ndarray, int, str]:
     """(PCM float, частота, язык). Бросает HTTPException с причиной."""
-    lang = detect_lang(text)
+    # Сначала чистка: имена HTML-тегов — латиница, и короткий корейский
+    # текст в <strong>...</strong> без чистки детектился как английский.
+    clean = strip_markup(text)
+    if not clean:
+        raise HTTPException(status_code=400, detail="input is empty after cleanup")
+    if len(clean) > MAX_CHARS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"текст длиннее {MAX_CHARS} символов: {len(clean)}")
+
+    lang = detect_lang(clean)
+    # Silero-модель грузим ДО проверки голоса: полный список спикеров
+    # (en_0…en_117) знает только она; fallback из двух голосов отклонял
+    # валидных спикеров до первой загрузки.
+    if lang in SILERO_FILES:
+        _load_silero(lang, SILERO_FILES[lang])
     speaker = (voice or "").strip() or DEFAULT_SPEAKERS[lang]
+    # random: Silero v5/v3 спикера random в списке не держат (v4 держал),
+    # а настройки бота его предлагают — разрешаем здесь случайным
+    # выбором из голосов языка, иначе смена провайдера ломала бы выбор.
+    if speaker == "random":
+        pool = [s for s in speakers_of(lang) if s != "random"]
+        if pool:
+            speaker = random.choice(pool)
     known_here = speakers_of(lang)
     if speaker not in known_here:
         others = [l for l in FALLBACK_SPEAKERS
@@ -200,21 +237,10 @@ def synthesize(text: str, voice: str) -> tuple[np.ndarray, int, str]:
             detail=f"voice '{speaker}' не подходит языку {lang}{hint}; "
                    f"available for {lang}: {', '.join(known_here)}")
 
-    clean = strip_markup(text)
-    if not clean:
-        raise HTTPException(status_code=400, detail="input is empty after cleanup")
-    if len(clean) > MAX_CHARS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"текст длиннее {MAX_CHARS} символов: {len(clean)}")
-
     with _lock:
-        if lang == "ru":
+        if lang in SILERO_FILES:
             samples, rate = _silero_pcm(
-                _load_silero("ru", "v5_6_ru.pt"), clean, speaker, lang)
-        elif lang == "en":
-            samples, rate = _silero_pcm(
-                _load_silero("en", "v3_en.pt"), clean, speaker, lang)
+                _load_silero(lang, SILERO_FILES[lang]), clean, speaker, lang)
         else:
             samples, rate = _piper_pcm(_load_piper(speaker), clean)
 
@@ -290,6 +316,13 @@ def speech(req: SpeechReq):
     if not text:
         raise HTTPException(status_code=400, detail="input is empty")
 
+    # Допуск ограничен: очередь синтеза не резиновая, вызывающий с
+    # таймаутом на своей стороне не должен оставлять работу позади
+    # живых фраз. Полная очередь — честный 503, а не зависание.
+    if not _admission.acquire(blocking=False):
+        raise HTTPException(
+            status_code=503,
+            detail="очередь синтеза переполнена, попробуйте позже")
     t0 = time.time()
     try:
         samples, rate, lang = synthesize(text, req.voice)
@@ -298,6 +331,8 @@ def speech(req: SpeechReq):
     except Exception as e:
         log.exception("синтез не удался")
         raise HTTPException(status_code=500, detail=str(e)[:300])
+    finally:
+        _admission.release()
 
     wav = _to_wav(samples, rate)
     dur = len(samples) / rate if rate else 0.0

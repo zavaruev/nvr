@@ -70,6 +70,10 @@ type SpeechSynthesizer interface {
 type speakItem struct {
 	text  string
 	voice string
+	// audio — уже синтезированный файл речи, если его подготовили до
+	// очереди (ручная озвучка): play не синтезирует повторно. Пусто —
+	// синтезировать в момент проигрывания (сценарии Enqueue).
+	audio []byte
 	// done закрывается после попытки проигрывания (успешной или нет).
 	// Нужен только тестам и диагностике: HTTP-запрос его не ждёт.
 	done chan error
@@ -169,11 +173,12 @@ type SpeakResult struct {
 	Queued int
 }
 
-// Speak ставит фразу в очередь на динамик камеры и сразу возвращает ответ.
+// Speak синтезирует фразу, ставит её в очередь и возвращает ответ.
 //
-// Ошибки синтеза и проигрывания попадают в лог: HTTP-ответ уже ушёл, и
-// сообщить о них оператору нечем. Для ручной озвучки проверяем то, что
-// можно проверить заранее, — наличие динамика.
+// Ручная озвучка синтезирует ДО ответа: ошибка синтеза (голос не того
+// языка, сервис недоступен) возвращается оператору и показывается в
+// интерфейсе, а не только пишется в лог уже после 202. Проигрывание
+// по-прежнему асинхронно — его длительности HTTP-запрос не ждёт.
 func (s *SpeakService) Speak(ctx context.Context, cameraID uuid.UUID, text, voice string) (SpeakResult, error) {
 	if !s.Available() {
 		return SpeakResult{}, fmt.Errorf("озвучка недоступна: синтез речи не настроен")
@@ -190,7 +195,12 @@ func (s *SpeakService) Speak(ctx context.Context, cameraID uuid.UUID, text, voic
 		return SpeakResult{}, ErrNoSpeaker
 	}
 
-	item := speakItem{text: text, voice: voice, done: make(chan error, 1)}
+	audio, err := s.fetchAudio(ctx, text, voice)
+	if err != nil {
+		return SpeakResult{}, err
+	}
+
+	item := speakItem{text: text, voice: voice, audio: audio, done: make(chan error, 1)}
 
 	s.mu.Lock()
 	q, ok := s.queues[cameraID]
@@ -395,7 +405,7 @@ func (s *SpeakService) drain(cameraID uuid.UUID, q *speakQueue) {
 		q.items = q.items[1:]
 		s.mu.Unlock()
 
-		err := s.play(q.ctx, cameraID, item.text, item.voice)
+		err := s.play(q.ctx, cameraID, item.text, item.voice, item.audio)
 		select {
 		case item.done <- err:
 		default:
@@ -416,14 +426,15 @@ func (s *SpeakService) drain(cameraID uuid.UUID, q *speakQueue) {
 	}
 }
 
-// play синтезирует фразу и проигрывает её на динамике камеры.
-func (s *SpeakService) play(ctx context.Context, cameraID uuid.UUID, text, voice string) error {
-	// Пустой голос — голос по умолчанию. Правило может не указывать его,
-	// а синтезатор пустую строку не понимает: получили бы отказ синтеза
-	// вместо фразы, и оператор искал бы причину в камере.
-	if strings.TrimSpace(voice) == "" {
-		voice = DefaultTTSVoice
-	}
+// play проигрывает фразу на динамике камеры.
+//
+// audio — уже синтезированный файл (ручная озвучка из Speak), пустой —
+// синтезировать здесь (сценарии Enqueue).
+func (s *SpeakService) play(ctx context.Context, cameraID uuid.UUID, text, voice string, audio []byte) error {
+	// Пустой голос не подменяем русским дефолтом: синтезатор сам
+	// выбирает голос языка текста (у детектора это aidar из его env,
+	// у внешнего сервиса — дефолт языка). Подмена здесь превращала
+	// английскую фразу с «голосом по умолчанию» в чужой голос и отказ.
 	// Не перебиваем оператора: если он сейчас говорит через двустороннюю
 	// связь, ждём. Его слова важнее автоматической фразы, и камера всё
 	// равно не примет два потока одновременно.
@@ -460,12 +471,15 @@ func (s *SpeakService) play(ctx context.Context, cameraID uuid.UUID, text, voice
 	// пускает следующую фразу.
 	defer session.Close()
 
-	audio, err := s.synthesize(ctx, text, voice, session.Mulaw())
+	if len(audio) == 0 {
+		audio, err = s.fetchAudio(ctx, text, voice)
+		if err != nil {
+			return err
+		}
+	}
+	audio, err = transcodeG711(ctx, audio, session.Mulaw())
 	if err != nil {
 		return err
-	}
-	if len(audio) == 0 {
-		return fmt.Errorf("синтез вернул пустой звук")
 	}
 
 	if err := streamG711(ctx, session, audio); err != nil {
@@ -481,12 +495,41 @@ func (s *SpeakService) play(ctx context.Context, cameraID uuid.UUID, text, voice
 	return nil
 }
 
-// synthesize получает аудиофайл от синтезатора и приводит его к G.711 —
-// в таком виде звук принимает обратный канал камеры.
-func (s *SpeakService) synthesize(ctx context.Context, text, voice string, mulaw bool) ([]byte, error) {
-	ogg, err := s.tts.Speak(ctx, text, voice)
+// fetchAudio синтезирует фразу выбранным синтезатором и возвращает
+// аудиофайл как есть (контейнер у реализаций разный: OGG у детектора,
+// WAV/OGG у внешнего silero — разбирает transcodeG711).
+func (s *SpeakService) fetchAudio(ctx context.Context, text, voice string) ([]byte, error) {
+	raw, err := s.tts.Speak(ctx, text, voice)
 	if err != nil {
 		return nil, fmt.Errorf("синтез речи: %w", err)
+	}
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("синтез вернул пустой звук")
+	}
+	return raw, nil
+}
+
+// sniffAudioFormat определяет контейнер аудио по сигнатуре заголовка.
+// Вход ffmpeg ограничивается этими двумя форматами явно: синтезатор
+// задаётся конфигурацией установки, и его ответ не должен расширять
+// поверхность разбора своим произвольным содержимым.
+func sniffAudioFormat(b []byte) (string, error) {
+	switch {
+	case len(b) >= 4 && string(b[:4]) == "RIFF":
+		return "wav", nil
+	case len(b) >= 4 && string(b[:4]) == "OggS":
+		return "ogg", nil
+	default:
+		return "", fmt.Errorf("синтезатор вернул звук в неподдерживаемом формате (%d байт)", len(b))
+	}
+}
+
+// transcodeG711 приводит аудиофайл от синтезатора к G.711 —
+// в таком виде звук принимает обратный канал камеры.
+func transcodeG711(ctx context.Context, raw []byte, mulaw bool) ([]byte, error) {
+	inFormat, err := sniffAudioFormat(raw)
+	if err != nil {
+		return nil, err
 	}
 
 	// Формат выбирается по камере: G.711 бывает двух законов, и камера
@@ -498,17 +541,17 @@ func (s *SpeakService) synthesize(ctx context.Context, text, voice string, mulaw
 	}
 
 	// Ресемплинг 48 → 8 кГц делает ffmpeg: он уже есть в образе, а
-	// фильтр вручную — лишний источник ошибок в звуке. Формат входа не
-	// задаём: детектор отдаёт OGG, внешний silero — WAV/OGG, и проба по
-	// заголовку надёжнее, чем обещание пары «синтезатор + вызывающий».
+	// фильтр вручную — лишний источник ошибок в звуке. Входной формат
+	// задаём явно по сигнатуре: детектор отдаёт OGG, внешний silero —
+	// WAV/OGG, остальное не разбираем вовсе.
 	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-v", "error",
-		"-i", "pipe:0",
+		"-f", inFormat, "-i", "pipe:0",
 		"-ar", strconv.Itoa(talkSampleRate), "-ac", "1",
 		"-f", format,
 		"pipe:1",
 	)
-	cmd.Stdin = bytes.NewReader(ogg)
+	cmd.Stdin = bytes.NewReader(raw)
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
@@ -627,11 +670,36 @@ var TTSVoices = []TTSVoice{
 	{Value: "baya", Label: "Бая", Gender: "female", Lang: "ru"},
 	{Value: "kseniya", Label: "Ксения", Gender: "female", Lang: "ru"},
 	{Value: "xenia", Label: "Ксения (второй)", Gender: "female", Lang: "ru"},
+	// random — случайный голос модели того языка, на котором написан
+	// текст: Silero его поддерживает, детекторный путь тоже.
+	{Value: "random", Label: "Случайный"},
 	{Value: "en_0", Label: "en_0 (EN)", Lang: "en"},
 	{Value: "en_1", Label: "en_1 (EN)", Lang: "en"},
 	{Value: "ko_kss", Label: "KSS (KO)", Lang: "ko"},
 	{Value: "zh_huayan", Label: "Huayan (ZH)", Gender: "female", Lang: "zh"},
 }
 
-// DefaultTTSVoice — голос, если пользователь не выбрал.
+// DefaultTTSVoice — голос, если пользователь не выбрал. Остался как
+// справка о дефолте детектора: сервисы озвучки пустой голос больше не
+// подменяют им — синтезатор выбирает дефолт языка сам.
 const DefaultTTSVoice = "aidar"
+
+// Voices возвращает голоса, доступные ТЕКУЩЕМУ синтезатору.
+//
+// Внешний silero-tts знает все языки каталога. Детектор — только
+// русскую Silero: отдавать его панели английские голоса означало бы
+// предлагать оператору заведомо падающий выбор.
+func (s *SpeakService) Voices() []TTSVoice {
+	if s != nil {
+		if _, external := s.tts.(*HTTPTTS); external {
+			return TTSVoices
+		}
+	}
+	out := make([]TTSVoice, 0, len(TTSVoices))
+	for _, v := range TTSVoices {
+		if v.Lang == "ru" || v.Value == "random" {
+			out = append(out, v)
+		}
+	}
+	return out
+}

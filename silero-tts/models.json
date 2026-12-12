@@ -22,6 +22,7 @@
       "name": "ko",
       "kind": "hf",
       "repo": "rhasspy/piper-voices",
+      "commit": "5e5cbfd83ff2692b1220d72e3effc4a4a62c6dd7",
       "files": [
         {
           "path": "ko/ko_KR/kss/medium/ko_KR-kss-medium.onnx",
@@ -37,6 +38,7 @@
       "name": "zh",
       "kind": "hf",
       "repo": "rhasspy/piper-voices",
+      "commit": "5e5cbfd83ff2692b1220d72e3effc4a4a62c6dd7",
       "files": [
         {
           "path": "zh/zh_CN/huayan/medium/zh_CN-huayan-medium.onnx",

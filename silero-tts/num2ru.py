@@ -66,6 +66,21 @@ _GENT_PREPS = {
 # Минус тоже допускаем: «до -1°» — это тот же родительный падеж, что «до 1°».
 _PREP_RE = re.compile(r"\b([А-Яа-яЁё]+)\s+-?\d")
 
+
+def _gent_prep_before(text: str, pos: int) -> bool:
+    """Есть ли перед числом (позиция pos) gent-предлог в ТОМ Ж клауза.
+
+    Раньше поиск шёл по окну в 30 символов с начала: «До 5 окон, 1 лампа»
+    — второе число наследовало «до» от первого клауза и уходило в
+    родительный падеж («одной лампы» вместо «одна лампа»). Поэтому
+    смотрим только хвост после последнего разделителя клауза и только
+    последнее слово в нём.
+    """
+    window = text[max(0, pos - 40):pos]
+    tail = re.split(r"[.,;:!?—\n]", window)[-1]
+    m = re.search(r"\b([А-Яа-яЁё]+)\s*-?$", tail.rstrip())
+    return bool(m and m.group(1).lower() in _GENT_PREPS)
+
 # Символы, которые движок TTS молча ВЫБРАСЫВАЕТ. Замер 22.11.2026 на silero
 # v5_6_ru: «сорок%.» звучит ровно как «сорок.» (2.01 с оба), а
 # «сорок процентов.» — 2.69 с; «ноль°» = «ноль» (1.09 с оба). Все три
@@ -190,8 +205,7 @@ def _symbols_to_nouns(text: str) -> tuple[str, list[tuple[str, str]]]:
         before = text[:m.start()]
         forms = _SYMBOL_FORMS[m.group(0).lower()]
         num = _NUM_BEFORE_SYM_RE.search(before)
-        prep = _PREP_RE.search(before)
-        gent = bool(prep and prep.group(1).lower() in _GENT_PREPS)
+        gent = _gent_prep_before(text, m.start())
         if num:
             word = _noun_form(float(num.group(2).replace(",", ".")), forms, gent)
         else:
@@ -341,6 +355,60 @@ def _frac_to_words(fp: str) -> str:
     return " ".join(words) + " " + denom
 
 
+# Порядковые с суффиксом: «1-й этаж», «2-я камера», «3-е окно». Без
+# этого прохода общий конвертер даёт «один-й этаж»: регулярка числа
+# заканчивается на цифре, а суффикс остаётся при кардинальном слове.
+_ORDINAL_RE = re.compile(
+    r"(?<![\d\x00])(\d{1,3})\s*-\s*(ый|ая|ое|й|я|е)(?![А-Яа-яЁё])")
+
+# Телефоны: сгруппированные +7/8… и сплошные 10–11 цифр. Сплошная
+# строка из 10+ цифр общим правилом читалась как одно огромное
+# число («восемь миллиардов…») — произнести номер так нельзя.
+_PHONE_GROUPED_RE = re.compile(
+    r"(?<![\d+])(\+7|8)[\s\-]?(\d{3})[\s\-]?(\d{3})[\s\-]?(\d{2})[\s\-]?(\d{2})(?!\d)")
+_PHONE_BARE_RE = re.compile(r"(?<![\d])(\d{10,11})(?!\d)")
+
+
+def _digit_words(digits: str) -> str:
+    """Каждая цифра словом: телефон читается по цифрам, не количеством."""
+    return " ".join(_n2w(int(d), lang="ru") for d in digits)
+
+
+def _ordinals_to_words(text: str) -> tuple[str, list[tuple[str, str]]]:
+    changes: list[tuple[str, str]] = []
+
+    def repl(m: re.Match) -> str:
+        suffix = m.group(2)
+        gender = "masc" if suffix in ("ый", "й") else \
+            "femn" if suffix in ("ая", "я") else "neut"
+        out = _ordinal_word(int(m.group(1)), "nomn", gender)
+        changes.append((m.group(0), out))
+        return out
+
+    return _ORDINAL_RE.sub(repl, text), changes
+
+
+def _phones_to_words(text: str) -> tuple[str, list[tuple[str, str]]]:
+    changes: list[tuple[str, str]] = []
+
+    def repl_grouped(m: re.Match) -> str:
+        prefix = "плюс семь" if m.group(1) == "+7" else "восемь"
+        digits = "".join(m.group(i) for i in range(2, 6))
+        out = prefix + " " + _digit_words(digits)
+        changes.append((m.group(0), out))
+        return out
+
+    text = _PHONE_GROUPED_RE.sub(repl_grouped, text)
+
+    def repl_bare(m: re.Match) -> str:
+        out = _digit_words(m.group(1))
+        changes.append((m.group(0), out))
+        return out
+
+    text = _PHONE_BARE_RE.sub(repl_bare, text)
+    return text, changes
+
+
 def numbers_to_words(text: str) -> tuple[str, list[tuple[str, str]]]:
     """Вернуть (текст с числами-словами и склонением, список замен)."""
     if not text:
@@ -358,6 +426,13 @@ def numbers_to_words(text: str) -> tuple[str, list[tuple[str, str]]]:
     # по слову сразу после него, а не по символу.
     text, symbol_changes = _symbols_to_nouns(text)
     changes += symbol_changes
+    # Телефоны и порядковые — до общего прохода: у них своя форма
+    # (по цифрам и порядковое слово с суффиксом), общий конвертер
+    # испортил бы и то, и другое.
+    text, phone_changes = _phones_to_words(text)
+    changes += phone_changes
+    text, ordinal_changes = _ordinals_to_words(text)
+    changes += ordinal_changes
 
     masks: list[str] = []
 
@@ -375,12 +450,9 @@ def numbers_to_words(text: str) -> tuple[str, list[tuple[str, str]]]:
         body = raw[1:] if neg else raw
         has_frac = "," in body or "." in body
 
-        # Есть ли gent-предлог сразу перед числом?
-        has_gent_prep = False
-        pre = text[max(0, start - 30):end]  # включая само число
-        pm = _PREP_RE.search(pre)
-        if pm and pm.group(1).lower() in _GENT_PREPS:
-            has_gent_prep = True
+        # Есть ли gent-предлог сразу перед числом в том же клаузе?
+        # Окно считаем по защищённому тексту (те же смещения, что у матча).
+        has_gent_prep = _gent_prep_before(protected, start)
 
         # Контекст: слово после числа.
         if has_gent_prep:
@@ -408,7 +480,21 @@ def numbers_to_words(text: str) -> tuple[str, list[tuple[str, str]]]:
         return out
 
     out = _NUM_RE.sub(_convert, protected)
-    out = _UNMASK_RE.sub(lambda m: masks[int(m.group(1))], out)
+
+    def _unmask(m: re.Match) -> str:
+        # Точечные группы (IP, версии) не возвращаем цифрами: модель
+        # цифры молча выбрасывает (ради них весь конвертер и писался).
+        # Каждую группу читаем кардинальным числом, разделитель —
+        # словом «точка»: «192.168.1.1» → «сто девяносто два точка …».
+        raw = masks[int(m.group(1))]
+        parts = raw.split(".")
+        if parts and all(p.isdigit() for p in parts):
+            verbalized = " точка ".join(_convert_int(int(p)) for p in parts)
+            changes.append((raw, verbalized))
+            return verbalized
+        return raw
+
+    out = _UNMASK_RE.sub(_unmask, out)
     return out, changes
 
 

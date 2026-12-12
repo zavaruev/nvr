@@ -72,8 +72,13 @@ func (h *SpeakHandler) Speak(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// Voices отдаёт список голосов для выбора в интерфейсе.
+// Voices отдаёт список голосов для выбора в интерфейсе — только те,
+// что умеет текущий синтезатор (детекторный путь знает лишь русские).
 // GET /api/v1/tts/voices
 func (h *SpeakHandler) Voices(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"voices": service.TTSVoices})
+	voices := service.TTSVoices
+	if h.svc != nil {
+		voices = h.svc.Voices()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"voices": voices})
 }
