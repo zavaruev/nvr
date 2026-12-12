@@ -4,7 +4,7 @@
 # умолчанию — CUDA-вариант для машин с видеокартой NVIDIA (установка
 # ставит его сам, когда карту находит). Для машины без карты сборка
 # делается CPU-вариантом:
-#   TTS_BASE_IMAGE=ubuntu:24.04 \
+#   TTS_BASE_IMAGE=ubuntu:22.04 \
 #   TTS_TORCH_INDEX_URL=https://download.pytorch.org/whl/cpu \
 #   docker compose build silero-tts
 # Синтез фразы занимает доли секунды на GPU и считанные секунды на
