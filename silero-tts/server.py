@@ -21,6 +21,7 @@ updater раскладывает запечённые копии и провер
 import io
 import logging
 import os
+import random
 import re
 import subprocess
 import tempfile
@@ -219,6 +220,13 @@ def synthesize(text: str, voice: str) -> tuple[np.ndarray, int, str]:
     if lang in SILERO_FILES:
         _load_silero(lang, SILERO_FILES[lang])
     speaker = (voice or "").strip() or DEFAULT_SPEAKERS[lang]
+    # random: Silero v5/v3 спикера random в списке не держат (v4 держал),
+    # а настройки бота его предлагают — разрешаем здесь случайным
+    # выбором из голосов языка, иначе смена провайдера ломала бы выбор.
+    if speaker == "random":
+        pool = [s for s in speakers_of(lang) if s != "random"]
+        if pool:
+            speaker = random.choice(pool)
     known_here = speakers_of(lang)
     if speaker not in known_here:
         others = [l for l in FALLBACK_SPEAKERS
