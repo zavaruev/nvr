@@ -12,6 +12,7 @@ import (
 	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -887,7 +888,21 @@ func main() {
 			ttsClient = c
 		}
 	}
-	if ttsClient != nil {
+	// Внешний синтез речи (silero-tts, см. каталог silero-tts/): если
+	// задан SILERO_TTS_URL, он главнее детекторного. У детекторного
+	// v4_ru нет простановки ударений/ё и перевода цифр словами, а на
+	// тексте не русскими буквами он молча отдавал пустой звук.
+	// Пустая переменная возвращает прежний путь через детектор.
+	var extTTS *service.HTTPTTS
+	if sileroURL := strings.TrimSpace(os.Getenv("SILERO_TTS_URL")); sileroURL != "" {
+		extTTS = service.NewHTTPTTS(sileroURL)
+		log.Info().Str("url", sileroURL).Msg("синтез речи: внешний silero-tts")
+	}
+	if extTTS != nil {
+		// Голосовым сообщениям Telegram нужен OGG/Opus — у внешнего
+		// сервиса формат задаётся явно, в отличие от детекторного.
+		tgSpeaker = extTTS.WithFormat("ogg")
+	} else if ttsClient != nil {
 		// Озвучка не зависит от Telegram: кнопка «проверить голосом»
 		// должна работать и на установке без бота.
 		tgSpeaker = ttsAdapter{client: ttsClient}
@@ -955,12 +970,17 @@ func main() {
 
 	// Озвучка фраз на динамиках камер: текст → речь → обратный аудиоканал.
 	//
-	// Синтез может отсутствовать (нет NATS): сервис тогда создаётся, но
-	// на любой запрос отвечает «озвучка недоступна», а интерфейс по
-	// признаку Available() не показывает кнопку. Так установка без
-	// видеокарты продолжает работать без ложных обещаний.
+	// Синтез может отсутствовать (нет ни NATS, ни внешнего silero):
+	// сервис тогда создаётся, но на любой запрос отвечает «озвучка
+	// недоступна», а интерфейс по признаку Available() не показывает
+	// кнопку. Так установка без видеокарты продолжает работать без
+	// ложных обещаний.
 	var speakSynth service.SpeechSynthesizer
-	if ttsClient != nil {
+	if extTTS != nil {
+		// Камера перекодирует любой файл сама (ffmpeg определяет
+		// формат по заголовку), поэтому здесь wav по умолчанию.
+		speakSynth = extTTS
+	} else if ttsClient != nil {
 		speakSynth = ttsAdapter{client: ttsClient}
 	}
 	speakSvc := service.NewSpeakService(speakSynth, audioSvc).

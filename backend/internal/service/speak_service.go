@@ -55,10 +55,13 @@ const (
 // ErrNoSpeaker — у камеры нет динамика.
 var ErrNoSpeaker = fmt.Errorf("у камеры нет динамика (обратный аудиоканал не поддерживается)")
 
-// SpeechSynthesizer превращает текст в файл голоса (OGG/Opus).
+// SpeechSynthesizer превращает текст в аудиофайл с речью.
 //
 // Интерфейс, а не клиент NATS: сервис озвучки не должен знать, где живёт
-// синтез, — в детекторе на видеокарте или в другом процессе.
+// синтез, — в детекторе на видеокарте или во внешнем процессе. Формат
+// файла у реализаций разный (детектор отдаёт OGG/Opus, внешний silero —
+// WAV или OGG), поэтому контейнер определяет ffmpeg по заголовку, а не
+// по обещанию вызывающего.
 type SpeechSynthesizer interface {
 	Speak(ctx context.Context, text, voice string) ([]byte, error)
 }
@@ -478,7 +481,7 @@ func (s *SpeakService) play(ctx context.Context, cameraID uuid.UUID, text, voice
 	return nil
 }
 
-// synthesize получает OGG/Opus от синтезатора и приводит его к G.711 —
+// synthesize получает аудиофайл от синтезатора и приводит его к G.711 —
 // в таком виде звук принимает обратный канал камеры.
 func (s *SpeakService) synthesize(ctx context.Context, text, voice string, mulaw bool) ([]byte, error) {
 	ogg, err := s.tts.Speak(ctx, text, voice)
@@ -495,10 +498,12 @@ func (s *SpeakService) synthesize(ctx context.Context, text, voice string, mulaw
 	}
 
 	// Ресемплинг 48 → 8 кГц делает ffmpeg: он уже есть в образе, а
-	// фильтр вручную — лишний источник ошибок в звуке.
+	// фильтр вручную — лишний источник ошибок в звуке. Формат входа не
+	// задаём: детектор отдаёт OGG, внешний silero — WAV/OGG, и проба по
+	// заголовку надёжнее, чем обещание пары «синтезатор + вызывающий».
 	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-v", "error",
-		"-f", "ogg", "-i", "pipe:0",
+		"-i", "pipe:0",
 		"-ar", strconv.Itoa(talkSampleRate), "-ac", "1",
 		"-f", format,
 		"pipe:1",
@@ -601,21 +606,31 @@ type TTSVoice struct {
 	Value string `json:"value"`
 	Label string `json:"label"`
 	// Gender нужен подсказке в интерфейсе: охранные фразы привычнее
-	// звучат мужским голосом, объявления — женским.
+	// звучат мужским голосом, объявления — женским. Пусто — пол голоса
+	// не заявлен (в документации модели его нет).
 	Gender string `json:"gender"`
+	// Lang — язык, для которого голос предназначен. Синтезатор
+	// определяет язык по тексту, а не по голосу: голос не того языка
+	// получит громкую ошибку, а не чужой акцент.
+	Lang string `json:"lang,omitempty"`
 }
 
-// TTSVoices — голоса Silero v4_ru.
+// TTSVoices — голоса внешнего silero-tts (и они же в детекторе для ru).
 //
-// Список статический и совпадает с тем, что знает синтезатор в детекторе:
-// запрашивать его по NATS на каждый чих незачем, а расхождение проявится
-// сразу — синтез откажет по неизвестному голосу.
+// Список статический: запрашивать его по сети на каждый чих незачем,
+// а расхождение проявится сразу — синтез откажет по неизвестному
+// голосу. Русские id — спикеры Silero, остальные — спикеры своих
+// моделей контейнера (en — Silero v3_en, ko/zh — Piper).
 var TTSVoices = []TTSVoice{
-	{Value: "aidar", Label: "Айдар", Gender: "male"},
-	{Value: "eugene", Label: "Евгений", Gender: "male"},
-	{Value: "baya", Label: "Бая", Gender: "female"},
-	{Value: "kseniya", Label: "Ксения", Gender: "female"},
-	{Value: "xenia", Label: "Ксения (второй)", Gender: "female"},
+	{Value: "aidar", Label: "Айдар", Gender: "male", Lang: "ru"},
+	{Value: "eugene", Label: "Евгений", Gender: "male", Lang: "ru"},
+	{Value: "baya", Label: "Бая", Gender: "female", Lang: "ru"},
+	{Value: "kseniya", Label: "Ксения", Gender: "female", Lang: "ru"},
+	{Value: "xenia", Label: "Ксения (второй)", Gender: "female", Lang: "ru"},
+	{Value: "en_0", Label: "en_0 (EN)", Lang: "en"},
+	{Value: "en_1", Label: "en_1 (EN)", Lang: "en"},
+	{Value: "ko_kss", Label: "KSS (KO)", Lang: "ko"},
+	{Value: "zh_huayan", Label: "Huayan (ZH)", Gender: "female", Lang: "zh"},
 }
 
 // DefaultTTSVoice — голос, если пользователь не выбрал.
