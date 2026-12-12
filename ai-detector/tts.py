@@ -131,6 +131,14 @@ class SpeechSynthesizer:
         samples = audio.detach().cpu().numpy()
         samples = np.clip(samples, -1.0, 1.0)
         pcm = (samples * 32767).astype(np.int16)
+        if len(pcm) == 0:
+            # Русская модель на тексте не русскими буквами (английский
+            # пресет из интерфейса) возвращает пустой тензор без ошибки.
+            # Молчаливый пустой «успех» у вызывающего выглядит как
+            # принятая фраза, которой камера так и не сказала, — причину
+            # видно только в журнале синтеза. Ошибка обязана быть громкой.
+            raise ValueError(
+                "синтез вернул пустой звук (текст, вероятно, не на русском языке)")
 
         ogg = encode_ogg_opus(pcm, self.sample_rate)
         duration = len(pcm) / float(self.sample_rate)
