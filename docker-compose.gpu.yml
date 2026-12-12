@@ -36,6 +36,21 @@ services:
               count: all
               capabilities: [gpu]
 
+  # Внешний синтез речи (профиль tts): на машине с картой синтез идёт
+  # на видеокарте, без неё контейнер продолжит на процессоре. Номер
+  # карты — TTS_GPU в .env, как у детектора и языковой модели.
+  silero-tts:
+    environment:
+      NVIDIA_VISIBLE_DEVICES: "${TTS_GPU:-all}"
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
   # Языковая модель для разбора запросов к архиву (профиль llm).
   # Здесь же — только проброс карты: без неё Ollama работает на процессоре
   # и остаётся доступной, просто медленнее. На сервере с картой она сама
