@@ -1260,7 +1260,9 @@ type TelegramBotSettings struct {
 	Enabled bool `json:"enabled"`
 	// VoiceReply — отвечать голосовым сообщением, а не текстом.
 	VoiceReply bool `json:"voice_reply"`
-	// Voice — голос синтеза (aidar, baya, kseniya, xenia, eugene).
+	// Voice — голос синтеза: спикер русского/английского Silero или
+	// Piper-голос (ko/zh), а также random. Пусто — дефолт языка текста
+	// у синтезатора (раньше здесь молча стоял aidar для любого языка).
 	Voice string `json:"voice"`
 	// AllowedChats — дополнительные чаты через запятую. Пусто — разрешён
 	// только чат уведомлений: туда система и так пишет, значит получатель
@@ -1302,8 +1304,12 @@ func (s *TelegramBotSettings) Normalize() {
 	if s.HistoryLimit <= 0 || s.HistoryLimit > 50 {
 		s.HistoryLimit = 8
 	}
+	// Голоса каталога TTSVoices плюс random; пустой голос не трогаем —
+	// синтезатор выберет свой дефолт под язык ответа. Неизвестное
+	// значение (остаток старой базы) приводим к русскому дефолту.
 	switch s.Voice {
-	case "aidar", "baya", "kseniya", "xenia", "eugene", "random":
+	case "", "aidar", "baya", "kseniya", "xenia", "eugene", "random",
+		"en_0", "en_1", "ko_kss", "zh_huayan":
 	default:
 		s.Voice = "aidar"
 	}

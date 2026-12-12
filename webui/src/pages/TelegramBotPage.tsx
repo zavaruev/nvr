@@ -12,9 +12,11 @@ import {
   Volume2,
 } from 'lucide-react'
 import {
+  speakAPI,
   telegramBotAPI,
   type TelegramBotSettings,
   type TelegramBotStatus,
+  type TTSVoice,
 } from '../api/client'
 import { useAsync } from '../hooks/useApi'
 import { useToast } from '../context/ToastContext'
@@ -41,6 +43,35 @@ export default function TelegramBotPage() {
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
+  const [voices, setVoices] = useState<TTSVoice[]>([])
+
+  // Голоса берём у сервера, а не хардкодим: сервер отдаёт ровно те,
+  // что умеет активный синтезатор (детектор знает только русские),
+  // и список не расходится с озвучкой камер при смене провайдера.
+  useEffect(() => {
+    let alive = true
+    speakAPI
+      .voices()
+      .then((res) => {
+        if (alive) setVoices(res.data.voices ?? [])
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  // Подписи русских голосов и random уже в локалях; остальные языки
+  // показываем подписью сервера (en_0 (EN), KSS (KO), …).
+  const voiceLabel = (v: TTSVoice): string => {
+    const known = ['aidar', 'baya', 'kseniya', 'xenia', 'eugene', 'random']
+    return known.includes(v.value) ? t(`telegramBot.voices.${v.value}`) : v.label
+  }
+  const voiceOptions: TTSVoice[] =
+    voices.length > 0
+      ? voices
+      : (['aidar', 'baya', 'kseniya', 'xenia', 'eugene', 'random', 'en_0', 'en_1', 'ko_kss', 'zh_huayan']
+          .map((value) => ({ value, label: value, gender: '' })))
 
   const status: TelegramBotStatus | null = data?.status ?? null
 
@@ -159,12 +190,11 @@ export default function TelegramBotPage() {
                 onChange={(e) => patch({ voice: e.target.value })}
                 style={{ width: '100%', maxWidth: 280, marginTop: 4 }}
               >
-                <option value="aidar">{t('telegramBot.voices.aidar')}</option>
-                <option value="baya">{t('telegramBot.voices.baya')}</option>
-                <option value="kseniya">{t('telegramBot.voices.kseniya')}</option>
-                <option value="xenia">{t('telegramBot.voices.xenia')}</option>
-                <option value="eugene">{t('telegramBot.voices.eugene')}</option>
-                <option value="random">{t('telegramBot.voices.random')}</option>
+                {voiceOptions.map((v) => (
+                  <option key={v.value} value={v.value}>
+                    {voiceLabel(v)}
+                  </option>
+                ))}
               </select>
               <span
                 style={{

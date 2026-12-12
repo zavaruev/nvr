@@ -69,6 +69,55 @@ func TestHTTPTTSOggFormatIsRequested(t *testing.T) {
 	}
 }
 
+// WithFormat мутировал общий указатель: tgSpeaker (ogg) менял формат
+// и камерного синтезатора. Копия обязана оставлять оригинал wav.
+func TestHTTPTTSWithFormatReturnsCopy(t *testing.T) {
+	formats := []string{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		f, _ := req["response_format"].(string)
+		formats = append(formats, f)
+		_, _ = w.Write([]byte("audio-bytes"))
+	}))
+	defer srv.Close()
+
+	tts := NewHTTPTTS(srv.URL)
+	botTTS := tts.WithFormat("ogg")
+	if _, err := botTTS.Speak(context.Background(), "проверка", "aidar"); err != nil {
+		t.Fatalf("ogg Speak: %v", err)
+	}
+	if _, err := tts.Speak(context.Background(), "проверка", "aidar"); err != nil {
+		t.Fatalf("wav Speak: %v", err)
+	}
+	if len(formats) != 2 || formats[0] != "ogg" || formats[1] != "wav" {
+		t.Fatalf("formats = %v, want [ogg wav] (оригинал не должен мутировать)", formats)
+	}
+}
+
+// Пустой голос пробрасывается как есть: синтезатор выберет дефолт
+// языка текста. Подмена русским aidar здесь превращала английскую
+// фразу с «голосом по умолчанию» в гарантированный отказ.
+func TestHTTPTTSEmptyVoicePassesThrough(t *testing.T) {
+	var gotVoice any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		gotVoice = req["voice"]
+		_, _ = w.Write([]byte("audio"))
+	}))
+	defer srv.Close()
+
+	if _, err := NewHTTPTTS(srv.URL).Speak(context.Background(), "This area is guarded", ""); err != nil {
+		t.Fatalf("Speak: %v", err)
+	}
+	if gotVoice != "" {
+		t.Fatalf("voice = %v, want empty passthrough", gotVoice)
+	}
+}
+
 func TestHTTPTTSNon200IsLoudError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
