@@ -7,5 +7,6 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
 git clone --depth 1 --branch "$TAG" https://github.com/AlexxIT/go2rtc "$WORK/tree"
 git -C "$WORK/tree" apply "$HERE/racefix.patch"
-DOCKER_BUILDKIT=1 docker buildx build --load -f "$HERE/Dockerfile" -t "$IMAGE" "$WORK/tree"
+REV="$(git -C "$WORK/tree" rev-parse HEAD)"
+DOCKER_BUILDKIT=1 docker buildx build --load -f "$HERE/Dockerfile" -t "$IMAGE" --build-arg G2R_REVISION="$REV" "$WORK/tree"
 echo "built $IMAGE"

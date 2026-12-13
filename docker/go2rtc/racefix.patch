@@ -1,6 +1,19 @@
+--- a/main.go
++++ b/main.go
+@@ -53,7 +53,9 @@
+ 
+ func main() {
+ 	// version will be set later from -buildvcs info, this used only as fallback
+-	app.Version = "1.10.0"
++	if app.Version == "" {
++		app.Version = "1.10.0"
++	}
+ 
+ 	type module struct {
+ 		name string
 --- a/internal/api/api.go
 +++ b/internal/api/api.go
-@@ -265,9 +265,15 @@
+@@ -265,9 +265,25 @@
  func apiHandler(w http.ResponseWriter, r *http.Request) {
  	mu.Lock()
  	app.Info["host"] = r.Host
@@ -14,9 +27,95 @@
  
 -	ResponseJSON(w, app.Info)
 +	ResponseJSON(w, info)
++}
++
++// SetInfo writes one app.Info entry under the same lock apiHandler copies
++// under. Modules whose Init runs after the API server is already listening
++// (rtsp.Init is one) must publish through here, not app.Info directly —
++// a bare map write racing apiHandler's encode aborts the process.
++func SetInfo(key string, value any) {
++	mu.Lock()
++	app.Info[key] = value
++	mu.Unlock()
  }
  
  func exitHandler(w http.ResponseWriter, r *http.Request) {
+--- /dev/null
++++ b/internal/api/racefix_test.go
+@@ -0,0 +1,30 @@
++package api
++
++import (
++	"net/http/httptest"
++	"sync"
++	"testing"
++)
++
++// TestRacefixSetInfoConcurrentWithHandler: SetInfo (used by modules whose
++// Init runs after the API server is already listening, e.g. rtsp) must be
++// race-free against apiHandler's copy-under-lock encode. Run under -race.
++func TestRacefixSetInfoConcurrentWithHandler(t *testing.T) {
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 2000; i++ {
++			SetInfo("rtsp", map[string]string{"listen": ":8554"})
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 2000; i++ {
++			r := httptest.NewRequest("GET", "/api", nil)
++			w := httptest.NewRecorder()
++			apiHandler(w, r)
++		}
++	}()
++	wg.Wait()
++}
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -11,6 +11,7 @@
+ 
+ var (
+ 	Version    string
++	Revision   string
+ 	Modules    []string
+ 	UserAgent  string
+ 	ConfigPath string
+@@ -105,6 +106,13 @@
+ 				if setting.Value == "true" {
+ 					revision += ".dirty"
+ 				}
++			}
++		}
++
++		if revision == "" && Revision != "" {
++			revision = Revision
++			if len(revision) > 7 {
++				revision = revision[:7]
+ 			}
+ 		}
+ 
+--- a/internal/rtsp/rtsp.go
++++ b/internal/rtsp/rtsp.go
+@@ -7,6 +7,7 @@
+ 	"net/url"
+ 	"strings"
+ 
++	"github.com/AlexxIT/go2rtc/internal/api"
+ 	"github.com/AlexxIT/go2rtc/internal/app"
+ 	"github.com/AlexxIT/go2rtc/internal/streams"
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
+@@ -31,7 +32,7 @@
+ 	conf.Mod.DefaultQuery = "video&audio"
+ 
+ 	app.LoadConfig(&conf)
+-	app.Info["rtsp"] = conf.Mod
++	api.SetInfo("rtsp", conf.Mod)
+ 
+ 	log = app.GetLogger("rtsp")
+ 
 --- a/internal/streams/api.go
 +++ b/internal/streams/api.go
 @@ -18,7 +18,7 @@
