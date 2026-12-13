@@ -3,12 +3,17 @@ on:
   push:
     branches: [main]
     paths:
-      - 'docker/go2rtc/**'
+      - 'docker/go2rtc/racefix.patch'
+      - 'docker/go2rtc/Dockerfile'
+      - 'docker/go2rtc/race-repro.sh'
       - '.github/workflows/go2rtc-image.yml'
   workflow_dispatch:
 permissions:
   packages: write
   contents: read
+concurrency:
+  group: go2rtc-image
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -24,18 +29,51 @@ jobs:
         run: |
           git -C tree apply ../nvr/docker/go2rtc/racefix.patch
           cp nvr/docker/go2rtc/Dockerfile tree/Dockerfile
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+      - name: Unit tests (race detector)
+        working-directory: tree
+        run: |
+          go vet ./internal/streams/... ./internal/api/...
+          CGO_ENABLED=1 go test -race -run TestRacefixConcurrentMarshalAndPatch -count=1 ./internal/streams/
+          go test ./internal/streams/... ./internal/api/...
       - uses: docker/setup-buildx-action@v3
+      - name: Build test image
+        uses: docker/build-push-action@v6
+        with:
+          context: tree
+          file: tree/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: ghcr.io/zavaruev/go2rtc:1.10.0-patched.2-test
+      - name: Race reproducer gate (60s)
+        run: bash nvr/docker/go2rtc/race-repro.sh ghcr.io/zavaruev/go2rtc:1.10.0-patched.2-test 60
+      - name: Smoke
+        run: |
+          docker run -d --rm --name go2rtc-smoke -p 127.0.0.1:11986:1984 ghcr.io/zavaruev/go2rtc:1.10.0-patched.2-test
+          trap 'docker rm -f go2rtc-smoke >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:11986/api >/dev/null && break; sleep 1; done
+          curl -sf http://127.0.0.1:11986/api >/dev/null
+          curl -sf http://127.0.0.1:11986/api/streams >/dev/null
+          docker logs go2rtc-smoke 2>&1 | grep -a "listen addr"
+          docker run --rm --entrypoint ffmpeg ghcr.io/zavaruev/go2rtc:1.10.0-patched.2-test -version | head -1
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
+      - name: Push image
+        uses: docker/build-push-action@v6
         with:
           context: tree
           file: tree/Dockerfile
           platforms: linux/amd64
           push: true
           tags: |
-            ghcr.io/zavaruev/go2rtc:1.10.0-patched.1
+            ghcr.io/zavaruev/go2rtc:1.10.0-patched.2
             ghcr.io/zavaruev/go2rtc:1.10.0-patched
+      - name: Anonymous pull check (package must stay public)
+        run: |
+          TOK=$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:zavaruev/go2rtc:pull" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+          curl -fsS -H "Authorization: Bearer $TOK" https://ghcr.io/v2/zavaruev/go2rtc/tags/list

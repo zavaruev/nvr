@@ -80,3 +80,187 @@
  func GetAllNames() []string {
  	streamsMu.Lock()
  	names := make([]string, 0, len(streams))
+--- a/internal/streams/stream.go
++++ b/internal/streams/stream.go
+@@ -48,15 +48,26 @@
+ }
+ 
+ func (s *Stream) Sources() []string {
+-	sources := make([]string, 0, len(s.producers))
+-	for _, prod := range s.producers {
+-		sources = append(sources, prod.url)
++	s.mu.Lock()
++	producers := append([]*Producer(nil), s.producers...)
++	s.mu.Unlock()
++
++	sources := make([]string, 0, len(producers))
++	for _, prod := range producers {
++		prod.mu.Lock()
++		url := prod.url
++		prod.mu.Unlock()
++		sources = append(sources, url)
+ 	}
+ 	return sources
+ }
+ 
+ func (s *Stream) SetSource(source string) {
+-	for _, prod := range s.producers {
++	s.mu.Lock()
++	producers := append([]*Producer(nil), s.producers...)
++	s.mu.Unlock()
++
++	for _, prod := range producers {
+ 		prod.SetSource(source)
+ 	}
+ }
+@@ -119,12 +130,17 @@
+ }
+ 
+ func (s *Stream) MarshalJSON() ([]byte, error) {
++	s.mu.Lock()
++	producers := append([]*Producer(nil), s.producers...)
++	consumers := append([]core.Consumer(nil), s.consumers...)
++	s.mu.Unlock()
++
+ 	var info = struct {
+ 		Producers []*Producer     `json:"producers"`
+ 		Consumers []core.Consumer `json:"consumers"`
+ 	}{
+-		Producers: s.producers,
+-		Consumers: s.consumers,
++		Producers: producers,
++		Consumers: consumers,
+ 	}
+ 	return json.Marshal(info)
+ }
+--- a/internal/streams/dot.go
++++ b/internal/streams/dot.go
+@@ -4,20 +4,31 @@
+ 	"encoding/json"
+ 	"fmt"
+ 	"strings"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
+ )
+ 
+ func AppendDOT(dot []byte, stream *Stream) []byte {
+-	for _, prod := range stream.producers {
+-		if prod.conn == nil {
++	stream.mu.Lock()
++	producers := append([]*Producer(nil), stream.producers...)
++	consumers := append([]core.Consumer(nil), stream.consumers...)
++	stream.mu.Unlock()
++
++	for _, prod := range producers {
++		prod.mu.Lock()
++		conn := prod.conn
++		prod.mu.Unlock()
++
++		if conn == nil {
+ 			continue
+ 		}
+-		c, err := marshalConn(prod.conn)
++		c, err := marshalConn(conn)
+ 		if err != nil {
+ 			continue
+ 		}
+ 		dot = c.appendDOT(dot, "producer")
+ 	}
+-	for _, cons := range stream.consumers {
++	for _, cons := range consumers {
+ 		c, err := marshalConn(cons)
+ 		if err != nil {
+ 			continue
+--- a/internal/streams/producer.go
++++ b/internal/streams/producer.go
+@@ -53,6 +53,9 @@
+ }
+ 
+ func (p *Producer) SetSource(s string) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++
+ 	if p.template == "" {
+ 		p.url = s
+ 	} else {
+@@ -138,10 +141,14 @@
+ }
+ 
+ func (p *Producer) MarshalJSON() ([]byte, error) {
+-	if conn := p.conn; conn != nil {
++	p.mu.Lock()
++	conn, url := p.conn, p.url
++	p.mu.Unlock()
++
++	if conn != nil {
+ 		return json.Marshal(conn)
+ 	}
+-	info := map[string]string{"url": p.url}
++	info := map[string]string{"url": url}
+ 	return json.Marshal(info)
+ }
+ 
+--- /dev/null
++++ b/internal/streams/racefix_test.go
+@@ -0,0 +1,61 @@
++package streams
++
++import (
++	"sync"
++	"testing"
++)
++
++// TestRacefixConcurrentMarshalAndPatch hammers the read paths used by the
++// HTTP API (MarshalJSON via /api/streams, AppendDOT via /api/streams.dot,
++// Sources via config helpers) concurrently with the writers that mutate
++// Stream.producers / Stream.consumers slices and Producer.url/conn.
++// Run under -race: any unsynchronized access fails the test.
++// The producer conn stays nil throughout (AddProducer(nil) wraps a nil
++// core.Producer), which keeps MarshalJSON on the url-only branch while
++// still exercising the slice and field races.
++func TestRacefixConcurrentMarshalAndPatch(t *testing.T) {
++	s := NewStream("rtsp://127.0.0.1:9/x")
++	prod := s.producers[0]
++
++	const n = 2000
++	var wg sync.WaitGroup
++	wg.Add(6)
++	go func() {
++		defer wg.Done()
++		for i := 0; i < n; i++ {
++			_, _ = s.MarshalJSON()
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < n; i++ {
++			_ = s.Sources()
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < n; i++ {
++			s.SetSource("rtsp://127.0.0.1:9/y")
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < n; i++ {
++			_ = AppendDOT(nil, s)
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < n; i++ {
++			s.AddProducer(nil)
++			s.RemoveProducer(nil)
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < n; i++ {
++			_, _ = prod.MarshalJSON()
++		}
++	}()
++	wg.Wait()
++}
