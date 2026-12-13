@@ -1,6 +1,6 @@
 # Patched go2rtc image (concurrent map writes race) — design
 
-Date: 2026-12-13. Repo: fork `zavaruev/nvr`. Status: implemented 2026-12-13 — image `ghcr.io/zavaruev/go2rtc:1.10.0-patched.1` built by GitHub Actions (run on commit 94ff18d0), live cutover 13.12.2026 13:32 MSK via clone-recreate, all six rooms feeding audio again (pantry included).
+Date: 2026-12-13. Repo: fork `zavaruev/nvr`. Status: implemented 2026-12-13 — live image `ghcr.io/zavaruev/go2rtc:1.10.0-patched.2@sha256:20733e07c1f06be517ea876f5957a1d4e266eec4950662c4fec3e55f2180ada2` built by GitHub Actions (run on commit b1e540f3, all gates incl. race reproducer green), live cutover 13.12.2026 13:59 MSK via clone-recreate, all six rooms feeding audio again (pantry included). A first cutover at 13:32 MSK briefly ran a locally built `.1` under the same tag; final-review finding I-1 caught the provenance mismatch and the 13:59 cutover converged production onto the CI artifact pinned by digest.
 
 ## Why
 
@@ -38,11 +38,15 @@ API callers); the race site is proven by the crash stack.
 
 ## Goal
 
-Ship our own go2rtc image with both races from PR #2444 fixed, built by
-GitHub Actions in this fork and published to GHCR, pinned in the live NVR
-compose. A go2rtc crash must never again be able to take the config file
-(and with it every room) down in one motion; and when upstream merges the
-fix, moving to stock becomes a one-line compose change.
+Ship our own go2rtc image with both races from PR #2444 fixed — plus, after
+final review, the slice snapshots in Stream/Producer `MarshalJSON`,
+`AppendDOT`, `Sources` and `Producer.SetSource` that the same review found
+still racing producer/consumer churn (verified with a `-race` unit test:
+10 DATA RACE reports before, 0 after). Built by GitHub Actions in this fork
+and published to GHCR, pinned **by digest** in the live NVR compose. This
+removes the known fatal trigger; it does not make `PatchConfig` atomic, so
+an unrelated crash mid-save could still empty the yaml — see Risks. When
+upstream merges the fix, moving to stock becomes a one-line compose change.
 
 ## Non-goals
 

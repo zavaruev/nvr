@@ -518,3 +518,14 @@ go2rtc log = rollback:
   up -d --force-recreate go2rtc` scoped to the single service leaves the
   other services untouched and makes labels coherent for future runs.
   Guard in Task 7: verify only go2rtc's StartedAt/Image changed.
+- Errata (final review I-1/M-2, 13.12.2026): CUTOVER_METHOD above was the
+  plan, not what happened. Both cutovers (13:32 MSK to a locally built
+  `.1`, then 13:59 MSK to the CI-built `.2` pinned by digest
+  `sha256:20733e07…`) were socket-API clone-recreates because the sandbox
+  has no docker CLI; the compose file was edited each time so host compose
+  remains the source of truth, but the live container's labels still carry
+  the `/work/nvr` provenance (5.7.2) of the original creation, minus the
+  config-hash label dropped in the second clone so host compose re-adopts
+  the container cleanly on its next `up`. The shipped workflow also copies
+  the Dockerfile into `tree/` before building (Task 6 snippet above shows
+  the pre-fix variant).
