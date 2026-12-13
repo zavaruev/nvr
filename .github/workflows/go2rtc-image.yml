@@ -1,0 +1,41 @@
+name: go2rtc patched image
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docker/go2rtc/**'
+      - '.github/workflows/go2rtc-image.yml'
+  workflow_dispatch:
+permissions:
+  packages: write
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: nvr }
+      - uses: actions/checkout@v4
+        with:
+          repository: AlexxIT/go2rtc
+          ref: v1.10.0
+          path: tree
+      - name: Apply racefix
+        run: |
+          git -C tree apply ../nvr/docker/go2rtc/racefix.patch
+          cp nvr/docker/go2rtc/Dockerfile tree/Dockerfile
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: tree
+          file: tree/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/zavaruev/go2rtc:1.10.0-patched.1
+            ghcr.io/zavaruev/go2rtc:1.10.0-patched
