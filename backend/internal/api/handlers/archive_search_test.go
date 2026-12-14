@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -11,6 +12,7 @@ func TestParseArchiveSearch(t *testing.T) {
 		query    string
 		classes  []string
 		colors   []string
+		kinds    []string
 		ignored  []string
 		keywords []string
 	}{
@@ -38,6 +40,24 @@ func TestParseArchiveSearch(t *testing.T) {
 			query:    "красная машина",
 			classes:  []string{"car"},
 			colors:   []string{"red"},
+			keywords: []string{},
+		},
+		{
+			// Тип кузова — признак IR-детектора: слово «седан» обязано
+			// стать фильтром, а не текстом для поиска по подписи.
+			name:     "тип кузова отделяется от номера",
+			query:    "седан с номером",
+			classes:  []string{"plate"},
+			kinds:    []string{"sedan"},
+			keywords: []string{"с"},
+		},
+		{
+			// Слова класса не крадут тип кузова: «грузовик» — это класс,
+			// и второй словарь не должен забирать его себе.
+			name:     "класс и кузов не спорят за слова",
+			query:    "белый кроссовер",
+			colors:   []string{"white"},
+			kinds:    []string{"suv"},
 			keywords: []string{},
 		},
 		{
@@ -120,6 +140,9 @@ func TestParseArchiveSearch(t *testing.T) {
 			if !equalStrings(parsed.Colors, testCase.colors) {
 				t.Errorf("colors = %v, ожидалось %v", parsed.Colors, testCase.colors)
 			}
+			if !equalStrings(parsed.Kinds, testCase.kinds) {
+				t.Errorf("kinds = %v, ожидалось %v", parsed.Kinds, testCase.kinds)
+			}
 			if !equalStrings(parsed.Ignored, testCase.ignored) {
 				t.Errorf("ignored = %v, ожидалось %v", parsed.Ignored, testCase.ignored)
 			}
@@ -171,6 +194,43 @@ func TestWhereColorCondition(t *testing.T) {
 	}
 	if !strings.Contains(condition, "event_captions") {
 		t.Errorf("в условии нет поиска по описаниям кадров: %s", condition)
+	}
+}
+
+func TestWhereKindCondition(t *testing.T) {
+	// Кузов ищется по двум источникам (metadata и признаки), и условие
+	// должно оставаться обязательным поверх общего OR.
+	parsed := parseArchiveSearch("седан с номером")
+	condition, args := parsed.where("e.", 3)
+
+	if condition == "" {
+		t.Fatal("условие пустое")
+	}
+	if strings.Count(condition, "(") != strings.Count(condition, ")") {
+		t.Errorf("несбалансированные скобки: %s", condition)
+	}
+	// Кузов обязателен: без AND «седан» приносил бы всё, где слово
+	// встречается, а не машины-седаны.
+	if !strings.Contains(condition, "vehicle_kind") {
+		t.Errorf("в условии нет поиска по типу кузова: %s", condition)
+	}
+	if strings.Count(condition, " AND ") < 2 {
+		t.Errorf("кузов должен быть обязательным условием: %s", condition)
+	}
+	// Класс, кузов, по аргументу на каждое слово для атрибутов машины,
+	// шаблон текста, по аргументу на часть имени, запрос к подписям.
+	if kind := args[1]; fmt.Sprintf("%v", kind) != "[sedan]" {
+		t.Errorf("второй аргумент — типы кузова, получено %v", kind)
+	}
+	vehicleArgs := 0
+	for _, word := range strings.Fields(parsed.Query) {
+		if len([]rune(word)) >= 3 {
+			vehicleArgs++
+		}
+	}
+	expected := 1 + 1 + 1 + vehicleArgs + 3 + 1
+	if len(args) != expected {
+		t.Errorf("аргументов %d, ожидалось %d", len(args), expected)
 	}
 }
 

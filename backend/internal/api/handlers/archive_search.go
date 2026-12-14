@@ -41,6 +41,13 @@ type archiveSearch struct {
 	// Камри» → toyota, camry): в metadata значения латиницей, и без
 	// перевода запрос по-русски не совпадёт ни с чем.
 	Vehicle []string
+
+	// Kinds — тип кузова из запроса (sedan, suv, van, ...). Его даёт
+	// IR-детектор номеров — в metadata.vehicle_kind и в признаках, —
+	// и он есть даже там, где выключен движок атрибутики: найти
+	// «седан с номером» оператор должен по свидетельству детектора,
+	// а не по марке, которой не целилась модель.
+	Kinds []string
 }
 
 // archiveSynonyms — стемы слов, за которыми стоит класс объекта детектора.
@@ -100,6 +107,36 @@ var archiveColorWords = []struct {
 	{[]string{"чёрн", "черн", "black"}, "black"},
 }
 
+// archiveKindWords — слова типа кузова и их имена в metadata.vehicle_kind.
+//
+// Словарь IR-детектора номеров (LABELS в plate_detector_ov.py): sedan,
+// suv, van, pickup и остальные. Сюда входят только те слова, которые не
+// заняты классами объектов: «грузовик», «автобус» и «мотоцикл» уже
+// разбираются как классы, и второй словарь отбирал бы у первого —
+// тип кузова у них тот же, что и класс, поэтому отдельный разбор
+// ничего не добавит.
+var archiveKindWords = []struct {
+	stems []string
+	name  string
+}{
+	{[]string{"седан", "sedan"}, "sedan"},
+	{[]string{"внедорожн", "кроссов", "джип", "suv"}, "suv"},
+	{[]string{"минивен", "газел", "van"}, "van"},
+	{[]string{"пикап", "pickup"}, "pickup"},
+}
+
+// archiveKindFor возвращает тип кузова по слову запроса.
+func archiveKindFor(word string) (string, bool) {
+	for _, kind := range archiveKindWords {
+		for _, stem := range kind.stems {
+			if strings.HasPrefix(word, stem) {
+				return kind.name, true
+			}
+		}
+	}
+	return "", false
+}
+
 // parseArchiveSearch разбирает свободный запрос оператора.
 //
 // Пустой запрос возвращает пустую структуру: тогда ни один фильтр
@@ -111,6 +148,7 @@ func parseArchiveSearch(raw string) archiveSearch {
 		Query:   strings.TrimSpace(raw),
 		Classes: []string{},
 		Colors:  []string{},
+		Kinds:   []string{},
 		Ignored: []string{},
 	}
 	if parsed.Query == "" {
@@ -119,8 +157,19 @@ func parseArchiveSearch(raw string) archiveSearch {
 
 	seenClass := map[string]bool{}
 	seenColor := map[string]bool{}
+	seenKind := map[string]bool{}
 
 	for _, word := range strings.Fields(normalizeArchiveText(parsed.Query)) {
+		// Тип кузова разбираем раньше класса: стем «кроссов» в словаре
+		// класса person значит «кроссовки», и «кроссовер» без этого
+		// порядка уходил бы в людей, а не в машины.
+		if kind, ok := archiveKindFor(word); ok {
+			if !seenKind[kind] {
+				seenKind[kind] = true
+				parsed.Kinds = append(parsed.Kinds, kind)
+			}
+			continue
+		}
 		if class, ok := archiveClassFor(word); ok {
 			if !seenClass[class] {
 				seenClass[class] = true
@@ -154,6 +203,7 @@ func parseArchiveSearch(raw string) archiveSearch {
 //	«машина А123»      → (класс OR текст); свободный запрос мог быть номером
 //	«красная машина»   → (класс OR текст) AND цвет — цвет обязателен
 //	«красная»          → (цвет OR текст) — класс не назван
+//	«седан с номером»  → (класс OR текст) AND кузов — кузов обязателен
 //	«А123»            → (текст)
 //
 // Цвет делается обязательным только вместе с классом: «красная машина»
@@ -183,6 +233,18 @@ func (s archiveSearch) where(alias string, nextArg int) (string, []any) {
 			anyParts = append(anyParts, colorMatchCondition(alias, nextArg))
 		}
 		args = append(args, s.Colors)
+		nextArg++
+	}
+	kindPlaceholder := -1
+	if len(s.Kinds) > 0 {
+		kindPlaceholder = nextArg
+		// В общий OR кузов попадает только без класса: один он —
+		// единственный осмысленный признак запроса «седан», с классом
+		// он ложился бы в OR лишней частью.
+		if len(s.Classes) == 0 {
+			anyParts = append(anyParts, kindMatchCondition(alias, nextArg))
+		}
+		args = append(args, s.Kinds)
 		nextArg++
 	}
 
@@ -287,6 +349,13 @@ func (s archiveSearch) where(alias string, nextArg int) (string, []any) {
 		condition += " AND " + colorMatchCondition(alias, colorPlaceholder)
 	}
 
+	// Кузов обязателен всегда, даже без класса: слово «седан» названо —
+	// значит детектор обязан увидеть седан, а не «в подписи встречается
+	// похожее». Цвету для этого нужен класс, кузову он безразличен.
+	if kindPlaceholder >= 0 {
+		condition += " AND " + kindMatchCondition(alias, kindPlaceholder)
+	}
+
 	return " AND " + condition, args
 }
 
@@ -304,6 +373,19 @@ func colorMatchCondition(alias string, placeholder int) string {
 		" OR EXISTS (SELECT 1 FROM event_attributes ca WHERE ca.event_id = " +
 		alias + "id AND ca.name IN ('color', 'color_top', 'color_bottom', 'vehicle_color')" +
 		" AND ca.value = ANY(" + ref + ")))"
+}
+
+// kindMatchCondition собирает условие «тип кузова совпал» по источникам.
+//
+// Тип пишет IR-детектор номеров: в metadata.vehicle_kind — всегда, в
+// event_attributes — когда признак прошёл настройку приёма. Без второго
+// путь нашёл бы только события с настроенной атрибутикой, а детектор видит
+// кузов и там, где mm2 выключен.
+func kindMatchCondition(alias string, nextArg int) string {
+	ref := "$" + strconv.Itoa(nextArg)
+	return "(COALESCE(" + alias + "metadata->>'vehicle_kind','') = ANY(" + ref + ")" +
+		" OR EXISTS (SELECT 1 FROM event_attributes ka WHERE ka.event_id = " +
+		alias + "id AND ka.name = 'vehicle_kind' AND ka.value = ANY(" + ref + ")))"
 }
 
 // normalizeArchiveText приводит текст к виду, удобному для разбора:

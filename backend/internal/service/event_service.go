@@ -18,8 +18,8 @@ func NewEventService(repo *postgres.EventRepo) *EventService {
 }
 
 func (s *EventService) List(ctx context.Context, cameraID *uuid.UUID, cameraIDs []uuid.UUID, objectClass string,
-	from, to *time.Time, search string, page, pageSize int) ([]domain.DetectionEvent, int64, error) {
-	return s.repo.List(ctx, cameraID, cameraIDs, objectClass, from, to, search, page, pageSize)
+	from, to *time.Time, search, kind string, page, pageSize int) ([]domain.DetectionEvent, int64, error) {
+	return s.repo.List(ctx, cameraID, cameraIDs, objectClass, from, to, search, kind, page, pageSize)
 }
 
 func (s *EventService) Get(ctx context.Context, id uuid.UUID) (*domain.DetectionEvent, error) {

@@ -95,9 +95,14 @@ func (m *RecordingManager) WithTracks(store *live.TrackStore) *RecordingManager 
 	return m
 }
 
-// DetectionSettingsSource отдаёт настройки включённых камер.
+// DetectionSettingsSource отдаёт настройки камер.
+//
+// ListEnabled — камеры с включённой детекцией (для обработки событий),
+// ListRecording — камеры с включённой записью. Это разные переключатели:
+// камеру без видеоаналитики тоже держат на непрерывной записи.
 type DetectionSettingsSource interface {
 	ListEnabled(ctx context.Context) ([]domain.DetectionSettings, error)
+	ListRecording(ctx context.Context) ([]domain.DetectionSettings, error)
 }
 
 // CameraStreamSource отдаёт RTSP-адрес камеры для записи.
@@ -140,7 +145,7 @@ func clipMaxConcurrent() int {
 // Sync запускает и останавливает непрерывную запись в соответствии с настройками.
 // Вызывается периодически из фонового цикла.
 func (m *RecordingManager) Sync(ctx context.Context) {
-	configs, err := m.settings.ListEnabled(ctx)
+	configs, err := m.settings.ListRecording(ctx)
 	if err != nil {
 		log.Warn().Err(err).Msg("не удалось получить настройки для записи")
 		return
@@ -231,7 +236,7 @@ func (m *RecordingManager) Sync(ctx context.Context) {
 // буфере и через две минуты удалялись. В архиве не появлялось ни одной
 // записи, хотя ffmpeg работал и диск заполнялся.
 func (m *RecordingManager) ArchiveContinuous(ctx context.Context) {
-	configs, err := m.settings.ListEnabled(ctx)
+	configs, err := m.settings.ListRecording(ctx)
 	if err != nil {
 		log.Warn().Err(err).Msg("не удалось получить настройки непрерывной записи")
 		return

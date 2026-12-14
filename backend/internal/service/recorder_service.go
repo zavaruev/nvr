@@ -215,8 +215,16 @@ func (r *RecorderService) StartWriting(cameraID uuid.UUID, rtspURL, mode string)
 // кадра (width=0, height=0). ffmpeg в таком случае падает с «dimensions not
 // set», поэтому такие камеры лучше не записывать вовсе — иначе ffmpeg
 // перезапускается по кругу на каждое событие детекции.
+//
+// Таймаут — 25 секунд, а не 8: если камеру никто не смотрит, go2rtc
+// поднимает поток по требованию, и первый кадр приходит не сразу
+// (на стенде холодный старт 5 с, а когда после перезапуска бэкенда
+// одновременно поднимаются девять камер — заметно дольше). С прежними
+// 8 секундами камера помечалась «поток нечитаем», и запись откладывалась
+// на пять минут, хотя поток исправен: так у четырёх камер архива не было
+// вовсе.
 func StreamReadable(rtspURL string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 
 	out, err := exec.CommandContext(ctx, "ffprobe",
@@ -850,40 +858,68 @@ func concatSegments(segments []string, out string) error {
 	// одной записи однородны.
 	codec, pixFmt := videoParams(segments[0])
 
-	args := []string{"-y", "-f", "concat", "-safe", "0", "-i", listPath}
-	if browserCompatible(codec, pixFmt) {
-		// Поток уже совместим — копируем без перекодирования (минимум CPU).
-		// Звук копируется вместе с видео: он уже AAC из сегментов записи.
-		args = append(args, "-c", "copy", "-movflags", "+faststart")
+	base := []string{"-y", "-f", "concat", "-safe", "0", "-i", listPath}
+	copyArgs := append(append([]string{}, base...),
+		"-c", "copy", "-movflags", "+faststart", "-loglevel", "error", out)
+	if err := runFFmpeg(copyArgs); err == nil {
+		// Поток уже совместим с браузером — скопирован без перекодирования.
+		return nil
+	} else if !browserCompatible(codec, pixFmt) {
+		return fmt.Errorf("concat segments: %w", err)
 	} else {
-		// Быстрый пресет: транскодирование идёт в фоне, а клип нужен сразу.
-		args = append(args,
-			"-c:v", "libx264",
-			"-preset", "veryfast",
-			"-crf", "23",
-			"-profile:v", "main",
-			"-pix_fmt", "yuv420p", // обязателен для совместимости с браузерами
-			// Звук перекодируем в AAC: он совместим и с браузером, и с
-			// Telegram. Если звуковой дорожки в потоке нет, параметр просто
-			// не применяется — клип останется без звука, как и раньше.
-			"-c:a", "aac",
-			"-b:a", "64k",
-			// Число потоков ограничиваем: без этого ffmpeg на многоядерной
-			// машине забирал больше шести ядер на один клип, и сборка клипов
-			// оказывалась главным потребителем процессора. Клип нужен через
-			// секунды после события, а не мгновенно, поэтому лишние потоки
-			// здесь бесполезны.
-			"-threads", strconv.Itoa(clipTranscodeThreads()),
-			"-movflags", "+faststart",
-		)
+		// Копирование падает, когда параметры сегментов разошлись: камера
+		// перезапустила поток и сменила SPS или разрешение, либо один сегмент
+		// пришёл от другой сессии. Клип нужнее скорости — пересобираем с
+		// перекодированием, оно приводит поток к одному виду.
+		log.Warn().Str("out", filepath.Base(out)).Err(err).
+			Msg("склейка без перекодирования не удалась, пересобираю с перекодированием")
 	}
+
+	// Перекодирование: быстрый пресет, клип нужен сразу.
+	//
+	// Звук перекодируем в AAC: он совместим и с браузером, и с Telegram. Если
+	// звуковой дорожки в потоке нет, параметр просто не применяется — клип
+	// останется без звука, как и раньше.
+	transcodeArgs := append(append([]string{}, base...),
+		"-c:v", "libx264",
+		"-preset", "veryfast",
+		"-crf", "23",
+		"-profile:v", "main",
+		"-pix_fmt", "yuv420p", // обязателен для совместимости с браузерами
+		"-c:a", "aac",
+		"-b:a", "64k",
+		// Число потоков ограничиваем: без этого ffmpeg на многоядерной
+		// машине забирал больше шести ядер на один клип, и сборка клипов
+		// оказывалась главным потребителем процессора. Клип нужен через
+		// секунды после события, а не мгновенно, поэтому лишние потоки
+		// здесь бесполезны.
+		"-threads", strconv.Itoa(clipTranscodeThreads()),
+		"-movflags", "+faststart",
+		"-loglevel", "error", out)
+
 	// Аудио здесь не выключается. Раньше в конце стоял «-an», и даже при
 	// наличии звуковой дорожки клип собирался без звука — запись вызова
 	// домофонии получалась немой.
-	args = append(args, "-loglevel", "error", out)
-
-	if err := exec.Command("ffmpeg", args...).Run(); err != nil {
+	if err := runFFmpeg(transcodeArgs); err != nil {
 		return fmt.Errorf("concat segments: %w", err)
+	}
+	return nil
+}
+
+// runFFmpeg запускает ffmpeg и возвращает причину отказа вместе с выводом.
+//
+// Вывод нужен в журнале: «exit status 254» само по себе не говорит ничего,
+// а в stderr ffmpeg пишет, какой именно файл или поток ему не понравился.
+func runFFmpeg(args []string) error {
+	var stderr bytes.Buffer
+	cmd := exec.Command("ffmpeg", args...)
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		tail := stderr.String()
+		if len(tail) > 600 {
+			tail = tail[len(tail)-600:]
+		}
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(tail))
 	}
 	return nil
 }

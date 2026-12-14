@@ -275,6 +275,11 @@ class FFmpegStream:
     # накопления памяти, если ffmpeg отдаст мусор вместо картинки.
     MAX_FRAME_BYTES = 4 << 20
 
+    # Сколько секунд разрешено разбирать накопленную очередь кадров за один
+    # вызов, сек. Две секунды — это десятки кадров при обычной частоте, и
+    # при этом поток не держит остальные камеры: чтение идёт в общем пуле.
+    DRAIN_MAX_SEC = 2.0
+
     def __init__(self, url: str, width: int,
                  crop: tuple[float, float, float, float] | None,
                  fps: float, reconnect_delay: float = 2.0,
@@ -291,6 +296,12 @@ class FFmpegStream:
         self._proc: subprocess.Popen | None = None
         self._buffer = bytearray()
         self._restarts = 0
+        # Счётчик выброшенных устаревших кадров: по нему видно в журнале,
+        # что поток отставал и очередь сбрасывалась.
+        self._stale_skipped = 0
+        self._last_skip_log = 0.0
+        # Адрес без пароля — только он попадает в журнал.
+        self._safe_url = re.sub(r"//[^@/]+@", "//***@", url)
 
     def _build_cmd(self) -> list[str]:
         filters = []
@@ -361,11 +372,77 @@ class FFmpegStream:
         self._proc = None
 
     def read_frame(self, timeout: float = 10.0) -> bytes | None:
-        """Читает один JPEG-кадр из потока.
+        """Читает один JPEG-кадр из потока — самый свежий из готовых.
 
         Возвращает None, если ffmpeg завершился или не отдал кадр за отведённое
         время — вызывающий код перезапускает поток.
         """
+        frame = self._read_one(timeout)
+        if frame is None:
+            return None
+        return self._drain_to_newest(frame)
+
+    def _drain_to_newest(self, newest: bytes) -> bytes:
+        """Забирает из трубы всё, что уже готово, и отдаёт последний кадр.
+
+        Зачем. У постоянного потока нет предела по задержке: труба копит
+        кадры, и если читатель отстал хоть раз (перезапуск камеры, пауза
+        публикации, загрузка машины), отставание остаётся НАВСЕГДА — ffmpeg
+        продолжает писать впереди, а мы читаем ту же очередь. Замер
+        12.12.2026 на живом стенде: кадр камеры 192.168.1.8 приходил в
+        детектор на 86 секунд позже реальности при полностью исправном
+        потоке (свежий кадр от go2rtc — 2 с), а на другой камере — 8 с.
+        Именно это и выглядит как «рамка появляется с задержкой и стоит не
+        там, где объект».
+
+        Дозабор «что готово прямо сейчас» сбрасывает очередь: лишние кадры
+        выбрасываются, дальше в детектор идёт свежий. Ограничение по времени
+        нужно, чтобы разбор большой очереди не задерживал остальные камеры:
+        остаток доберётся следующим вызовом.
+        """
+        stdout = self._proc.stdout if self._proc is not None else None
+        if stdout is None:
+            return newest
+
+        dropped = 0
+        deadline = time.monotonic() + self.DRAIN_MAX_SEC
+        while time.monotonic() < deadline:
+            try:
+                ready, _, _ = select.select([stdout], [], [], 0)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                break
+            chunk = stdout.read1(65536)
+            if not chunk:
+                break
+            self._buffer.extend(chunk)
+            while True:
+                end = self._buffer.find(b"\xff\xd9")
+                if end < 0:
+                    break
+                candidate = bytes(self._buffer[: end + 2])
+                del self._buffer[: end + 2]
+                start = candidate.find(b"\xff\xd8")
+                if start >= 0:
+                    newest = candidate[start:]
+                    dropped += 1
+
+        if dropped > 1:
+            self._stale_skipped += dropped - 1
+            # Пишем не на каждый кадр: при большой очереди строк было бы
+            # столько же, сколько выброшенных кадров.
+            now = time.monotonic()
+            if now - self._last_skip_log > 30:
+                self._last_skip_log = now
+                logger.warning(
+                    f"{self._safe_url}: очередь кадров сброшена, "
+                    f"пропущено {dropped - 1} устаревших кадров "
+                    f"(всего {self._stale_skipped})")
+        return newest
+
+    def _read_one(self, timeout: float = 10.0) -> bytes | None:
+        """Читает один JPEG-кадр из потока, не заглядывая дальше него."""
         if self._proc is None or self._proc.poll() is not None:
             return None
         stdout = self._proc.stdout
@@ -483,6 +560,11 @@ class FramePublisher:
         # смена настройки в карточке применялась без перезапуска сервиса:
         # задача камеры пересоздаётся, когда источник меняется.
         self.sources: dict[str, str] = {}
+        # Применённая зона номеров по камерам: по ней видно, что оператор
+        # перерисовал зону и поток вырезки надо пересоздать. Без этого новая
+        # зона действовала только после перезапуска сервиса — и выглядело
+        # это как «поправил зону, а номера не читаются».
+        self.plate_zones: dict[str, tuple[float, float, float, float] | None] = {}
         self.ffmpeg_timeout = ffmpeg_timeout
         # Снимки событий «по запросу»: детектор просит кадр основного
         # потока, а мы отдаём его отдельным сообщением.
@@ -681,6 +763,7 @@ class FramePublisher:
             if cam_id not in wanted:
                 self.tasks.pop(key).cancel()
                 self.sources.pop(cam_id, None)
+                self.plate_zones.pop(cam_id, None)
                 logger.info(f"[{cam_id[:8]}] камера удалена — публикация остановлена")
 
         # Запускаем воркеры для новых камер.
@@ -730,14 +813,27 @@ class FramePublisher:
         # номер занимает в таком кадре заметно больше места.
         for cam_id, cam in wanted.items():
             key = f"{cam_id}:plate"
+            now_zone = zone_box(cam.get("plate_zone") or [])
+            applied_zone = self.plate_zones.get(cam_id)
+            # Оператор перерисовал зону номеров — вырезка ffmpeg строится по
+            # ней один раз при запуске, поэтому поток пересоздаём: иначе до
+            # перезапуска сервиса кадры режутся по старой зоне.
+            if key in self.tasks and applied_zone is not None and applied_zone != now_zone:
+                self.tasks.pop(key).cancel()
+                logger.info(
+                    f"[{cam_id[:8]}] {cam['name']}: зона номеров изменена, "
+                    f"поток перезапускается"
+                )
             if cam.get("wants_plates") and key not in self.tasks:
                 self.tasks[key] = asyncio.create_task(self._plate_loop(cam))
+                self.plate_zones[cam_id] = now_zone
                 logger.info(
                     f"[{cam_id[:8]}] {cam['name']}: быстрый поток номеров запущен "
                     f"({self.plate_fps:.0f} кадров/с)"
                 )
             elif not cam.get("wants_plates") and key in self.tasks:
                 self.tasks.pop(key).cancel()
+                self.plate_zones.pop(cam_id, None)
 
         self.cameras = cameras
         logger.info(f"камер в работе: {len(wanted)}, потоков: {len(self.tasks)}")

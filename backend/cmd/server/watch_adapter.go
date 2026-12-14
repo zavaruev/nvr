@@ -58,8 +58,22 @@ type watchDeliverer struct {
 }
 
 // DeliverWatch отправляет адресное уведомление.
+//
+// Одна задача может требовать несколько каналов: человек хочет и в
+// телеграм, и в приложение сразу. Каналы различаются получателем: у
+// Telegram это чат, у приложения — пользователь, у MAX — чат из общих
+// настроек уведомлений (личного адресата у MAX в системе нет).
+// Неудача одного канала не отменяет остальные: «в телеграм не ушло» не
+// повод молчать в приложении.
 func (d watchDeliverer) DeliverWatch(ctx context.Context, hit watcher.Hit) {
 	if d.notifier == nil {
+		return
+	}
+
+	channels := watcher.ChannelsFor(hit.Task)
+	if len(channels) == 0 {
+		log.Warn().Str("task", hit.Task.ID.String()).
+			Msg("watch: у задачи не задан ни один канал доставки")
 		return
 	}
 
@@ -77,31 +91,48 @@ func (d watchDeliverer) DeliverWatch(ctx context.Context, hit watcher.Hit) {
 		Snapshot:     hit.Snapshot,
 		SendSnapshot: hit.SendSnapshot,
 		Suppressed:   hit.SuppressedCount,
+		Text:         hit.Task.MessageText,
 	}
 
-	var err error
-	if hit.Task.Channel == "push" {
-		// В приложении адресат — пользователь, а не чат.
-		userID, parseErr := uuid.Parse(hit.Task.Target)
-		if parseErr != nil {
-			err = parseErr
-		} else {
-			err = d.notifier.SendWatchPush(ctx, alert, userID)
+	for _, channel := range channels {
+		// Озвучка на динамике камеры доставляется не здесь: она звучит в
+		// момент сопоставления задачи (см. watcher.Observe), где известно
+		// событие и камера. Здесь её только пропускаем, иначе на канал
+		// «tts» улетело бы сообщение в мессенджер.
+		if channel == "tts" {
+			continue
 		}
-	} else {
-		err = d.notifier.SendWatchAlert(ctx, alert)
-	}
+		alert.Channel = channel
+		var err error
+		switch channel {
+		case "push":
+			// В приложении адресат — пользователь, а не чат.
+			userID, parseErr := uuid.Parse(hit.Task.Target)
+			if parseErr != nil {
+				err = parseErr
+			} else {
+				err = d.notifier.SendWatchPush(ctx, alert, userID)
+			}
+		case "max":
+			// Адресат MAX берётся из общих настроек уведомлений: личного
+			// чата у задачи нет, и придумывать его в форме нечего.
+			err = d.notifier.SendWatchMax(ctx, alert)
+		default:
+			err = d.notifier.SendWatchAlert(ctx, alert)
+		}
 
-	// Снимок уже доставлен; если задача просит видео, ждём клип отдельным
-	// сообщением. Ожидание не задерживает саму тревогу.
-	if err == nil && hit.Task.SendClip && hit.Task.Channel != "push" {
-		d.notifier.NotifyWatchClipWait(ctx, alert)
-	}
+		// Снимок уже доставлен; если задача просит видео, ждём клип
+		// отдельным сообщением. Ожидание не задерживает саму тревогу.
+		if err == nil && hit.Task.SendClip && channel != "push" {
+			d.notifier.NotifyWatchClipWait(ctx, alert)
+		}
 
-	if err != nil {
-		// Ошибка доставки не должна ломать поток событий: задача остаётся
-		// активной, и следующее событие будет новой попыткой.
-		log.Warn().Err(err).Str("task", hit.Task.ID.String()).
-			Msg("watch: уведомление не доставлено")
+		if err != nil {
+			// Ошибка доставки не должна ломать поток событий: задача
+			// остаётся активной, и следующее событие будет новой попыткой.
+			log.Warn().Err(err).Str("task", hit.Task.ID.String()).
+				Str("channel", channel).
+				Msg("watch: уведомление не доставлено")
+		}
 	}
 }

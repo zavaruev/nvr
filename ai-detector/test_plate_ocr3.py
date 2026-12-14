@@ -516,9 +516,9 @@ finally:
 saved = env_set(PLATE_OCR_ENGINE="", PLATE_OCR3_THRESHOLD="abc")
 try:
     rec = recognition.PlateRecognizer(region="ru")
-    check("движок не выбран — порог не парсится вовсе",
-          near(rec.ocr3_threshold, 0.6) and
-          rec.ocr_engine == "fast-plate-ocr", rec.ocr_engine)
+    check("пустая переменная — дефолт ocr3, кривой порог не валит старт",
+          rec.ocr_engine == "ocr3" and near(rec.ocr3_threshold, 0.6),
+          rec.ocr_engine)
 finally:
     env_restore(saved)
 

@@ -11,6 +11,8 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/nvr/backend/internal/watcher"
+
+	"github.com/rs/zerolog/log"
 )
 
 // Ответ для мобильного приложения.
@@ -85,10 +87,22 @@ func (b *Bot) AnswerForClient(ctx context.Context, question string) ClientAnswer
 // пользователь, а не чат Telegram. Без него «мои задачи» не знали бы,
 // чьи именно, а созданная задача не имела бы получателя.
 func (b *Bot) AnswerForClientAs(ctx context.Context, question string, userID uuid.UUID) ClientAnswer {
+	return b.AnswerForClientScopeAs(ctx, question, userID, uuid.Nil)
+}
+
+// AnswerForClientScopeAs отвечает в пределах одной камеры.
+//
+// Зачем область. В карточке камеры человек уже смотрит на неё, и заставлять
+// его называть камеру словами — лишняя работа и лишняя ошибка: голосовое
+// распознавание путает названия («забор» → «замор»). С областью вопрос
+// «что было за час» звучит естественно и не требует ни одного имени.
+//
+// cameraID == uuid.Nil означает «по всей системе», как раньше.
+func (b *Bot) AnswerForClientScopeAs(ctx context.Context, question string, userID, cameraID uuid.UUID) ClientAnswer {
 	if userID == uuid.Nil {
-		return b.AnswerForClient(ctx, question)
+		return b.answerForClientScoped(ctx, question, "", "", cameraID)
 	}
-	return b.answerForClient(ctx, question, "push", userID.String())
+	return b.answerForClientScoped(ctx, question, "push", userID.String(), cameraID)
 }
 
 // answerForClient — общая реализация ответа для приложения.
@@ -97,7 +111,17 @@ func (b *Bot) AnswerForClientAs(ctx context.Context, question string, userID uui
 // (например, старая версия клиента): тогда команды задач недоступны, а
 // остальные ответы работают как раньше.
 func (b *Bot) answerForClient(ctx context.Context, question, watchChannel, watchTarget string) ClientAnswer {
+	return b.answerForClientScoped(ctx, question, watchChannel, watchTarget, uuid.Nil)
+}
+
+// answerForClientScoped — общая реализация ответа с областью камеры.
+func (b *Bot) answerForClientScoped(ctx context.Context, question, watchChannel, watchTarget string, cameraID uuid.UUID) ClientAnswer {
 	botCfg := b.botSettings(ctx)
+
+	// Вопрос — на уровне debug: по умолчанию не пишется, но включается
+	// уровнем журнала, когда нужно понять, почему помощник понял не так.
+	log.Debug().Str("question", question).Str("channel", watchChannel).
+		Msg("помощник: вопрос")
 
 	if watchTarget != "" {
 		if proposal, text, ok := b.watchProposal(ctx, watchChannel, watchTarget, question); ok {
@@ -113,7 +137,7 @@ func (b *Bot) answerForClient(ctx context.Context, question, watchChannel, watch
 		return ClientAnswer{Text: reply}
 	}
 
-	if result := b.resolveMedia(ctx, question); result.Handled {
+	if result := b.resolveMediaScoped(ctx, question, cameraID); result.Handled {
 		if result.Payload != nil {
 			caption := plainText(result.Payload.Caption)
 			return ClientAnswer{
@@ -129,6 +153,30 @@ func (b *Bot) answerForClient(ctx context.Context, question, watchChannel, watch
 			}
 		}
 		return ClientAnswer{Text: plainText(result.Message)}
+	}
+
+	// Поиск по описанию — после просьб про медиа.
+	//
+	// Порядок важен: «покажи видео с курятника» начинается с «покажи», и если
+	// проверять поиск раньше, оно уйдёт в архив и ответит «не нашёл», хотя
+	// человек просил конкретную камеру. Сначала явная камера, потом слова.
+	if result := b.searchMediaScoped(ctx, question, cameraID); result.Handled && result.Payload != nil {
+		payload := result.Payload
+		return ClientAnswer{
+			Text: plainText(payload.Caption),
+			Media: &ClientMedia{
+				Kind:        payload.Kind,
+				Caption:     plainText(payload.Caption),
+				Camera:      payload.CameraName,
+				When:        payload.When,
+				RecordingID: uuidString(payload.RecordingID),
+				EventID:     uuidString(payload.EventID),
+			},
+		}
+	}
+
+	if reply, ok := b.searchAnswerScoped(ctx, question, cameraID); ok {
+		return ClientAnswer{Text: reply}
 	}
 
 	return ClientAnswer{Text: plainText(b.answer(ctx, question, botCfg))}

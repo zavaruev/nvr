@@ -18,6 +18,21 @@ func NewRetentionRepo(db *pgxpool.Pool) *RetentionRepo {
 	return &RetentionRepo{db: db}
 }
 
+// ArchiveBytes возвращает суммарный размер архива по данным о записях.
+//
+// Нужен очистке по месту: прежде чем удалять записи, надо знать, сколько
+// занимает сам архив. Иначе не отличить «диск заполнил архив» от «диск
+// заполнило что-то другое», и архив вычищается впустую (случай 13.12.2026:
+// место занял кеш сборки Docker, а удалились все записи).
+func (r *RetentionRepo) ArchiveBytes(ctx context.Context) (int64, error) {
+	var n int64
+	if err := r.db.QueryRow(ctx,
+		`SELECT COALESCE(SUM(file_size), 0) FROM recordings`).Scan(&n); err != nil {
+		return 0, fmt.Errorf("sum recordings size: %w", err)
+	}
+	return n, nil
+}
+
 // ExpiredRecordings возвращает завершённые записи старше cutoff.
 func (r *RetentionRepo) ExpiredRecordings(ctx context.Context, cutoff time.Time) ([]domain.ExpiredItem, error) {
 	const q = `
@@ -138,4 +153,17 @@ func (r *RetentionRepo) StorageUsage(ctx context.Context) (recordingsBytes, snap
 		return 0, 0, fmt.Errorf("count snapshots: %w", err)
 	}
 	return recordingsBytes, snapshotsCount, nil
+}
+
+// PruneHeatmap удаляет клетки тепловой карты старше cutoff.
+//
+// Возвращает число удалённых строк: по нему видно в журнале, работала ли
+// очистка, — иначе «карта не растёт» и «очистка молча ничего не делает»
+// неотличимы.
+func (r *RetentionRepo) PruneHeatmap(ctx context.Context, cutoff time.Time) (int64, error) {
+	tag, err := r.db.Exec(ctx, `DELETE FROM heatmap_cells WHERE bucket < $1`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }

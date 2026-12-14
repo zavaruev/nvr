@@ -34,6 +34,10 @@ func TestFilterVehicleAttributes(t *testing.T) {
 		"vehicle_year_from":        2012,
 		"vehicle_year_to":          2026,
 		"vehicle_year_confidence":  0.1,
+		// Тип кузова — от IR-детектора номеров, не от движка атрибутики:
+		// уверенность — оценка рамки машины в том же проходе.
+		"vehicle_kind":             "van",
+		"vehicle_kind_confidence":  0.93,
 	}
 
 	cases := []struct {
@@ -45,20 +49,26 @@ func TestFilterVehicleAttributes(t *testing.T) {
 		{
 			name:    "политики нет — сохраняем всё как пришло",
 			policy:  nil,
-			keep:    []string{"plate_text", "color", "vehicle_make", "vehicle_year_from"},
+			keep:    []string{"plate_text", "color", "vehicle_make", "vehicle_year_from", "vehicle_kind"},
 			dropped: nil,
 		},
 		{
 			name:    "приём выключен — атрибуты машины выбрасываются целиком",
 			policy:  stubVehiclePolicy{enabled: false},
 			keep:    []string{"plate_text", "color"},
-			dropped: []string{"vehicle_make", "vehicle_color", "vehicle_year_from", "vehicle_year_confidence"},
+			dropped: []string{"vehicle_make", "vehicle_color", "vehicle_year_from", "vehicle_year_confidence", "vehicle_kind", "vehicle_kind_confidence"},
 		},
 		{
 			name:    "порог отсекает слабую группу, сильную оставляет",
 			policy:  stubVehiclePolicy{enabled: true, minConfidence: 0.5},
-			keep:    []string{"plate_text", "vehicle_make", "vehicle_model", "vehicle_color"},
+			keep:    []string{"plate_text", "vehicle_make", "vehicle_model", "vehicle_color", "vehicle_kind"},
 			dropped: []string{"vehicle_year_from", "vehicle_year_to", "vehicle_year_confidence"},
+		},
+		{
+			name:    "тип кузова ниже порога уходит вместе со своей уверенностью",
+			policy:  stubVehiclePolicy{enabled: true, minConfidence: 0.95},
+			keep:    []string{"plate_text"},
+			dropped: []string{"vehicle_make", "vehicle_kind", "vehicle_kind_confidence", "vehicle_color_confidence"},
 		},
 	}
 
@@ -92,6 +102,7 @@ func TestFilterVehicleAttributesKeepsOtherKeys(t *testing.T) {
 		"color":        "blue",
 		"color_top":    "black",
 		"vehicle_make": "Kia",
+		"vehicle_kind": "sedan",
 	})
 	if got["plate_text"] != "А123ВС77" || got["color"] != "blue" || got["color_top"] != "black" {
 		t.Fatalf("посторонние признаки потеряны: %v", got)
@@ -99,7 +110,9 @@ func TestFilterVehicleAttributesKeepsOtherKeys(t *testing.T) {
 	if _, ok := got["confidence"]; !ok {
 		t.Fatalf("confidence потерян: %v", got)
 	}
-	if _, ok := got["vehicle_make"]; ok {
-		t.Fatalf("vehicle_make должен быть отброшен: %v", got)
+	for _, key := range []string{"vehicle_make", "vehicle_kind"} {
+		if _, ok := got[key]; ok {
+			t.Fatalf("%s должен быть отброшен: %v", key, got)
+		}
 	}
 }

@@ -14,6 +14,8 @@ from typing import Optional
 import psycopg2
 from psycopg2.extras import RealDictCursor
 
+from plate_confirm import edit_distance_at_most_one
+
 logger = logging.getLogger("ai-detector.settings")
 
 # Как часто перечитывать настройки из БД (сек).
@@ -71,6 +73,12 @@ class DetectionConfig:
     # Сколько секунд объект должен простоять на месте, чтобы перестать
     # считаться целью. 0 — проверка выключена.
     static_seconds: float = 0.0
+    # Забытые предметы: сколько секунд предмет должен простоять без человека
+    # рядом, чтобы считаться забытым. 0 — режим выключен.
+    abandoned_seconds: int = 0
+    # Какие классы предметов считаются «забываемыми». Пусто при включённом
+    # режиме — все классы из object_classes.
+    abandoned_classes: list[str] = field(default_factory=list)
     # Порог уверенности человека в кадре для запуска распознавания лиц.
     face_min_confidence: float = 0.6
     # Требовать ли человека в кадре перед распознаванием лиц.
@@ -148,6 +156,10 @@ class DetectionConfigStore:
         # событие, а не по одному на каждое распознавание (см.
         # plate_reported_recently).
         self._plate_reported: dict[str, dict[str, float]] = {}
+        # Последнее прочтение номера на камере: камера -> (текст, когда).
+        # Нужно, чтобы серия кадров одного проезда не давала пачку событий
+        # (см. plate_reported_recently).
+        self._plate_last_text: dict[str, tuple[str, float]] = {}
 
     def get(self, camera_id: str) -> Optional[DetectionConfig]:
         """Настройки камеры; None — если детекция для неё не настроена/выключена."""
@@ -214,6 +226,8 @@ class DetectionConfigStore:
                            COALESCE(d.ignore_zones, '[]'::jsonb) AS ignore_zones,
                            d.min_object_area, d.max_object_area,
                            d.max_aspect_ratio, d.static_seconds,
+                           COALESCE(d.abandoned_seconds, 0) AS abandoned_seconds,
+                           COALESCE(d.abandoned_classes, ARRAY[]::text[]) AS abandoned_classes,
                            d.face_min_confidence, d.face_requires_person,
                            COALESCE(d.class_thresholds, '{}'::jsonb) AS class_thresholds,
                            COALESCE(d.vehicle_attributes, false) AS vehicle_attributes,
@@ -250,6 +264,8 @@ class DetectionConfigStore:
                         max_object_area=float(row.get("max_object_area") or 0.9),
                         max_aspect_ratio=float(row.get("max_aspect_ratio") or 5.0),
                         static_seconds=float(row.get("static_seconds") or 0.0),
+                        abandoned_seconds=int(row.get("abandoned_seconds") or 0),
+                        abandoned_classes=list(row.get("abandoned_classes") or []),
                         face_min_confidence=float(row.get("face_min_confidence") or 0.6),
                         face_requires_person=bool(
                             row.get("face_requires_person", True)
@@ -492,6 +508,32 @@ class DetectionConfigStore:
         now = time.time()
         seen = self._plate_reported.setdefault(camera_id, {})
 
+        # Серия кадров одного проезда.
+        #
+        # Замер 12.12.2026 на въезде: одна машина за две секунды дала три
+        # прочтения — N136TK114, K136TK142, W136TK144 — и три события с
+        # уведомлениями. Похожестью такие варианты не ловятся: OCR путает не
+        # один символ, а два-три, и общий порог похожести пришлось бы поднять
+        # до опасного — тогда склеятся разные машины с похожими номерами.
+        #
+        # Поэтому здесь два условия сразу: прочтения рядом по времени (кадры
+        # зоны идут пять раз в секунду, вся серия укладывается в секунду-две)
+        # И различаются немногими знаками. Второе условие обязательно: без
+        # него машина, приехавшая следом через секунду, осталась бы без
+        # события, а на въезде это потеря записи.
+        last = self._plate_last_text.get(camera_id)
+        self._plate_last_text[camera_id] = (text, now)
+        if last is not None:
+            prev_text, prev_at = last
+            if (now - prev_at < PLATE_BURST_SEC
+                    and _same_pass_reading(prev_text, text)):
+                # То же прочтение с соседнего кадра: продлеваем «номер в
+                # кадре», чтобы запись не устарела, пока машина стоит, и
+                # подавляем событие.
+                for known in list(seen):
+                    seen[known] = now
+                return True
+
         for known, last in list(seen.items()):
             if now - last >= cfg.cooldown_sec:
                 # Прочтение устарело: машина могла уехать и вернуться, и тогда
@@ -548,21 +590,51 @@ class DetectionConfigStore:
                 del self._plate_reported[camera_id]
 
 
+# Порог «тот же проезд» по времени между прочтениями, сек.
+#
+# Кадры зоны номера идут пять раз в секунду, и одна машина даёт серию
+# вариантов прочтения за секунду-две. Две секунды — граница между дрожанием
+# распознавания и следующей машиной.
+PLATE_BURST_SEC = 2.0
+
+# Сколько знаков может отличаться у прочтений одного проезда.
+#
+# Три — по замеру на въезде: N136TK114, K136TK142 и W136TK144 отличаются
+# двумя-тремя знаками, а это одна машина. Настоящие разные номера в этом же
+# парке (E031PP47 и E011PT47) отличаются двумя — поэтому одной похожести
+# мало, и она работает только вместе с узким окном по времени.
+PLATE_BURST_DIFF = 3
+
+
+def _same_pass_reading(prev: str, curr: str) -> bool:
+    """Похожи ли два прочтения настолько, чтобы считать их одним проездом.
+
+    Сравниваются только строки одной длины: разная длина — это уже другой
+    номер или обрезанное прочтение, и такие случаи разбирает similar_plate
+    с более строгим порогом.
+    """
+    if len(prev) != len(curr):
+        return False
+    return sum(1 for a, b in zip(prev, curr) if a != b) <= PLATE_BURST_DIFF
+
+
 def similar_plate(a: str, b: str) -> bool:
-    """Считает строки «тем же номером» при расхождении в один символ.
+    """Считает строки «тем же номером» при дистанции до одной правки.
 
     Распознавание на соседних кадрах может прочитать одну букву или цифру
     иначе: на живом проезде один и тот же номер выходил как E217HT14 и
     E217HT16. Строгое равенство тогда плодит события, а полное совпадение
     требовать нельзя — настоящий номер так и не подтвердился бы.
 
-    Длина должна совпадать: разные длины — обычно разные номера или мусор.
+    Длины могут отличаться на один символ: усечённое чтение (проглочен
+    последний знак) — это тот же номер. Иначе подтверждение и подавление
+    повторов работали бы на разных строках: событие уходило бы с полным
+    текстом после усечённого, и фильтр повторов его не замечал.
+
+    Дальше одной правки — разные номера: E031PP47 и E011PT47 отличаются
+    двумя знаками, и в парке это действительно два разных белых фургона.
     """
-    if a == b:
-        return True
-    if len(a) != len(b):
-        return False
-    return sum(1 for x, y in zip(a, b) if x != y) <= 1
+    return edit_distance_at_most_one(a, b)
 
 
 # Классы событий, которые приходят от движков распознавания. У них

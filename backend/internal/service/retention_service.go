@@ -14,6 +14,12 @@ import (
 	"github.com/rs/zerolog/log"
 )
 
+// heatmapRetentionDays — сколько хранить тепловую карту.
+//
+// Отдельно от глубины хранения записей: карта — это сводка, а не запись, и
+// её срок не должен зависеть от того, сколько дней хранится архив.
+const heatmapRetentionDays = 90
+
 // RetentionService удаляет устаревшие снимки и записи по глубине хранения
 // из настроек сервера. Работает и с MinIO, и с локальным диском.
 type RetentionService struct {
@@ -34,8 +40,13 @@ type RetentionDB interface {
 	// OldestRecordings возвращает N самых старых записей — для очистки по
 	// свободному месту, когда срок хранения ещё не истёк.
 	OldestRecordings(ctx context.Context, limit int) ([]domain.ExpiredItem, error)
+	// ArchiveBytes — суммарный размер архива: нужен, чтобы не вычищать его
+	// впустую, когда место на диске занято не записями.
+	ArchiveBytes(ctx context.Context) (int64, error)
 	// DeleteRecordings удаляет записи по id.
 	DeleteRecordings(ctx context.Context, ids []string) error
+	// PruneHeatmap удаляет клетки тепловой карты старше cutoff.
+	PruneHeatmap(ctx context.Context, cutoff time.Time) (int64, error)
 	// ClearEventSnapshots обнуляет ссылки на снимки у событий.
 	ClearEventSnapshots(ctx context.Context, ids []string) error
 }
@@ -100,6 +111,16 @@ func (r *RetentionService) RunOnce(ctx context.Context, settings *domain.ServerS
 		}
 	}
 
+	// Тепловая карта: клетки старше heatmapRetentionDays. Срок свой, а не из
+	// настроек: карта — это сводка, а не запись, и хранить её столько же,
+	// сколько архив, незачем; но и терять через неделю жалко.
+	if n, err := r.db.PruneHeatmap(ctx, time.Now().AddDate(0, 0, -heatmapRetentionDays)); err != nil {
+		log.Warn().Err(err).Msg("очистка: не удалось удалить старые тепловые карты")
+	} else if n > 0 {
+		deleted++ // считаем как удалённую единицу: отчёт «что убрано» общий
+		log.Info().Int64("rows", n).Msg("очистка: удалены старые тепловые карты")
+	}
+
 	// Предел заполнения диска проверяем последним: сначала убираем то, у чего
 	// истёк срок, и только потом трогаем записи, которые ещё «молодые».
 	if n, freedBytes := r.enforceDiskLimit(ctx, settings.Storage); n > 0 {
@@ -128,6 +149,14 @@ func (r *RetentionService) CheckDisk(ctx context.Context, settings *domain.Serve
 // останавливается всё сразу — Postgres не может записать даже lock-файл
 // (случай 07.12.2026). Свободное место важнее срока: лучше потерять старый
 // час архива, чем сервер целиком.
+//
+// Удаление идёт как в регистраторе: самыми старыми записями, порциями, до
+// нужного запаса. Но у архива есть пол — доля раздела, ниже которой мы его
+// не срезаем. Без пола получалось так (13.12.2026): раздел забил кеш сборки
+// Docker, очистка честно удаляла записи одну за другой, дошла до последней
+// и только после этого написала «место занято не записями». Человек при
+// этом остался без архива вообще. Теперь при таком раскладе мы не трогаем
+// записи вовсе и сразу говорим, кто занял место.
 func (r *RetentionService) enforceDiskLimit(ctx context.Context, cfg domain.StorageConfig) (int, int64) {
 	if r.db == nil || cfg.MaxUsedPercent <= 0 {
 		return 0, 0
@@ -138,7 +167,7 @@ func (r *RetentionService) enforceDiskLimit(ctx context.Context, cfg domain.Stor
 	}
 
 	path := archiveRoot(cfg.LocalPath)
-	used, _, _, ok := diskUsage(path)
+	used, total, free, ok := diskUsage(path)
 	if !ok || used <= cfg.MaxUsedPercent {
 		return 0, 0
 	}
@@ -150,11 +179,37 @@ func (r *RetentionService) enforceDiskLimit(ctx context.Context, cfg domain.Stor
 		target = 10
 	}
 
+	// Пол архива — 1% раздела, но не меньше 512 МиБ и не больше четверти
+	// раздела: на маленьком диске процент слишком мал, чтобы что-то значить,
+	// а на большом 1% уже десятки гигабайт.
+	minKeep := archiveKeepMinimum(total)
+
+	archiveBytes, err := r.db.ArchiveBytes(ctx)
+	if err != nil {
+		// Без размера архива удалять нельзя: можно снова снести всё.
+		log.Warn().Err(err).Msg("очистка по месту: не удалось узнать размер архива, записи не трогаю")
+		r.warnDiskFull(path, used, cfg.MaxUsedPercent, total, free, 0)
+		return 0, 0
+	}
+	if archiveBytes <= minKeep {
+		// Место занято не архивом — удаление записей ничего не даст.
+		log.Warn().Int64("archive_bytes", archiveBytes).Int64("keep_min_bytes", minKeep).
+			Float64("used_percent", used).Float64("limit_percent", cfg.MaxUsedPercent).
+			Msg("очистка по месту: архив уже меньше неснижаемого остатка, записи не удаляю")
+		r.warnDiskFull(path, used, cfg.MaxUsedPercent, total, free, 0)
+		return 0, 0
+	}
+
 	deleted, freed := 0, int64(0)
 	const batch = 50
 	for iter := 0; iter < 200; iter++ {
 		used, _, _, ok = diskUsage(path)
 		if !ok || used <= target {
+			break
+		}
+		// Пол проверяем до чтения порции: остаток архива после удаления
+		// не должен опуститься ниже неснижаемого.
+		if archiveBytes-freed <= minKeep {
 			break
 		}
 		items, err := r.db.OldestRecordings(ctx, batch)
@@ -168,7 +223,11 @@ func (r *RetentionService) enforceDiskLimit(ctx context.Context, cfg domain.Stor
 
 		ids := make([]string, 0, len(items))
 		for _, it := range items {
-			freed += r.removeFile(ctx, it.Path)
+			// Файла может уже не быть (удалён вручную) — тогда размер
+			// остаётся неизвестным, и пол мы не сдвигаем.
+			if sz := r.removeFile(ctx, it.Path); sz > 0 {
+				freed += sz
+			}
 			ids = append(ids, it.ID)
 		}
 		if err := r.db.DeleteRecordings(ctx, ids); err != nil {
@@ -194,6 +253,25 @@ func (r *RetentionService) enforceDiskLimit(ctx context.Context, cfg domain.Stor
 	return deleted, freed
 }
 
+// archiveKeepMinimum — неснижаемый остаток архива для раздела такого размера.
+//
+// Смысл пола: при переполненном диске очистка не должна сносить архив до
+// последней записи, если место занял не он. Берём 1% раздела: на диске в
+// терабайт это 10 ГБ архива, которые всегда остаются. На маленьком разделе
+// процент слишком мал, поэтому есть нижняя граница в 512 МиБ; и на совсем
+// маленьком разделе пол не может превышать его четверти — иначе очистка
+// вообще не смогла бы освободить место.
+func archiveKeepMinimum(totalBytes int64) int64 {
+	minKeep := totalBytes / 100
+	if minKeep < 512<<20 {
+		minKeep = 512 << 20
+	}
+	if quarter := totalBytes / 4; minKeep > quarter {
+		minKeep = quarter
+	}
+	return minKeep
+}
+
 // warnDiskFull пишет предупреждение не чаще раза в час: проверка идёт
 // каждые пять минут, и без ограничения журнал превратился бы в поток
 // одинаковых строк, среди которых не видно настоящих проблем.
@@ -206,11 +284,10 @@ func (r *RetentionService) warnDiskFull(path string, used, limit float64, total,
 	r.lastDiskWarn = time.Now()
 	r.warnMu.Unlock()
 
-	const gib = float64(1 << 30)
 	log.Error().Str("path", path).
 		Float64("used_percent", used).Float64("limit_percent", limit).
 		Int64("total_bytes", total).Int64("free_bytes", free).Int("deleted", deleted).
-		Msg("очистка по месту: архив уже удалён, но диск всё равно заполнен — " +
+		Msg("очистка по месту: диск заполнен, но освобождать нечего — " +
 			"место занято не записями (проверьте кеш сборки Docker и журналы)")
 }
 

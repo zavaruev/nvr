@@ -103,7 +103,16 @@ type RouterConfig struct {
 	Scanner          *service.CameraScanner
 	VideoRepo        *miniorepo.VideoRepo
 	StorageSvc       *service.StorageService
-	RetentionSvc     *service.RetentionService
+	// PlateSourceStream — поток, из которого публикатор кадров вырезает зону
+	// номеров (main/sub). Нужно интерфейсу: зону рисуют по тому же кадру.
+	PlateSourceStream string
+	// S3Endpoint, S3StatsURL и S3VolumeMB — сведения о внешнем хранилище для
+	// панели: куда пишется архив, сколько там места и где об этом спрашивать.
+	// Пустые значения означают локальный диск — тогда они не нужны.
+	S3Endpoint   string
+	S3StatsURL   string
+	S3VolumeMB   int
+	RetentionSvc *service.RetentionService
 	// Embedder — модель «текст → вектор» для поиска по архиву по смыслу.
 	// nil означает, что модель недоступна: поиск по картинке выключен,
 	// а остальной архив работает как раньше.
@@ -397,7 +406,10 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	// СКУД: контроллеры, двери и журнал проходов.
 	acsH = acsH.WithGuard(accessGuard)
 	acsAccessH = acsAccessH.WithGuard(accessGuard)
-	statsH := handlers.NewStatsHandler(cfg.DB, cfg.SysReader, cfg.HostAgent, cfg.SipStatus)
+	statsH := handlers.NewStatsHandler(cfg.DB, cfg.SysReader, cfg.HostAgent, cfg.SipStatus).
+		WithObjectStorage(cfg.StorageSvc, cfg.S3Endpoint, cfg.S3StatsURL, cfg.S3VolumeMB)
+	// Тепловая карта: где и сколько времени находятся люди.
+	heatmapH := handlers.NewHeatmapHandler(cfg.DB).WithGuard(accessGuard)
 	// Статистика детекции — отдельный обработчик: здесь не железо, а работа
 	// системы (что сработало, где и почему). Ограничение по камерам то же,
 	// что у журнала событий: нагрузку скрытых камер оператор видеть не должен.
@@ -429,7 +441,7 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	// доступа к docker намеренно (см. handlers/updates.go).
 	detEnginesH := handlers.NewDetectionEnginesHandler(
 		postgres.NewDetectionSettingsRepo(cfg.DB), cfg.HostAgent, cfg.InstallDir,
-	)
+	).WithPlateStream(cfg.PlateSourceStream)
 
 	recogH := handlers.NewRecognitionHandler(postgres.NewRecognitionRepo(cfg.DB))
 	if cfg.StorageSvc != nil {
@@ -861,6 +873,14 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			// за период, отдельно по направлениям. Нужен, чтобы работу
 			// линии было видно сразу, а не только в списке событий.
 			r.Get("/cameras/{id}/crossings", eventH.CrossingStats)
+			// Подсчёт посетителей: вход и выход по линии, по интервалам и в
+			// сводке по камерам. Отдельно от /crossings: тот считает всё по
+			// одной камере «здесь и сейчас», а здесь — динамика за период и
+			// разбивка по часам/дням для графика.
+			r.Get("/visitors", eventH.Visitors)
+			r.Get("/visitors/summary", eventH.VisitorsSummary)
+			// Тепловая карта камеры: где подолгу стоят люди.
+			r.Get("/heatmap", heatmapH.Get)
 			// Запись, внутри которой произошло событие: приложение по
 			// нажатию на событие сразу открывает видео этого момента.
 			r.Get("/events/{id}/recording", recH.ByEvent)

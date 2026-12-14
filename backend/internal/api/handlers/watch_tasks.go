@@ -44,7 +44,7 @@ func (h *WatchTaskHandler) List(w http.ResponseWriter, r *http.Request) {
 		err   error
 	)
 	if user := middleware.UserFromContext(r.Context()); user != nil {
-		items, err = h.svc.ListForTarget(r.Context(), "push", user.ID.String())
+		items, err = h.svc.ListForOwner(r.Context(), user.ID)
 	} else {
 		// Без учётной записи (служебный клиент) отдаём всё: это внутренний
 		// доступ, а не пользовательский экран.
@@ -88,13 +88,25 @@ func (h *WatchTaskHandler) Create(w http.ResponseWriter, r *http.Request) {
 	// Адресат push всегда владелец токена: иначе приложение могло бы
 	// подписать другого человека на события, к которым тот не имеет
 	// отношения. Сервер подставляет получателя сам.
-	if strings.EqualFold(strings.TrimSpace(input.Channel), "push") {
+	//
+	// У задачи может быть несколько каналов сразу, поэтому «push» ищем в
+	// списке: в этом случае получатель тоже задаётся сервером, а Telegram и
+	// MAX берут чат из общих настроек уведомлений.
+	wantsPush := strings.EqualFold(strings.TrimSpace(input.Channel), "push")
+	for _, ch := range input.Channels {
+		if strings.EqualFold(strings.TrimSpace(ch), "push") {
+			wantsPush = true
+		}
+	}
+	if wantsPush {
 		if createdBy == uuid.Nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "для задачи в приложении нужен вход"})
 			return
 		}
-		input.Channel = "push"
 		input.Target = createdBy.String()
+		if strings.TrimSpace(input.Channel) == "" {
+			input.Channel = "push"
+		}
 	}
 
 	item, err := h.svc.Create(r.Context(), input, createdBy)
@@ -169,7 +181,7 @@ func (h *WatchTaskHandler) ownsTask(r *http.Request, id uuid.UUID) bool {
 	if user == nil {
 		return true
 	}
-	tasks, err := h.svc.ListForTarget(r.Context(), "push", user.ID.String())
+	tasks, err := h.svc.ListForOwner(r.Context(), user.ID)
 	if err != nil {
 		return false
 	}

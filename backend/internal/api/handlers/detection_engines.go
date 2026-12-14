@@ -32,11 +32,22 @@ type DetectionEnginesHandler struct {
 	// dir — каталог установки для перезапуска. Пусто — агент использует
 	// свой каталог по умолчанию.
 	dir string
+	// plateStream — из какого потока вырезается зона номеров (main/sub).
+	// Значение живёт в окружении, а не в базе: его читает публикатор кадров, и
+	// интерфейсу оно нужно, чтобы рисовать зону по тому же кадру.
+	plateStream string
 }
 
 // NewDetectionEnginesHandler собирает обработчик настроек движков.
 func NewDetectionEnginesHandler(repo DetectionEnginesRepo, agent *hostagent.Client, dir string) *DetectionEnginesHandler {
 	return &DetectionEnginesHandler{repo: repo, agent: agent, dir: dir}
+}
+
+// WithPlateStream сообщает интерфейсу, из какого потока вырезается зона
+// номеров: зону надо рисовать по тому же кадру, иначе она сдвигается.
+func (h *DetectionEnginesHandler) WithPlateStream(stream string) *DetectionEnginesHandler {
+	h.plateStream = stream
+	return h
 }
 
 // Get отдаёт настройки движков вместе с отчётом детектора.
@@ -51,6 +62,9 @@ func (h *DetectionEnginesHandler) Get(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if h.plateStream != "" {
+		settings.Detection.PlateSourceStream = h.plateStream
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings": settings.Detection,

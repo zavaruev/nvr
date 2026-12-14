@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
 	"io/fs"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"github.com/nvr/backend/internal/domain"
 	"github.com/nvr/backend/internal/hostagent"
 	"github.com/nvr/backend/internal/repository/postgres"
+	"github.com/nvr/backend/internal/service"
 	"github.com/nvr/backend/internal/sysinfo"
 )
 
@@ -72,6 +74,18 @@ type StatsHandler struct {
 	storageMu    sync.Mutex
 	storageAt    time.Time
 	storageCache []domain.StorageStat
+
+	// storage проверяет доступность внешнего хранилища. nil допустим — тогда
+	// для S3-хранилища поле Online останется nil («не проверяли»).
+	storage *service.StorageService
+	// s3Endpoint — адрес хранилища для показа оператору: на стенде с двумя
+	// серверами первое, что нужно проверить — куда именно пишется архив.
+	s3Endpoint string
+	// s3StatsURL — API самого хранилища (SeaweedFS master). S3 API не отдаёт
+	// объём, а без него оператор узнает о конце места по остановившейся записи.
+	s3StatsURL string
+	// s3VolumeMB — размер тома в хранилище, переводит количество томов в ГБ.
+	s3VolumeMB int
 }
 
 // NewStatsHandler собирает статистику для панели управления.
@@ -96,6 +110,20 @@ func NewStatsHandler(db *pgxpool.Pool, sys *sysinfo.Reader, hw *hostagent.Client
 	if db != nil {
 		h.settings = postgres.NewDetectionSettingsRepo(db)
 	}
+	return h
+}
+
+// WithObjectStorage подключает сведения о внешнем хранилище: проверку
+// доступности, адрес и источник размера.
+//
+// Отдельным методом, а не аргументом конструктора: обработчик живёт и без
+// S3 (локальный диск), и заводить ради него обязательные параметры значило бы
+// требовать от всех вызовов то, что нужно одному.
+func (h *StatsHandler) WithObjectStorage(storage *service.StorageService, endpoint, statsURL string, volumeMB int) *StatsHandler {
+	h.storage = storage
+	h.s3Endpoint = endpoint
+	h.s3StatsURL = statsURL
+	h.s3VolumeMB = volumeMB
 	return h
 }
 
@@ -246,6 +274,16 @@ func (h *StatsHandler) storageStats(ctx context.Context) []domain.StorageStat {
 			// Для S3 занятое место считает само хранилище. Показывать
 			// вместо него свободное место диска сервера нельзя: цифра
 			// выглядела бы как «архив занимает 40 ГБ», хотя это не так.
+			//
+			// Поэтому здесь три независимых источника: размер архива
+			// и число файлов — из базы (она знает, что мы записали),
+			// доступность — запросом к бакету, объём — API хранилища.
+			// Любой из них может не ответить, и это не должно скрывать
+			// остальные.
+			stat.Endpoint = h.s3Endpoint
+			h.fillArchiveFromDB(ctx, &stat)
+			h.fillS3Health(ctx, &stat)
+			h.fillS3Capacity(ctx, &stat)
 			out = append(out, stat)
 			continue
 		}
@@ -262,6 +300,89 @@ func (h *StatsHandler) storageStats(ctx context.Context) []domain.StorageStat {
 	h.storageCache = out
 	h.storageAt = time.Now()
 	return out
+}
+
+// fillArchiveFromDB считает объём архива по базе.
+//
+// Для S3 обойти бакет и просуммировать объекты нельзя: это тысячи запросов на
+// каждый показ панели. Записи и так внесены в таблицу recordings при
+// сохранении, поэтому суммируем её. Расхождение возможно, если объекты
+// удалили в хранилище вручную — тогда цифра завышена, но она остаётся
+// полезной как «сколько архив занимает по учёту».
+func (h *StatsHandler) fillArchiveFromDB(ctx context.Context, stat *domain.StorageStat) {
+	if h.db == nil || stat.Kind != "recordings" {
+		return
+	}
+	var bytes, files int64
+	if err := h.db.QueryRow(ctx,
+		`SELECT COALESCE(SUM(file_size), 0), COUNT(*) FROM recordings`,
+	).Scan(&bytes, &files); err != nil {
+		return
+	}
+	stat.DataGB = float64(bytes) / float64(1<<30)
+	stat.Files = files
+}
+
+// fillS3Health проверяет, доступно ли внешнее хранилище прямо сейчас.
+func (h *StatsHandler) fillS3Health(ctx context.Context, stat *domain.StorageStat) {
+	if h.storage == nil {
+		return
+	}
+	ok := h.storage.S3Healthy(ctx) == nil
+	stat.Online = &ok
+}
+
+// s3Topology — часть ответа SeaweedFS master /dir/status: количество слотов
+// томов. Размеров в байтах API не отдаёт, поэтому ёмкость считается по числу
+// томов и размеру тома.
+type s3Topology struct {
+	Topology struct {
+		Max  int `json:"Max"`
+		Free int `json:"Free"`
+	} `json:"Topology"`
+}
+
+// fillS3Capacity заполняет объём внешнего хранилища.
+//
+// Значения приблизительные: том — это файл фиксированного размера, и
+// последний том заполнен не полностью. Для ответа «место кончается или нет»
+// такой точности хватает, а точный размер нужен редко.
+func (h *StatsHandler) fillS3Capacity(ctx context.Context, stat *domain.StorageStat) {
+	if h.s3StatsURL == "" || h.s3VolumeMB <= 0 {
+		return
+	}
+	// Короткий таймаут: страница панели обновляется каждые 10 секунд, и
+	// зависший опрос хранилища не должен держать весь ответ.
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, h.s3StatsURL, nil)
+	if err != nil {
+		return
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		log.Debug().Err(err).Msg("не удалось прочитать объём хранилища")
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var topo s3Topology
+	if err := json.NewDecoder(resp.Body).Decode(&topo); err != nil {
+		return
+	}
+	if topo.Topology.Max <= 0 {
+		return
+	}
+	const gib = float64(1 << 30)
+	volumeBytes := float64(h.s3VolumeMB) * float64(1<<20)
+	stat.TotalGB = float64(topo.Topology.Max) * volumeBytes / gib
+	stat.FreeGB = float64(topo.Topology.Free) * volumeBytes / gib
+	stat.UsedGB = stat.TotalGB - stat.FreeGB
+	if stat.TotalGB > 0 {
+		stat.UsedPercent = stat.UsedGB / stat.TotalGB * 100
+	}
 }
 
 // fillDiskUsage заполняет занятое и свободное место раздела, на котором

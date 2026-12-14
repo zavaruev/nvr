@@ -69,6 +69,11 @@ func (h *AssistantHandler) Ask(w http.ResponseWriter, r *http.Request) {
 
 	var req struct {
 		Text string `json:"text"`
+		// CameraID — область вопроса: карточка камеры спрашивает про себя,
+		// и человеку не нужно называть камеру словами. Это важно не только
+		// для удобства: распознавание речи ошибается в названиях («забор» →
+		// «замор»), и без области такие вопросы уходили не туда.
+		CameraID string `json:"camera_id"`
 	}
 	if err := decodeJSONBody(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "некорректный запрос"})
@@ -84,7 +89,7 @@ func (h *AssistantHandler) Ask(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 
-	answer := h.bot.AnswerForClientAs(ctx, text, assistantUserID(r))
+	answer := h.bot.AnswerForClientScopeAs(ctx, text, assistantUserID(r), scopeCamera(req.CameraID, h.guard, r))
 	writeJSON(w, http.StatusOK, answer)
 }
 
@@ -193,13 +198,36 @@ func (h *AssistantHandler) Voice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	answer := h.bot.AnswerForClientAs(ctx, transcript, assistantUserID(r))
+	// Область камеры приходит полем формы, если запись сделана из карточки
+	// камеры: тогда камеру не нужно называть голосом.
+	answer := h.bot.AnswerForClientScopeAs(ctx, transcript, assistantUserID(r),
+		scopeCamera(r.FormValue("camera_id"), h.guard, r))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"transcript": transcript,
 		"text":       answer.Text,
 		"media":      answer.Media,
 		"proposal":   answer.Proposal,
 	})
+}
+
+// scopeCamera проверяет камеру из запроса и превращает её в область вопроса.
+//
+// Пустая строка или кривой идентификатор означают «без области»: отвечать
+// по всей системе. Чужую камеру тоже не берём — права проверяет AccessGuard,
+// и подставлять в вопрос камеру, которую человек не видит, нельзя.
+func scopeCamera(raw string, guard *AccessGuard, r *http.Request) uuid.UUID {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return uuid.Nil
+	}
+	id, err := uuid.Parse(raw)
+	if err != nil {
+		return uuid.Nil
+	}
+	if guard != nil && !guard.Allows(r, id) {
+		return uuid.Nil
+	}
+	return id
 }
 
 // Media отдаёт файл, который помощник прислал в ответ.

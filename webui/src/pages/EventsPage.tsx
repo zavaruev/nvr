@@ -32,6 +32,14 @@ const classColors: Record<string, string> = {
 ///
 /// Подписи лежат в переводах, а не рядом с кодом: класс — часть протокола
 /// распознавания, а текст должен быть на языке оператора.
+/** Типы событий: то, чем событие является, а не какой объект в кадре. */
+const KIND_OPTIONS: { value: string; key: string }[] = [
+  { value: 'object', key: 'eventsPage.kindObject' },
+  { value: 'line', key: 'eventsPage.kindLine' },
+  { value: 'face', key: 'eventsPage.kindFace' },
+  { value: 'plate', key: 'eventsPage.kindPlate' },
+]
+
 const OBJECT_OPTIONS: { value: string; key: string }[] = [
   { value: 'person', key: 'eventsPage.objPerson' },
   { value: 'car', key: 'eventsPage.objCar' },
@@ -79,6 +87,9 @@ export default function EventsPage() {
   const [onlySnapshots, setOnlySnapshots] = useState(false)
   // Класс объекта для фильтра: лицо, номер, человек...
   const [objectClass, setObjectClass] = useState('')
+  // Тип события: «пересечения линии» и «люди» — разные вопросы, и одним
+  // классом объекта их не задать (линия у человека и у машины одна).
+  const [kind, setKind] = useState('')
   // Снимок, открытый на весь экран
   const [preview, setPreview] = useState<DetectionEvent | null>(null)
   // Поиск по распознанному номеру и по имени из справочника. Ищем на сервере:
@@ -117,11 +128,12 @@ export default function EventsPage() {
       page,
       page_size: 20,
       object_class: objectClass || undefined,
+      kind: kind || undefined,
       camera_id: cameraId || undefined,
       from,
       search: searchQuery || undefined,
     }),
-    [page, objectClass, cameraId, periodHours, searchQuery],
+    [page, objectClass, kind, cameraId, periodHours, searchQuery],
   )
 
   /**
@@ -214,6 +226,20 @@ export default function EventsPage() {
           />
           {t('eventsPage.onlySnapshots')}
         </label>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <label style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{t('eventsPage.kindLabel')}</label>
+          <select
+            className="input"
+            style={{ width: 170 }}
+            value={kind}
+            onChange={(e) => { setKind(e.target.value); setPage(1) }}
+          >
+            <option value="">{t('eventsPage.all')}</option>
+            {KIND_OPTIONS.map((o) => (
+              <option key={o.value} value={o.value}>{t(o.key)}</option>
+            ))}
+          </select>
+        </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
           <label style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{t('eventsPage.objectLabel')}</label>
           <select
@@ -309,6 +335,10 @@ export default function EventsPage() {
                 {events.map((ev) => {
                   const Icon = classIcons[ev.object_class] || Eye
                   const color = classColors[ev.object_class] || 'var(--text-secondary)'
+                  // Признаки машины считаются один раз на строку: строка
+                  // собирается из восьми полей метаданных, и вызов в разметке
+                  // повторялся бы при каждой перерисовке списка.
+                  const vehicleText = vehicleAttrsText(vehicleFromMetadata(ev.metadata))
                   return (
                     <tr key={ev.id}>
                       <td style={{ whiteSpace: 'nowrap', fontSize: 13 }}>
@@ -387,7 +417,22 @@ export default function EventsPage() {
                           <span title={ev.caption} style={{ fontStyle: 'italic' }}>
                             {ev.caption}
                           </span>
-                        ) : '—'}
+                        ) : null}
+                        {/* Признаки машины (марка, кузов, цвет, ракурс) есть
+                            сразу — их считает движок атрибутики вместе с
+                            номером, а не зрячая модель. Раньше они выводились
+                            только в окне снимка, и в журнале событие о номере
+                            выглядело как «Описание: —», хотя база знала про
+                            машину всё. */}
+                        {vehicleText && (
+                          <div style={{ marginTop: ev.caption ? 2 : 0, fontWeight: 500 }}>
+                            <span style={{ color: 'var(--text-secondary)' }}>
+                              {t('eventsPage.vehicle')}:{' '}
+                            </span>
+                            {vehicleText}
+                          </div>
+                        )}
+                        {!ev.caption && !vehicleText && '—'}
                       </td>
                       <td>
                         {/* Снимок отдаётся отдельным эндпоинтом: <img> не может

@@ -58,12 +58,98 @@ class PlateProbe:
     только движком mm2 (PLATE_VEHICLE_MAKE=mm2) и только когда рамка
     машины известна. Его отсутствие — нормальное состояние: событие о
     номере полноценно и без него.
+
+    Грубый тип машины (sedan, bus, ...) — отдельное поле vehicle_kind:
+    его даёт IR-детектор номеров в том же проходе, что и рамки (см.
+    plate_detector_ov.py), отдельная модель и движок mm2 не нужны.
+    None — тип в этом кадре не искали. Рядом идёт уверенность рамки
+    машины vehicle_kind_confidence: бэкенд принимает тип и его оценку
+    одной группой, и без оценки приём не отличит уверенный тип от
+    находки наугад.
     """
 
     text: str
     confidence: float
     bbox: dict[str, float] = field(default_factory=dict)
     vehicle: "VehicleAttrs | None" = None
+    vehicle_kind: str | None = None
+    vehicle_kind_confidence: float | None = None
+
+
+def plate_ocr_engine() -> str:
+    """Движок нейро-OCR номеров: выбор или «ocr3» по умолчанию.
+
+    По умолчанию ocr3 — на корпусе 600 кадров он читает 86.0%,
+    лучший вариант cct — 63.5%, а на номерах с трёхзначным регионом
+    разрыв 83.1% против 27.7%. Пустая переменная — не выбор
+    оператора (compose подставляет пустую строку), а явное
+    PLATE_OCR_ENGINE=fast-plate-ocr возвращает стек на cct. Веса
+    ocr3 качает plate_ocr3.ensure_ocr3_model; до их готовности
+    рабочим путём остаётся tesseract.
+    """
+    return os.getenv("PLATE_OCR_ENGINE", "") or "ocr3"
+
+
+def available_ocr_models() -> list[str]:
+    """Какие модели OCR номеров реально лежат на диске.
+
+    Список нужен странице «Детекция»: в выпадающем списке показываем
+    только загруженное. Предложить незагруженную модель нельзя — выбор
+    молча ушёл бы на запасной tesseract, и качество чтения упало бы без
+    единой ошибки в журнале.
+    """
+    models: list[str] = []
+    # ocr3 — IR-модель под РФ/КЗ (OpenVINO, процессор). Показываем, только
+    # когда веса на месте.
+    ocr3_path = os.getenv("PLATE_OCR3_MODEL",
+                          "/app/models/ocr3/saved_model.xml")
+    if os.path.exists(ocr3_path):
+        models.append("ocr3")
+    # Модели fast-plate-ocr лежат в кэше хаба: каталог на модель.
+    cache = os.path.expanduser(
+        os.getenv("FAST_PLATE_OCR_CACHE", "~/.cache/fast-plate-ocr"))
+    try:
+        models.extend(
+            name for name in sorted(os.listdir(cache))
+            if os.path.isdir(os.path.join(cache, name))
+        )
+    except OSError:
+        pass
+    return models
+
+
+def available_plate_detectors() -> list[str]:
+    """Модели поиска области номера, которые есть на диске.
+
+    Расширение решает, каким рантаймом считать: .xml — OpenVINO
+    (только процессор), .pt — torch (может пойти на видеокарту).
+    """
+    default = "/app/models"
+    found: list[str] = []
+    for name in ("yolox_multi.xml", "plate_yolov8n.pt"):
+        path = os.path.join(default, name)
+        if os.path.exists(path):
+            found.append(path)
+    return found
+
+
+def _env_float(name: str, default: float) -> float:
+    """Число из переменной окружения; пустая строка — как незаданная.
+
+    Compose с «${VAR:-}» подставляет пустую строку, когда оператор
+    ничего не выбрал: разбор обязан это переваривать.
+    """
+    raw = os.getenv(name, "").strip()
+    return float(raw) if raw else default
+
+
+def _env_set(name: str) -> bool:
+    """Явный ли override: пустая строка — «не задано», а не выбор.
+
+    Дефолты, привязанные к движку (пороги IR-модели, запас кропа
+    ocr3), включаются только без явного выбора оператора.
+    """
+    return bool(os.getenv(name, "").strip())
 
 
 class FaceRecognizer:
@@ -264,7 +350,8 @@ class PlateRecognizer:
     # прочитано, и ждём следующий кадр.
     OCR_BUDGET_MS = 1000
 
-    def __init__(self, region: str = "ru", device: str = "auto"):
+    def __init__(self, region: str = "ru", device: str = "auto",
+                 ocr_engine: str = "", detector_model: str = ""):
         self.available = False
         self.region = region
         # Устройство для нейросетевого OCR. Строка chosen на странице
@@ -283,6 +370,41 @@ class PlateRecognizer:
         # позже — его скачивает детектор при старте, — поэтому неудачную
         # попытку повторяем, а не запоминаем навсегда.
         self._model_tried_at = 0.0
+        # IR-модель области номера (PLATE_DETECTOR_MODEL с расширением
+        # .xml, см. plate_detector_ov.py): рамки машин и грубый тип
+        # кузова даёт тот же прямой проход, отдельный детектор машин
+        # не нужен.
+        self._ov = None
+        self._ov_tried_at = 0.0
+        # Момент последнего предупреждения о сбое инференса: сбой
+        # повторяется на каждом кадре, а журнал не должен.
+        self._ov_warn_at = 0.0
+        # Путь модели детектора и пороги перепричитываем на экземпляре:
+        # класс разобрал их при импорте модуля, а окружение меняется
+        # позже (compose — на старте, тесты — и вовсе после импорта).
+        # Дальше по __init__ выбор движка (расширение .xml) и движковые
+        # дефолты подменяют пусто-не-заданные значения.
+        # Модель детектора области номера: выбор оператора (со страницы
+        # «Детекция») важнее переменной окружения — так же, как устройства
+        # вычислений. Расширение файла выбирает движок: .xml — OpenVINO
+        # (только CPU), .pt — Ultralytics/torch (может считать на видеокарте).
+        self.MODEL_PATH = (detector_model
+                           or os.getenv("PLATE_DETECTOR_MODEL", self.MODEL_PATH))
+        self.CROP_PAD = _env_float("PLATE_CROP_PAD", self.CROP_PAD)
+        self.MODEL_CONF = _env_float("PLATE_MODEL_CONF", self.MODEL_CONF)
+        self.VEHICLE_CONF = _env_float("PLATE_VEHICLE_CONF",
+                                        self.VEHICLE_CONF)
+        # Пороги IR-модели ниже: её оценки — сигмоиды, и уверенность
+        # 0.35, подобранная для YOLOv8, отсекает половину верных
+        # номеров. 0.2 — настройка, на которой замерен корпус (номера
+        # найдены на 599 кадрах из 600). Явные PLATE_MODEL_CONF и
+        # PLATE_VEHICLE_CONF сильнее дефолта — тот же приём, что у
+        # CROP_PAD движка ocr3.
+        if self.uses_ir_model:
+            if not _env_set("PLATE_MODEL_CONF"):
+                self.MODEL_CONF = 0.2
+            if not _env_set("PLATE_VEHICLE_CONF"):
+                self.VEHICLE_CONF = 0.2
 
         # OCR номеров нейросетью вместо Tesseract.
         #
@@ -294,11 +416,21 @@ class PlateRecognizer:
             "PLATE_OCR_MODEL", "european-plates-mobile-vit-v2-model")
         self._ocr_model = None
         self._ocr_model_tried_at = 0.0
-        # Движок нейро-OCR: «fast-plate-ocr» (по умолчанию) или «ocr3» —
-        # см. plate_ocr3.py. Строка, а не объект: контейнер без весов OCR3
-        # обязан стартовать и работать на cct/tesseract.
-        # «or» убирает пустую строку, которую отдаёт compose.
-        self.ocr_engine = os.getenv("PLATE_OCR_ENGINE", "") or "fast-plate-ocr"
+        # Движок нейро-OCR: «ocr3» (по умолчанию, см. plate_ocr_engine)
+        # или «fast-plate-ocr» — см. plate_ocr3.py. Строка, а не объект:
+        # контейнер без весов движка обязан стартовать и работать на
+        # tesseract, а не падать.
+        # Выбор оператора: «ocr3» — модель под РФ/КЗ (точнее), любое другое
+        # имя — модель fast-plate-ocr (универсальная, но хуже на российских
+        # номерах с трёхзначным регионом). Пусто — значение установки.
+        chosen = (ocr_engine or "").strip()
+        if chosen and chosen != "ocr3":
+            self.ocr_engine = "fast-plate-ocr"
+            self.ocr_model_name = chosen
+        else:
+            self.ocr_engine = plate_ocr_engine()
+            if chosen == "ocr3":
+                self.ocr_engine = "ocr3"
         self._ocr3 = None
         self._ocr3_tried_at = 0.0
         # Ставится только когда загрузка точно не самоисправится:
@@ -316,7 +448,7 @@ class PlateRecognizer:
         # Запас кропа у движков разный: cct точнее без него, OCR3 — с 8%
         # (86.0% против 82.2%): бокс детектора режет крайние знаки.
         # Явный PLATE_CROP_PAD сильнее дефолта.
-        if self.ocr_engine == "ocr3" and "PLATE_CROP_PAD" not in os.environ:
+        if self.ocr_engine == "ocr3" and not _env_set("PLATE_CROP_PAD"):
             self.CROP_PAD = 0.08
         # Порог уверенности кандидатов OCR3: 0.6 — из замера (слабее —
         # мусор в события, сильнее — потеря верных номеров). Парсится
@@ -411,40 +543,55 @@ class PlateRecognizer:
                     work = img[y1:y2, x1:x2]
                     offset_x, offset_y = x1, y1
 
-        candidates = self._model_candidates(work)
         # Рамка машины для каждого кандидата-номера: нужна движку mm2.
         # Незаполненный словарь — машины не искали (мелкий кадр или
         # детектор не доступен), и атрибутика просто не считается.
         vehicle_of: dict[tuple[int, int, int, int],
                          tuple[int, int, int, int]] = {}
-        if candidates is None:
-            # Модели нет — работаем старым морфологическим поиском.
-            candidates = self._find_plate_areas(work)
+        # Грубый тип машины (sedan, bus, ...) и его уверенность —
+        # только у IR-детектора: он даёт рамки машин тем же проходом,
+        # что и номера.
+        kind_of: dict[tuple[int, int, int, int], str] = {}
+        kind_conf_of: dict[tuple[int, int, int, int], float] = {}
+        if self.uses_ir_model:
+            # IR-модель ищет номера на любом кадре сразу (на корпусе —
+            # 599 кадров из 600), а рамки машин даёт тот же проход:
+            # запроса к отдельному детектору машин не нужно.
+            dets = self._ov_detections(work)
+            if dets is None:
+                # Модели нет или она сбойнула — работаем старым
+                # морфологическим поиском.
+                candidates = self._find_plate_areas(work)
+            else:
+                candidates = self._plate_rows(dets)
+                if work.shape[1] >= self.VEHICLE_MODE_MIN_WIDTH:
+                    rows = self._ir_vehicle_rows(dets, work.shape)
+                    vehicle_of, kind_of, kind_conf_of = self._ir_vehicles(
+                        candidates, rows)
+                candidates = self._outside_osd(candidates, work.shape)
         else:
-            # На крупном кадре номер занимает доли процента площади, и модель
-            # области номера его не находит — она обучена на кадрах, где
-            # номер виден крупно. Поэтому сначала находим машины обычным
-            # детектором, и уже внутри каждой ищем номер.
-            #
-            # Проверено на кадре 4К: на всём кадре модель номер не находит,
-            # а на вырезанной машине — с уверенностью 0.96.
-            if work.shape[1] >= self.VEHICLE_MODE_MIN_WIDTH:
-                inside = self._candidates_inside_vehicles(work)
-                if inside:
-                    candidates = [c for c, _ in inside]
-                    # Пару «номер → машина» храним отдельно: список
-                    # кандидатов общий с морфологическим путём, где
-                    # машин нет.
-                    vehicle_of = dict(inside)
-
-            # Полосы со служебными надписями камеры исключаем и здесь: дата
-            # в углу кадра похожа на номер и по форме, и по содержанию.
-            total = len(candidates)
-            candidates = [c for c in candidates
-                          if self._center_outside_osd(c, work.shape)]
-            if total != len(candidates):
-                logger.debug("область отклонена как надпись камеры: "
-                             f"{total - len(candidates)}")
+            candidates = self._model_candidates(work)
+            if candidates is None:
+                # Модели нет — работаем старым морфологическим поиском.
+                candidates = self._find_plate_areas(work)
+            else:
+                # На крупном кадре номер занимает доли процента площади,
+                # и модель области номера его не находит — она обучена на
+                # кадрах, где номер виден крупно. Поэтому сначала находим
+                # машины обычным детектором, и уже внутри каждой ищем
+                # номер.
+                #
+                # Проверено на кадре 4К: на всём кадре модель номер не
+                # находит, а на вырезанной машине — с уверенностью 0.96.
+                if work.shape[1] >= self.VEHICLE_MODE_MIN_WIDTH:
+                    inside = self._candidates_inside_vehicles(work)
+                    if inside:
+                        candidates = [c for c, _ in inside]
+                        # Пару «номер → машина» храним отдельно: список
+                        # кандидатов общий с морфологическим путём, где
+                        # машин нет.
+                        vehicle_of = dict(inside)
+                candidates = self._outside_osd(candidates, work.shape)
         if not candidates:
             return []
 
@@ -502,6 +649,8 @@ class PlateRecognizer:
                 # Координаты возвращаем в системе исходного кадра
                 bbox={"x": float(x + offset_x), "y": float(y + offset_y),
                       "w": float(bw), "h": float(bh)},
+                vehicle_kind=kind_of.get((x, y, bw, bh)),
+                vehicle_kind_confidence=kind_conf_of.get((x, y, bw, bh)),
             ))
             if do_vehicle:
                 vehicle = vehicle_of.get((x, y, bw, bh))
@@ -598,7 +747,10 @@ class PlateRecognizer:
     # тогда как дорога и доски дают 0.10-0.39).
     PLATE_BG_LEVEL = int(os.getenv("PLATE_BG_LEVEL", "180"))
 
-    # Нейросетевой детектор области номера (YOLO), файл весов.
+    # Нейросетевой детектор области номера, файл весов. Расширение файла
+    # выбирает движок: .pt — YOLOv8 (Ultralytics, далее по коду), .xml —
+    # OpenVINO IR из plate_detector_ov.py: номера и машины одним
+    # проходом, пороги — в __init__.
     #
     # Морфологический поиск (градиенты + яркость) находил области, но
     # настоящий номер от текстуры не отличал: на живых кадрах «номерами»
@@ -612,7 +764,7 @@ class PlateRecognizer:
     # 0.25 появляются срабатывания на надписях камеры (проверено: модель
     # приняла дату OSD «12:09:45» за номер с уверенностью 0.60). Полосы с
     # надписями камеры дополнительно исключаются проверкой центра.
-    MODEL_CONF = float(os.getenv("PLATE_MODEL_CONF", "0.35"))
+    MODEL_CONF = _env_float("PLATE_MODEL_CONF", 0.35)
     # Размер входа модели при поиске номера.
     #
     # Ultralytics по умолчанию сжимает кадр до 640 по длинной стороне, и
@@ -634,7 +786,7 @@ class PlateRecognizer:
     # что с запасом 8% результат хуже (на одном кадре «K136TK157» вместо
     # «K136TK147»), а без запаса три кадра из четырёх читаются точно.
     # Настройка оставлена на случай камер, где детектор режет крайние знаки.
-    CROP_PAD = float(os.getenv("PLATE_CROP_PAD", "0"))
+    CROP_PAD = _env_float("PLATE_CROP_PAD", 0.0)
 
     # --- Второй движок нейро-OCR: модель OCR3 (см. plate_ocr3.py) -----------
     # Включается PLATE_OCR_ENGINE=ocr3. Веса и таблица шаблонов в образ не
@@ -659,8 +811,10 @@ class PlateRecognizer:
     # процента площади: на 4К это ~120×32 px при кадре 3840 px, и модель
     # области номера его не видит. Машину находит обычный детектор объектов,
     # а в её кропе номер уже заметен — там модель давала уверенность 0.96.
+    # У IR-детектора этот путь не используется: машины и номера он даёт
+    # одним проходом, и рамки машин берутся оттуда (см. _vehicle_boxes).
     VEHICLE_MODEL_PATH = os.getenv("PLATE_VEHICLE_MODEL", "/app/yolov8n.pt")
-    VEHICLE_CONF = float(os.getenv("PLATE_VEHICLE_CONF", "0.35"))
+    VEHICLE_CONF = _env_float("PLATE_VEHICLE_CONF", 0.35)
     # Классы COCO: 2 — car, 5 — bus, 7 — truck.
     VEHICLE_CLASSES = [2, 5, 7]
     # Запас вокруг рамки машины, доля её ширины.
@@ -835,9 +989,18 @@ class PlateRecognizer:
         Отдельный метод, а не часть поиска номера, потому что нужен и там,
         где номера ищет не наш OCR: камера с NPU читает знак сама и
         присылает только текст, а атрибутику (марку, цвет, кузов) всё равно
-        надо считать по рамке машины. Модель та же — обычный детектор
-        объектов.
+        надо считать по рамке машины. У IR-детектора рамки машин берутся
+        из его же прохода — но только пока он отвечает: до готовности
+        пары xml+bin и при сбое инференса (None из _ov_detections)
+        выручает запасной YOLOv8, как в пути .pt. Пустой же список —
+        «модель прошла и машин не нашла»: гонять из-за него второй
+        детектор незачем.
         """
+        if self.uses_ir_model:
+            dets = self._ov_detections(img)
+            if dets is not None:
+                return [box for box, _, _ in
+                        self._ir_vehicle_rows(dets, img.shape)]
         if self._vehicle_model is None and not self._vehicle_model_tried:
             self._vehicle_model_tried = True
             path = self.VEHICLE_MODEL_PATH
@@ -969,6 +1132,157 @@ class PlateRecognizer:
             if x2 > x1 and y2 > y1:
                 out.append((x1, y1, x2 - x1, y2 - y1))
         return out
+
+    # --- IR-детектор области номера (см. plate_detector_ov.py) --------------
+    # Движок включается расширением файла модели: .xml вместо .pt. Держит
+    # и номера, и машины — 9 меток одним прямым проходом.
+
+    @property
+    def uses_ir_model(self) -> bool:
+        """Выбран ли детектор области номера в OpenVINO IR."""
+        return self.MODEL_PATH.lower().endswith(".xml")
+
+    def _ov_files_ready(self) -> bool:
+        """Полный ли набор файлов IR-детектора: xml и парный bin.
+
+        Ошибка импорта самого модуля приравнивается к «набор есть, но
+        не грузится»: модуль лежит в образе, и ждать его самоисправления
+        нечего.
+        """
+        try:
+            from plate_detector_ov import files_complete
+        except Exception:
+            return True
+        return files_complete(self.MODEL_PATH)
+
+    def _ov_detections(
+            self, img: np.ndarray
+    ) -> list[tuple[tuple[int, int, int, int], float, int]] | None:
+        """Прямой проход IR-детектора. None — модели нет (морфология).
+
+        Список — без рабочих порогов: их применяют отборы по меткам в
+        зависимости от класса (номер, машина). None — и когда модель
+        не грузится, и когда инференс сбойнул: это «ответа нет», а не
+        «машин в кадре нет», и запасные пути (морфология номеров,
+        YOLOv8 машин) обязаны включаться. Пустой список — честный
+        «чистый ноль» работающей модели.
+        """
+        if self._ov is None and time.monotonic() - self._ov_tried_at > 60:
+            self._ov_tried_at = time.monotonic()
+            if self._ov_files_ready():
+                try:
+                    from plate_detector_ov import OvDetector
+                    self._ov = OvDetector(self.MODEL_PATH)
+                    logger.info(
+                        f"детектор номеров: IR-модель {self.MODEL_PATH}")
+                except Exception as e:
+                    logger.warning(
+                        f"не удалось загрузить IR-детектор номеров: {e}")
+            else:
+                # Файлы докачивает фоновый поток: минуты молчания в
+                # журнале лучше, чем поминутное «не найден».
+                logger.debug("файлы IR-детектора номеров неполные")
+        if self._ov is None:
+            return None
+        try:
+            return self._ov.detect(img)
+        except Exception as e:
+            # Раньше сбой молчал в DEBUG и приравнивался к пустому
+            # кадру: детектор «находил ноль номеров», пока деградация
+            # не вскрывалась по пустым событиям. Теперь это тот же
+            # None, что и у отсутствующей модели, с видимым
+            # предупреждением — сбой повторяется на каждом кадре, он
+            # теперь не поминутный.
+            now = time.monotonic()
+            if now - self._ov_warn_at > 300:
+                self._ov_warn_at = now
+                logger.warning(
+                    "сбой инференса IR-детектора номеров — до перезапуска "
+                    f"работает морфология: {e}")
+            else:
+                logger.debug(f"сбой IR-детектора номеров: {e}")
+            return None
+
+    def _plate_rows(
+            self, dets: list[tuple[tuple[int, int, int, int], float, int]]
+    ) -> list[tuple[int, int, int, int]]:
+        """Рамки номеров из прохода IR-детектора, выше порога."""
+        # Метка 0 — номерной знак (см. plate_detector_ov.LABELS).
+        return [(x, y, w, h)
+                for (x, y, w, h), score, label in dets
+                if label == 0 and score >= self.MODEL_CONF]
+
+    def _ir_vehicle_rows(
+            self, dets: list[tuple[tuple[int, int, int, int], float, int]],
+            shape: tuple[int, ...]
+    ) -> list[tuple[tuple[int, int, int, int], str, float]]:
+        """Рамки машин из прохода IR-детектора, крупнейшие первыми.
+
+        Запас и границы — как у пути YOLOv8 (см. _vehicle_boxes): кроп
+        атрибутики по обрезанной рамке считался бы с чужого края.
+        Оценка рамки пригодится типу кузова (vehicle_kind_confidence):
+        она и есть его уверенность.
+        """
+        from plate_detector_ov import LABELS
+        out: list[tuple[tuple[int, int, int, int], str, float]] = []
+        for (x, y, w, h), score, label in dets:
+            if label == 0 or score < self.VEHICLE_CONF:
+                continue
+            pad = int(w * self.VEHICLE_PAD)
+            vx1, vy1 = max(0, x - pad), max(0, y - pad)
+            vx2 = min(shape[1], x + w + pad)
+            vy2 = min(shape[0], y + h + pad)
+            if vx2 <= vx1 or vy2 <= vy1:
+                continue
+            out.append(((vx1, vy1, vx2 - vx1, vy2 - vy1),
+                        LABELS[label], float(score)))
+        out.sort(key=lambda r: r[0][2] * r[0][3], reverse=True)
+        return out
+
+    def _ir_vehicles(
+            self, plates: list[tuple[int, int, int, int]],
+            rows: list[tuple[tuple[int, int, int, int], str, float]]
+    ) -> tuple[dict[tuple[int, int, int, int], tuple[int, int, int, int]],
+               dict[tuple[int, int, int, int], str],
+               dict[tuple[int, int, int, int], float]]:
+        """Пары «номер → машина», тип кузова пары и его уверенность.
+
+        Достаточно центра номера в рамке машины: кадр зоны вырезан по
+        границе зоны, и машина в нём обрезана — рамка номера целиком
+        внутрь не помещается, хотя номер именно этой машины. При
+        пересечении нескольких машин выигрывает крупнейшая (rows идут
+        по убыванию площади): разметки типов на корпусе нет, и отдать
+        приоритет «более уверенной» рамке нет основания.
+        """
+        vehicle_of: dict[tuple[int, int, int, int],
+                         tuple[int, int, int, int]] = {}
+        kind_of: dict[tuple[int, int, int, int], str] = {}
+        kind_conf_of: dict[tuple[int, int, int, int], float] = {}
+        for box in plates:
+            px = box[0] + box[2] / 2
+            py = box[1] + box[3] / 2
+            for (vx, vy, vw, vh), kind, score in rows:
+                if vx <= px < vx + vw and vy <= py < vy + vh:
+                    vehicle_of[box] = (vx, vy, vw, vh)
+                    kind_of[box] = kind
+                    kind_conf_of[box] = score
+                    break
+        return vehicle_of, kind_of, kind_conf_of
+
+    def _outside_osd(
+            self, candidates: list[tuple[int, int, int, int]],
+            shape: tuple[int, ...]) -> list[tuple[int, int, int, int]]:
+        """Кандидаты вне полос служебных надписей камеры.
+
+        Дата в углу кадра похожа на номер и по форме, и по содержанию:
+        модель области номера принимает её за номер, а морфология
+        отрезает полосы заранее (см. _find_plate_areas и OSD_BOTTOM_FRACTION).
+        """
+        kept = [c for c in candidates if self._center_outside_osd(c, shape)]
+        if len(kept) != len(candidates):
+            logger.debug("область отклонена как надпись камеры: "
+                         f"{len(candidates) - len(kept)}")
+        return kept
 
     def _center_outside_osd(self, box: tuple[int, int, int, int],
                             shape: tuple[int, ...]) -> bool:

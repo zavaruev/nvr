@@ -3,6 +3,7 @@ package cameraevents
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -192,16 +193,42 @@ func (m *Manager) run(ctx context.Context, cam domain.Camera, settings domain.Ca
 
 		log.Info().Str("camera", cam.Name).Str("source", src.Name()).
 			Msg("камерные события: подключение установлено")
-		backoff = 2 * time.Second
 
-		err = src.Run(ctx, func(ev Event) error {
-			return m.emit(cam, settings, src.Name(), ev)
-		})
-		if ctx.Err() != nil {
-			return
+				started := time.Now()
+				err = src.Run(ctx, func(ev Event) error {
+					return m.emit(cam, settings, src.Name(), ev)
+				})
+				if ctx.Err() != nil {
+					return
+				}
+				// Паузу сбрасываем только после сессии, которая прожила минуту.
+				// Иначе камера, принимающая подписку и сразу отвечающая отказом
+				// на выборку событий, переподключалась бы каждые две секунды
+				// бесконечно: так вёл себя 192.168.1.8 — ONVIF отвечал 500 на
+				// PullMessages, подписка при этом проходила, и журнал превращался
+				// в поток одинаковых строк.
+				if time.Since(started) > time.Minute {
+					backoff = 2 * time.Second
 		}
 		log.Warn().Err(err).Str("camera", cam.Name).Str("source", src.Name()).
 			Msg("камерные события: связь с источником потеряна")
+
+				// Постоянный отказ устройства (камера не умеет подписку) —
+				// не повод стучаться каждую минуту. Сообщаем один раз и уходим
+				// в редкие повторы: прошивку могут и обновить. События при этом
+				// не теряются полностью — детекции объектов приходят от нашего
+				// детектора, теряются только родные триггеры камеры.
+				if errors.Is(err, ErrEventsUnsupported) {
+					log.Error().Str("camera", cam.Name).Str("ip", cam.IP).
+						Msg("камерные события: камера не поддерживает подписку ONVIF — " +
+							"события этой камеры будут только от детектора; " +
+							"повтор через 30 минут")
+					if !sleepCtx(ctx, 30*time.Minute) {
+						return
+					}
+					backoff = 2 * time.Second
+					continue
+				}
 
 		if !sleepCtx(ctx, backoff) {
 			return

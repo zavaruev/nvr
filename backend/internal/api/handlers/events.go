@@ -60,7 +60,9 @@ func (h *EventHandler) List(w http.ResponseWriter, r *http.Request) {
 	events, total, err := h.svc.List(r.Context(), cameraID, allowedCameraFilter(r, h.guard),
 		r.URL.Query().Get("object_class"),
 		parseTimeParam(r, "from"), parseTimeParam(r, "to"),
-		strings.TrimSpace(r.URL.Query().Get("search")), page, pageSize)
+		strings.TrimSpace(r.URL.Query().Get("search")),
+		// Тип события: object, line, face, plate. Пустое значение — все типы.
+		strings.TrimSpace(r.URL.Query().Get("kind")), page, pageSize)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

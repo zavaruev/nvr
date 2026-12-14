@@ -7,7 +7,7 @@
 from detection_config import (
     point_in_polygon, line_side, LineCrossingTracker, bbox_center,
     DetectionConfig, DetectionConfigStore, similar_plate,
-    RECOGNITION_CLASSES, missing_track_objects,
+    RECOGNITION_CLASSES, missing_track_objects, PLATE_BURST_SEC,
 )
 
 failures = []
@@ -242,6 +242,21 @@ check("похожесть: два отличия — разные номера",
       similar_plate("E217HT14", "E217AB14") is False)
 check("похожесть: разные длины — разные номера",
       similar_plate("E217H", "E217HT14") is False)
+# Потеря или лишний крайний символ — тот же номер. На стенде 12.12.2026 один
+# проезд дал K136TK14, K136TK147 и K136TK12: три события на одну машину.
+check("похожесть: лишний символ справа — тот же номер",
+      similar_plate("K136TK14", "K136TK147") is True)
+check("похожесть: пропущенный символ в середине — тот же номер",
+      similar_plate("K136T147", "K136TK147") is True)
+check("похожесть: два разных символа при разной длине — разные номера",
+      similar_plate("E031PP47", "E011PT47") is False)
+check("похожесть: разные хвосты — разные номера",
+      similar_plate("K136TK12", "K136TK147") is False)
+# Усечённое чтение (проглочен последний знак) — тот же номер: иначе событие
+# с полным текстом после усечённого проходит фильтр повторов как «новый».
+check("похожесть: усечённое чтение — тот же номер",
+      similar_plate("E426CK116", "E426CK11") is True
+      and similar_plate("A123BC77", "A123BC777") is True)
 
 check("номера: второе прочтение того же номера подавляем",
       plate_store.plate_reported_recently("cam4", "E217HT14", plate_cfg) is False
@@ -250,6 +265,33 @@ check("номера: третье прочтение тоже подавляем
       plate_store.plate_reported_recently("cam4", "E217HY14", plate_cfg) is True)
 check("номера: другая машина (два отличия) — новое событие",
       plate_store.plate_reported_recently("cam4", "A123BC77", plate_cfg) is False)
+# Событие ушло с усечённым текстом, затем лучший полный текст —
+# это тот же визит машины, а не второй номер: подавление обязано узнать.
+check("номера: полный текст после усечённого — не второе событие",
+      plate_store.plate_reported_recently("cam7", "A123BC77", plate_cfg) is False
+      and plate_store.plate_reported_recently("cam7", "A123BC777", plate_cfg) is True)
+
+# --- Серия кадров одного проезда ---
+#
+# На въезде 12.12.2026 одна машина за две секунды прочиталась как N136TK114,
+# K136TK142 и W136TK144 — три события и три уведомления на один проезд.
+# Похожестью такие варианты не ловятся (OCR путает два-три символа), а по
+# времени они рядом: вся серия укладывается в пару секунд.
+burst_store = DetectionConfigStore("")
+check("серия: первое прочтение проезда — событие",
+      burst_store.plate_reported_recently("cam5", "N136TK114", plate_cfg) is False)
+check("серия: другое прочтение той же машины в пределах паузы не считается новой",
+      burst_store.plate_reported_recently("cam5", "K136TK142", plate_cfg) is True)
+check("серия: третье прочтение тоже подавлено",
+      burst_store.plate_reported_recently("cam5", "W136TK144", plate_cfg) is True)
+
+# Через паузу серии та же камера должна снова выдавать события: иначе машина,
+# приехавшая следом, осталась бы без записи.
+burst_store._plate_last_text["cam5"] = (
+    burst_store._plate_last_text["cam5"][0],
+    burst_store._plate_last_text["cam5"][1] - PLATE_BURST_SEC - 0.1)
+check("серия: после паузы другой номер даёт новое событие",
+      burst_store.plate_reported_recently("cam5", "A123BC77", plate_cfg) is False)
 
 # Пока машина в кадре, запись не должна устаревать по паузе: иначе тот же
 # стоящий номер приносит событие заново раз в cooldown_sec (проверено на

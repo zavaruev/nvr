@@ -64,6 +64,13 @@ export default function DetectionPage() {
         plates: draft.plates,
         audio: draft.audio,
       })
+      // Перечитываем данные ДО снятия признака правок. Порядок важен:
+      // после setDirty(false) срабатывает эффект выше, он берёт settings
+      // из ещё старых data и возвращает черновику прежние значения. Тогда
+      // следующее нажатие («Применить и перезапустить») отправляет старый
+      // черновик и затирает только что сохранённое — так терялся выбор
+      // модели распознавания номеров: он откатывался на «как в установке».
+      await refetch()
       setDirty(false)
       return true
     } catch (e: any) {
@@ -96,6 +103,13 @@ export default function DetectionPage() {
     setDraft((d) => (d ? { ...d, ...part } : d))
     setDirty(true)
   }
+
+  // Списки моделей отдаёт сам детектор: только он видит свои каталоги
+  // весов. Предлагать модель, которой на диске нет, нельзя — выбор молча
+  // увёл бы распознавание на запасной движок.
+  const plateRuntime = runtime?.engines?.plates
+  const ocrModels = plateRuntime?.ocr_models ?? []
+  const detectorModels = plateRuntime?.detector_models ?? []
 
   if (loading && !draft) {
     return (
@@ -238,6 +252,48 @@ export default function DetectionPage() {
                   value={draft.plates.confirm_frames}
                   onChange={(e) => patch({ plates: { ...draft.plates, confirm_frames: Number(e.target.value) } })}
                 />
+              </Field>
+            </div>
+            {/* Выбор моделей. Списки — из отчёта детектора, поэтому
+                заполнены они только после первого запуска детектора: до
+                этого показывать нечего, а пустой список честнее выдуманного. */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 14, marginTop: 14 }}>
+              <Field label={t('detectionPage.ocrModel')} hint={t('detectionPage.ocrModelHint')}>
+                <select
+                  className="input"
+                  value={draft.plates.ocr ?? ''}
+                  onChange={(e) => patch({ plates: { ...draft.plates, ocr: e.target.value } })}
+                >
+                  <option value="">{t('detectionPage.modelDefault')}</option>
+                  {ocrModels.map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                  {/* Сохранённая модель могла исчезнуть с диска — оставляем
+                      её в списке, иначе поле молча показало бы «как в
+                      установке», и непонятно, чем считает детектор. */}
+                  {draft.plates.ocr && !ocrModels.includes(draft.plates.ocr) && (
+                    <option value={draft.plates.ocr}>
+                      {draft.plates.ocr} ({t('detectionPage.modelMissing')})
+                    </option>
+                  )}
+                </select>
+              </Field>
+              <Field label={t('detectionPage.detectorModel')} hint={t('detectionPage.detectorModelHint')}>
+                <select
+                  className="input"
+                  value={draft.plates.detector_model ?? ''}
+                  onChange={(e) => patch({ plates: { ...draft.plates, detector_model: e.target.value } })}
+                >
+                  <option value="">{t('detectionPage.modelDefault')}</option>
+                  {detectorModels.map((m) => (
+                    <option key={m} value={m}>{m.split('/').pop()}</option>
+                  ))}
+                  {draft.plates.detector_model && !detectorModels.includes(draft.plates.detector_model) && (
+                    <option value={draft.plates.detector_model}>
+                      {draft.plates.detector_model.split('/').pop()} ({t('detectionPage.modelMissing')})
+                    </option>
+                  )}
+                </select>
               </Field>
             </div>
           </EngineCard>

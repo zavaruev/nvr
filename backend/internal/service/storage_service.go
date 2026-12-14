@@ -27,6 +27,18 @@ func NewStorageService(settings *postgres.DetectionSettingsRepo, videoRepo *mini
 	return &StorageService{settings: settings, videoRepo: videoRepo}
 }
 
+// S3Healthy проверяет, что внешнее хранилище отвечает и бакет доступен.
+//
+// nil-клиент — не ошибка настройки, а штатная установка без S3, но для
+// панели это именно «недоступно»: иначе на сервере без хранилища интерфейс
+// показывал бы зелёный значок у архива, которого нет.
+func (s *StorageService) S3Healthy(ctx context.Context) error {
+	if s == nil || s.videoRepo == nil {
+		return fmt.Errorf("S3 не настроен")
+	}
+	return s.videoRepo.Healthy(ctx)
+}
+
 // storageConfig выбирает хранилище для одного вида данных (записи, снимки).
 //
 // Порядок выбора: сначала явная настройка оператора, затем — если настройки

@@ -2,6 +2,32 @@
 
 import os, json, time, uuid, asyncio, signal, sys, logging, threading, base64
 import urllib.request
+from collections import deque
+
+# Сколько последних кадров помним на камеру.
+#
+# Четыре — примерно полсекунды-секунда съёмки при обычной частоте кадров.
+# Держать больше незачем: машина за это время не успевает уехать из кадра,
+# а память растёт быстро — JPEG кадра 1080p занимает сотни килобайт, и на
+# парк из 27 камер четыре кадра — это десятки мегабайт.
+RECENT_FRAMES = 4
+
+# Насколько старым может быть соседний кадр, чтобы его ещё можно было
+# использовать для уточнения атрибутов.
+#
+# Полторы секунды — это про запас: бэкенд присылает снимок события сразу
+# после чтения номера, то есть кадры в буфере относятся к той же машине.
+# А вот старый кадр опасен: машина на 40 км/ч за полторы секунды уезжает
+# на 17 метров и из кадра уходит, а на её месте оказывается другая —
+# и её марка попала бы в чужое событие о номере. Пусть лучше атрибутов
+# не будет, чем они будут от другой машины.
+ATTR_FRAME_MAX_AGE = 1.5
+
+# Сколько соседних кадров пробовать, когда марку машины не удалось прочитать
+# по снимку события. Каждый кадр — отдельный прогон детектора машин и mm2,
+# то есть доли секунды процессора; два — компромисс между шансом на удачный
+# ракурс и временем ответа (бэкенд ждёт 8 секунд).
+ATTR_EXTRA_FRAMES = 2
 
 # Телеметрия ultralytics выключается ДО импорта библиотеки: признак ONLINE она
 # вычисляет один раз при загрузке модуля, и позже его уже не пересчитать.
@@ -30,11 +56,14 @@ from detection_config import (
     EpisodeTracker,
     LineCrossingTracker,
     bbox_center,
-    similar_plate,
 )
-from recognition import FaceRecognizer, PlateRecognizer, face_det_size, face_probe_quality
+from recognition import (FaceRecognizer, PlateRecognizer, face_det_size,
+                         face_probe_quality, plate_ocr_engine,
+                         available_ocr_models, available_plate_detectors)
 from plate_format import PlateFormat
 from plate_zone import has_plate_zone, zone_box
+from abandoned import AbandonedTracker, abandoned_classes
+from plate_confirm import PlateConfirm
 from audio_pipeline import AudioPipeline
 from voice_embedding import VoiceEmbedder, decode_audio, voice_registry_enabled
 from embeddings import crop_with_padding
@@ -289,13 +318,24 @@ class AIDetector:
         return buf.tobytes() if ok else None
 
     def snapshot_has_object(self, jpeg_bytes: bytes, expected: list[dict]) -> bool:
-        """Есть ли на снимке события объект, из-за которого оно записано.
+        """Есть ли на снимке события объект, из которого оно записано.
+
+        Возвращает True, если объект того же класса есть на снимке где угодно:
+        положение не сравниваем (см. ниже).
 
         Снимок приходит из основного потока отдельным запросом и через
         секунды после кадра детекции — за это время машина успевает уехать,
         и в событие попадал пустой кадр. Проверяем повторной детекцией по
         самому снимку: без этого «кадр есть, объекта нет» неотличимо от
         годного снимка.
+
+        Почему без сравнения места. Основной и субпоток камеры часто имеют
+        разное соотношение сторон и угол обзора, поэтому доли кадра у одного
+        и того же объекта разные. Проверка по положению валила годные снимки
+        на ровном месте, и событие получало кадр субпотока вместо полного.
+        Нам достаточно ответа «объект этого класса на снимке есть»: событие
+        записано из-за него, и пустой кадр — единственное, что нельзя
+        показывать.
 
         Инференс идёт БЕЗ трекера: обычный `detect` подменил бы состояние
         трекера камеры размером снимка (другое разрешение), и пересечение
@@ -347,7 +387,7 @@ class AIDetector:
                     "bbox": {"x": x1 / w, "y": y1 / h,
                              "w": (x2 - x1) / w, "h": (y2 - y1) / h},
                 })
-        return keeps_object(expected, found)
+        return keeps_object(expected, found, ignore_position=True)
 
 def build_plate_format(cfg) -> PlateFormat:
     """Собирает правила проверки номера из настроек камеры.
@@ -381,28 +421,11 @@ PLATE_CONFIRM_FRAMES = int(os.getenv("PLATE_CONFIRM_FRAMES", "2"))
 # то, ради чего журнал нужен.
 MAX_DECISIONS_PER_FRAME = int(os.getenv("DECISIONS_PER_FRAME", "12"))
 
-# Голоса по камерам: камера -> {номер: сколько кадров подряд он виден}.
-plate_votes: dict[str, dict[str, int]] = {}
-
-
-def confirm_plates(camera_id: str, texts: list[str]) -> list[str]:
-    """Оставляет только номера, подтверждённые соседними кадрами.
-
-    Текстуры читаются по-разному от кадра к кадру, а настоящий номер —
-    одинаково, пока машина в кадре. Счётчик сбрасывается каждый кадр,
-    поэтому подтверждение требует последовательности, а не накопления.
-    """
-    previous = plate_votes.get(camera_id, {})
-    current: dict[str, int] = {}
-    for text in texts:
-        count = 1
-        for seen, seen_count in previous.items():
-            if similar_plate(text, seen):
-                count = max(count, seen_count + 1)
-                break
-        current[text] = count
-    plate_votes[camera_id] = current
-    return [t for t, c in current.items() if c >= PLATE_CONFIRM_FRAMES]
+# Голоса по камерам: похожие чтения складываются в группы, см.
+# plate_confirm.py. Группа хранит лучшее чтение и требует увидеть
+# номер в нескольких кадрах ПОДРЯД — так отбрасываются одиночные
+# срабатывания на текстурах.
+plate_confirm = PlateConfirm(confirm_frames=PLATE_CONFIRM_FRAMES)
 
 
 def ensure_plate_model() -> None:
@@ -414,7 +437,29 @@ def ensure_plate_model() -> None:
     Сети может не быть — тогда детектор просто работает без модели, и
     запуск из-за этого падать не должен.
     """
+    # IR-модель детектора (.xml) качает свой модуль: два файла, повторы
+    # и сверка sha256 не умещаются в один urlretrieve. Импорт внутри
+    # функции, как у mm2: тесты не должны тянуть openvino.
     path = os.getenv("PLATE_DETECTOR_MODEL", "/app/models/plate_yolov8n.pt")
+    if path.lower().endswith(".xml"):
+        # Ссылка на .pt — настройка старой установки, дотянувшая до
+        # IR-дефолта апгрейдом. IR-закачка дописывает имена файлов к
+        # базовому URL, и прямая ссылка на чекпоинт означала бы
+        # вечные 404 и морфологию: молчать об этом нельзя.
+        old_url = os.getenv("PLATE_MODEL_URL", "")
+        if old_url.lower().endswith(".pt"):
+            logger.warning(
+                "PLATE_MODEL_URL указывает на .pt-файл, а детектор "
+                "выбран IR (.xml): паре xml+bin нужен базовый URL "
+                "релиза (например, https://github.com/OpenIPC/models/"
+                "releases/download/plate-yolox-multi), не прямая "
+                "ссылка на чекпоинт — уберите устаревший override "
+                "или верните .pt в AI_PLATE_DETECTOR_MODEL")
+            return
+        import plate_detector_ov
+
+        plate_detector_ov.ensure_model()
+        return
     url = os.getenv("PLATE_MODEL_URL", "")
     if not url or os.path.exists(path):
         return
@@ -553,8 +598,12 @@ async def main():
     # Что выйдет на самом деле для моделей onnxruntime (лица и OCR номеров):
     # их провайдер свой, и CUDA в нём появляется только со сборкой onnxruntime-gpu.
     faces_real, faces_real_note = onnx_device(faces_device)
-    plates_real, plates_real_note = onnx_device(plates_device)
-    plate_ocr_model = os.getenv("PLATE_OCR_MODEL", "")
+    # Распознавание номеров — две стадии в разных рантаймах: детектор
+    # — torch с YOLOv8 (.pt) или OpenVINO на CPU (IR, .xml), OCR —
+    # OpenVINO (ocr3), onnxruntime (fast-plate-ocr) или tesseract.
+    # Общего устройства у них нет, поэтому отчёт внизу (report_runtime)
+    # собирает устройство каждой стадии отдельно и не выдаёт наличие
+    # CUDA за доказательство, что какая-то из них считает на карте.
 
     if engines.source == "настройки сервера":
         model_path = engines.model_path or model_path
@@ -596,7 +645,11 @@ async def main():
     face_holder = DeferredModel(
         lambda: FaceRecognizer(device=faces_device, det_size=face_det_size())
     ) if enable_faces else None
-    plate_holder = DeferredModel(lambda: PlateRecognizer(region=plate_region, device=plates_device)) if enable_plates else None
+    plate_holder = DeferredModel(lambda: PlateRecognizer(
+        region=plate_region, device=plates_device,
+        ocr_engine=engines.plate_ocr_engine,
+        detector_model=engines.plate_detector_model,
+    )) if enable_plates else None
 
     # CLIP для поиска по архиву «по смыслу»: кадр события и текстовый
     # запрос попадают в одно векторное пространство.
@@ -614,9 +667,10 @@ async def main():
     # морфологией, и это не должно задерживать приём кадров.
     if enable_plates:
         threading.Thread(target=ensure_plate_model, daemon=True).start()
-        # Файлы OCR3 качаем только при включённом движке: иначе 8 МБ
-        # качает каждый контейнер, которому движок не нужен.
-        if os.getenv("PLATE_OCR_ENGINE", "") == "ocr3":
+        # Файлы OCR3 (~8 МБ) качает движок ocr3 — он теперь базовый
+        # (см. plate_ocr_engine); явный выбор другого движка закачку
+        # отключает: контейнеру без ocr3 эти файлы не нужны.
+        if plate_ocr_engine() == "ocr3":
             # Закачка с повторами живёт в plate_ocr3, вместе с
             # контрактом файлов движка; импорт не нужен установкам
             # без движка.
@@ -663,6 +717,10 @@ async def main():
     # Эпизоды: пока объект в кадре, повторных событий не пишем — иначе одна
     # машина у подъезда дает десятки записей за вечер (см. EpisodeTracker).
     episodes = EpisodeTracker(float(os.getenv("EPISODE_GAP_SEC", "60")))
+    # Забытые и пропавшие предметы: считаются по неподвижности предмета без
+    # человека рядом (см. abandoned.py). Состояние живёт в памяти — после
+    # перезапуска предмет, который уже лежит в кадре, отсчитывается заново.
+    abandoned_tracker = AbandonedTracker()
     # Время последнего предупреждения «линия не считается» по камерам
     line_warn_at: dict[str, float] = {}
     # Последний кадр основного потока по камере.
@@ -897,6 +955,12 @@ async def main():
     await nc.subscribe("ai.face.analyze", cb=handle_face_analyze)
     logger.info("Subscribed to ai.face.analyze")
 
+    # Последние кадры камер — для уточнения атрибутов машины по нескольким
+    # кадрам. Наполняется в handle_frame, читается в handle_vehicle_attrs:
+    # кадры уже пришли по шине и лежат в памяти, поэтому дополнительные
+    # попытки не стоят ни запроса к камере, ни ожидания потока.
+    recent_frames: dict[str, deque[tuple[float, bytes]]] = {}
+
     async def handle_vehicle_attrs(msg):
         """Атрибуты машины по снимку события, присланному бэкендом.
 
@@ -919,6 +983,7 @@ async def main():
         try:
             payload = json.loads(msg.data.decode("utf-8"))
             raw = base64.b64decode(payload.get("image") or "")
+            camera_id = str(payload.get("camera_id") or "")
         except Exception:
             await msg.respond(json.dumps({"error": "bad request"}).encode())
             return
@@ -927,16 +992,51 @@ async def main():
             await msg.respond(json.dumps({"found": False}).encode())
             return
 
+        from vehicle_make import better_vehicle
+
         # Декодирование и инференс — в отдельном потоке: общий цикл кадров
         # стоять на этом не должен.
-        def work():
-            nparr = np.frombuffer(raw, np.uint8).copy()
-            img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-            if img is None:
-                return None
-            return responder.vehicle_attrs_for_frame(img)
+        def work(candidates: list[bytes]):
+            attrs = None
+            for data in candidates:
+                nparr = np.frombuffer(data, np.uint8).copy()
+                img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+                if img is None:
+                    continue
+                found = responder.vehicle_attrs_for_frame(img)
+                if better_vehicle(attrs, found):
+                    attrs = found
+                # Марка найдена — дальше смотреть незачем: остальные
+                # признаки этого же кадра согласованы с ней, а лишний
+                # инференс занимает процессор у общего цикла кадров.
+                if attrs is not None and attrs.make:
+                    break
+            return attrs
 
-        attrs = await asyncio.get_running_loop().run_in_executor(None, work)
+        # Порядок кадров: сначала снимок события (он уже есть), затем
+        # последние кадры камеры от новых к старым. Марку модель читает
+        # неустойчиво, и на соседнем кадре машина бывает ровнее — именно
+        # ради этого случая кадры и копятся (см. handle_frame).
+        candidates = [raw]
+        if camera_id:
+            recent = recent_frames.get(camera_id)
+            if recent:
+                # Только свежие кадры: см. ATTR_FRAME_MAX_AGE.
+                limit = time.time() - ATTR_FRAME_MAX_AGE
+                fresh = [data for (ts, data) in list(recent)[::-1][:ATTR_EXTRA_FRAMES]
+                         if ts >= limit]
+                candidates += fresh
+
+        attrs = await asyncio.get_running_loop().run_in_executor(
+            None, work, candidates)
+        if len(candidates) > 1:
+            # В журнал по отладке: видно, помог ли соседний кадр и сколько
+            # попыток на него ушло. Без этой строки «марка не определилась»
+            # неотличимо от «соседние кадры вообще не смотрели».
+            logger.debug(
+                f"атрибуты машины: камера {camera_id[:8]}, кадров просмотрено "
+                f"{len(candidates)}, "
+                f"марка {'есть' if attrs and attrs.make else 'не найдена'}")
         if attrs is None:
             await msg.respond(json.dumps({"found": False}).encode())
             return
@@ -1177,7 +1277,71 @@ async def main():
         finally:
             snapshot_waiters.pop(req_id, None)
 
-    async def publish_recognition(nc, camera_id, kind, probes, snapshot_b64, frame=None):
+    async def refine_vehicle_attrs(camera_id: str, probes: list, plate_rec) -> None:
+        """Досчитывает марку машины по соседним кадрам, если с одного не вышло.
+
+        Зачем. Марку модель читает неустойчиво: на одном кадре машина смазана
+        или повёрнута, и уверенность не дотягивает до порога. Замер 12.12.2026
+        по архиву: из 39 событий о номере за сутки марка нашлась у одного —
+        то есть оператор почти никогда не получает ответ на вопрос «что за
+        машина проехала». Соседние кадры уже копятся для другого пути (см.
+        handle_vehicle_attrs), здесь тот же приём применяется к серверному
+        чтению номеров и к кадрам зоны.
+
+        Правило выбора — better_vehicle: приоритет у марки, а признаки одного
+        кадра согласованы между собой, поэтому атрибуты не смешиваются из
+        разных кадров, а берётся лучший кадр целиком.
+
+        Считается только когда марки нет: если она уже есть, лишний инференс
+        отнимал бы процессор у общего цикла кадров.
+        """
+        if not probes or plate_rec is None:
+            return
+        if all(getattr(getattr(p, "vehicle", None), "make", "") for p in probes):
+            return
+
+        frames = []
+        recent = recent_frames.get(camera_id)
+        if recent:
+            # Только свежие кадры: машина могла уехать, и марка с кадра
+            # полуторасекундной давности относилась бы уже к другой машине.
+            limit = time.time() - ATTR_FRAME_MAX_AGE
+            for ts, data in list(recent)[::-1][:ATTR_EXTRA_FRAMES]:
+                if ts < limit:
+                    continue
+                img = cv2.imdecode(np.frombuffer(data, np.uint8).copy(),
+                                   cv2.IMREAD_COLOR)
+                if img is not None:
+                    frames.append(img)
+        if not frames:
+            return
+
+        from vehicle_make import better_vehicle
+
+        def work():
+            best = None
+            for img in frames:
+                found = plate_rec.vehicle_attrs_for_frame(img)
+                if better_vehicle(best, found):
+                    best = found
+                if best is not None and best.make:
+                    # Марка найдена — остальные кадры не нужны: признаки
+                    # этого кадра согласованы с ней, а инференс стоит времени.
+                    break
+            return best
+
+        best = await asyncio.to_thread(work)
+        if best is None:
+            return
+        for p in probes:
+            if better_vehicle(getattr(p, "vehicle", None), best):
+                p.vehicle = best
+        logger.debug(f"[{camera_id[:8]}] атрибуты машины: кадров просмотрено "
+                     f"{len(frames)}, марка "
+                     f"{'есть' if best.make else 'не найдена'}")
+
+    async def publish_recognition(nc, camera_id, kind, probes, snapshot_b64,
+                                  frame=None, plate_directions=None):
         """Публикует события распознавания лиц или номеров.
 
         Детектор не сравнивает со справочником сам: он отправляет «сырые»
@@ -1240,6 +1404,26 @@ async def main():
                 # хранит их как есть, без отдельной схемы.
                 if probe.vehicle is not None:
                     ev["metadata"].update(probe.vehicle.metadata())
+                # Грубый тип кузова (sedan, bus, ...) даёт IR-детектор
+                # номеров тем же проходом; getattr — распознаватели,
+                # которые поле не заполняют (NPU-камера), не должны
+                # ломать публикацию. Уверенность — оценка той же рамки
+                # машины: бэкенд хранит тип и оценку одной группой,
+                # без неё приём не отличит уверенный тип от находки
+                # наугад.
+                if getattr(probe, "vehicle_kind", None):
+                    ev["metadata"]["vehicle_kind"] = probe.vehicle_kind
+                    kind_conf = getattr(
+                        probe, "vehicle_kind_confidence", None)
+                    if kind_conf is not None:
+                        ev["metadata"]["vehicle_kind_confidence"] = \
+                            round(float(kind_conf), 4)
+                # Направление движения номера в кадре — само по себе,
+                # не путать с vehicle_direction (ракурс машины).
+                if plate_directions and probe.text in plate_directions:
+                    d = plate_directions[probe.text]
+                    if d is not None:
+                        ev["metadata"]["plate_direction"] = d
                 logger.info(f"[{camera_id[:8]}] номер: {probe.text} "
                             f"(уверенность {probe.confidence:.2f})")
 
@@ -1376,6 +1560,18 @@ async def main():
             frames_skipped += 1
             return
         frames_in += 1
+
+        # Последние кадры держим в памяти ради атрибутов машины. Марку
+        # модель читает неустойчиво: на одном кадре фура в бликах фар, на
+        # следующем — ближе и ровнее. Кадры уже пришли по шине, поэтому
+        # копить их байты дешевле, чем потом тянуть новый кадр у потока:
+        # go2rtc отдаёт кадр за 3–8 секунд — на это время отчёт о событии
+        # уже не успеть.
+        recent = recent_frames.get(camera_id)
+        if recent is None:
+            recent = deque(maxlen=RECENT_FRAMES)
+            recent_frames[camera_id] = recent
+        recent.append((time.time(), frame_data))
 
         try:
             frame_queue.put_nowait((camera_id, cfg, frame_data, time.time()))
@@ -1634,6 +1830,31 @@ async def main():
                 note(ev, "accepted", "episode_new")
                 events.append(ev)
 
+            # Забытые и пропавшие предметы считаем по всем объектам кадра, а не
+            # по `events`: неподвижный предмет как раз отсеивается фильтром
+            # «static» выше, а здесь он и нужен.
+            if cfg.abandoned_seconds > 0:
+                try:
+                    abandoned_events = abandoned_tracker.update(
+                        camera_id, raw_events, w, h, time.time(),
+                        abandoned_classes(cfg, cfg.object_classes),
+                        float(cfg.abandoned_seconds),
+                    )
+                except Exception as e:
+                    logger.debug(f"[{camera_id[:8]}] забытые предметы: {e}")
+                    abandoned_events = []
+                for aev in abandoned_events:
+                    reason = "abandoned" if aev["metadata"].get("abandoned") else "removed"
+                    note(aev, "accepted", reason)
+                    print_abandoned = (
+                        f"забытый предмет: {aev['object_class']} "
+                        f"(трек {aev.get('track_id')}, {aev['metadata'].get('static_sec', 0)} с)"
+                        if reason == "abandoned" else
+                        f"предмет пропал: {aev['object_class']} (трек {aev.get('track_id')})"
+                    )
+                    logger.info(f"[{camera_id[:8]}] {print_abandoned}")
+                    events.append(aev)
+
         # dt_ms — это только детекция объектов (YOLO). Распознавание лиц и
         # номеров идёт ниже и меряется отдельно, иначе цифра в журнале
         # выглядела бы как полное время кадра, не будучи им.
@@ -1687,6 +1908,15 @@ async def main():
                     plate_ms = (time.perf_counter() - t_plate) * 1000
                 except Exception as e:
                     logger.debug(f"[{camera_id[:8]}] сбой распознавания номеров: {e}")
+
+            # Марка машины с одного кадра читается редко, и событие о номере
+            # оставалось без ответа «что за машина». Догоняем по соседним
+            # кадрам, но только когда марки нет.
+            if plate_probes and cfg.vehicle_attributes:
+                try:
+                    await refine_vehicle_attrs(camera_id, plate_probes, plate_rec)
+                except Exception as e:
+                    logger.debug(f"[{camera_id[:8]}] уточнение атрибутов: {e}")
 
         # Снимок события и публикация вынесены в отдельную функцию, потому
         # что снимок полного кадра приходит от публикатора через доли
@@ -1749,10 +1979,25 @@ async def main():
                             # Сбой проверки не повод терять снимок.
                             keep = True
                         if not keep:
-                            logger.info(
-                                f"[{camera_id[:8]}] объект сдвинулся между "
-                                f"кадром и снимком — оставляю полный кадр")
-                            snapshot_source = "full"
+                            # Объекта на полном кадре нет. Это значит, что
+                            # между кадром детекции и запросом снимка прошло
+                            # больше времени, чем объект стоит в кадре, либо
+                            # камера отдала снимок от другого момента. Раньше
+                            # такой снимок оставляли — и в интерфейсе
+                            # появлялись события «машина», где машины нет:
+                            # модель описывала пустой двор. Поэтому берём кадр
+                            # детекции: объект на нём есть по определению, он
+                            # же и распознан. Кадр мельче (субпоток), но
+                            # событие без объекта бесполезно вовсе.
+                            jpeg = detector.encode_jpeg(img)
+                            if jpeg:
+                                snapshot_b64 = base64.b64encode(jpeg).decode("ascii")
+                                snapshot_source = "detection"
+                                logger.info(
+                                    f"[{camera_id[:8]}] объекта нет на полном "
+                                    f"кадре — беру кадр детекции")
+                            else:
+                                snapshot_source = "full"
 
                 if snapshot_b64 is None and detector is not None and img is not None:
                     # Полный кадр не пришёл (камера не ответила, таймаут):
@@ -1950,7 +2195,7 @@ async def main():
     plate_interval = float(os.getenv("PLATE_OCR_INTERVAL", "0.5"))
     plate_last_try: dict[str, float] = {}
 
-    async def handle_plate_frame(payload: bytes):
+    async def handle_plate_frame(payload: bytes, now: float):
         if len(payload) < 40:
             return
         camera_id = payload[:36].decode("ascii", errors="ignore").strip()
@@ -1985,6 +2230,11 @@ async def main():
             return
 
         if not probes:
+            # Пустой кадр — тоже наблюдение: он гасит группы камеры.
+            # Иначе сильное чтение пережидало бы неопределённо долгую
+            # паузу (машина уехала, камера встала) и «дотягивалось» до
+            # следующего похожего номера уже другой машины.
+            plate_confirm.feed(camera_id, [], now)
             return
 
         # Отмечаем видимость номера ещё до подтверждения по кадрам: пока
@@ -2002,12 +2252,16 @@ async def main():
         # выходили '77452', '38', '09'. Без этого требования одиночное
         # срабатывание сразу становилось событием и запускало запись
         # видео, в которой никакой машины нет.
-        confirmed = confirm_plates(camera_id, [p.text for p in probes])
+        confirmed = plate_confirm.feed(camera_id, probes, now)
         if not confirmed:
             logger.debug(f"[{camera_id[:8]}] номер не подтверждён кадрами: "
                          f"{[p.text for p in probes]}")
             return
-        probes = [p for p in probes if p.text in confirmed]
+        # Группа отдаёт лучшее чтение с его уверенностью; рамка и
+        # атрибуты — от зонда текущего кадра. Направление движения
+        # номера пойдёт в метаданные события отдельно.
+        probes = [cp.probe for cp in confirmed]
+        plate_directions = {cp.probe.text: cp.direction for cp in confirmed}
 
         # Один номер — одно событие, пока машина не уехала.
         #
@@ -2018,6 +2272,15 @@ async def main():
                   if not config_store.plate_reported_recently(camera_id, p.text, cfg)]
         if not probes:
             return
+
+        # Кадр зоны вырезан по границе зоны, и атрибутику машины с него не
+        # считают (см. detect выше). Берём признаки с полных кадров камеры:
+        # они копятся для детекции объектов, и машина на них целиком.
+        if cfg.vehicle_attributes:
+            try:
+                await refine_vehicle_attrs(camera_id, probes, plate_rec)
+            except Exception as e:
+                logger.debug(f"[{camera_id[:8]}] уточнение атрибутов: {e}")
 
         snapshot_b64 = None
         if send_snapshot and cfg.save_snapshots:
@@ -2059,7 +2322,8 @@ async def main():
             jpeg = detector.encode_jpeg(snapshot_frame)
             if jpeg:
                 snapshot_b64 = base64.b64encode(jpeg).decode("ascii")
-        await publish_recognition(nc, camera_id, "plate", probes, snapshot_b64)
+        await publish_recognition(nc, camera_id, "plate", probes, snapshot_b64,
+                                  plate_directions=plate_directions)
 
     async def plate_worker(worker_id: int):
         """Забирает кадры зоны из очереди и передаёт их на разбор.
@@ -2083,7 +2347,12 @@ async def main():
                     # на нескольких кадрах подряд (см. PLATE_OCR_INTERVAL).
                     continue
                 plate_in_flight += 1
-                asyncio.create_task(parse_plate_frame(msg.data))
+                # Время приёма кадра задаёт его порядок в памяти
+                # подтверждения: разбор идёт параллельно и заканчивается
+                # не по порядку, а направление движения номера считается
+                # по порядку камеры, а не по порядку окончания OCR.
+                asyncio.create_task(
+                    parse_plate_frame(msg.data, time.monotonic()))
             except asyncio.TimeoutError:
                 continue
             except Exception as e:
@@ -2092,11 +2361,11 @@ async def main():
                 logger.error(f"Plate worker {worker_id} error: {e}")
                 await asyncio.sleep(1)
 
-    async def parse_plate_frame(payload: bytes):
+    async def parse_plate_frame(payload: bytes, now: float):
         """Разбор одного кадра зоны: счётчик занятости ведётся здесь."""
         nonlocal plate_in_flight
         try:
-            await handle_plate_frame(payload)
+            await handle_plate_frame(payload, now)
         except Exception as e:
             logger.error(f"разбор кадра зоны: {e}")
         finally:
@@ -2139,6 +2408,41 @@ async def main():
         )
         audio_task = asyncio.create_task(pipeline.run())
 
+    plates_report_device = ""
+    plates_model_report = ""
+    plates_warning = ""
+    if plate_holder is not None:
+        # Две стадии — два устройства: IR-детектор всегда считает
+        # OpenVINO на CPU (видеокарта им не пользуется), .pt-детектор
+        # живёт в torch с выбором оператора, у OCR свой рантайм по
+        # движку. Модель в отчёте тоже называется честно: раньше там
+        # стояла запасная модель OCR даже при выключенном cct.
+        # В отчёте называем то, что действительно выбрано, — иначе страница
+        # показывала бы одно, а считало другое.
+        detector_path = (engines.plate_detector_model or os.getenv(
+            "PLATE_DETECTOR_MODEL", "/app/models/plate_yolov8n.pt"))
+        detector_name = os.path.basename(detector_path)
+        ocr_name = engines.plate_ocr_engine or plate_ocr_engine()
+        if detector_path.lower().endswith(".xml"):
+            det_device = "cpu"
+            if plates_device == "cuda":
+                plates_warning = ("IR-детектор номеров считает на "
+                                  "процессоре (OpenVINO), видеокарта им "
+                                  "не используется")
+        else:
+            det_device = plates_device
+            plates_warning = plates_note or ""
+        if ocr_name == "ocr3":
+            ocr_device = "cpu"  # OpenVINO CPU-плагин; запасной tesseract тоже процессорный
+        else:
+            ocr_device, ocr_note = onnx_device(plates_device)
+            if ocr_note:
+                plates_warning = "; ".join(
+                    n for n in (plates_warning, ocr_note) if n)
+        plates_report_device = (det_device if det_device == ocr_device
+                               else f"{det_device} (детектор), {ocr_device} (OCR)")
+        plates_model_report = f"{detector_name} + {ocr_name}"
+
     # Отчёт о том, что удалось поднять на самом деле. Пишем в базу: страница
     # «Детекция» показывает его рядом с выбором оператора, чтобы настройка
     # «считать на видеокарте» не выглядела исполненной, когда исполнить её
@@ -2164,10 +2468,15 @@ async def main():
             },
             "plates": {
                 "enabled": plate_holder is not None,
-                "device": plates_real if plate_holder is not None else "",
-                "model": plate_ocr_model,
-                "detail": (plates_real_note or plates_note
-                           or ("" if plate_holder is not None else "выключено в настройках")),
+                "device": plates_report_device,
+                "model": plates_model_report,
+                "detail": (plates_warning
+                           or ("" if plate_holder is not None
+                               else "выключено в настройках")),
+                # Что можно выбрать в интерфейсе: только то, что есть на
+                # диске у детектора (он один видит свои каталоги моделей).
+                "ocr_models": available_ocr_models(),
+                "detector_models": available_plate_detectors(),
             },
             "audio": {
                 "enabled": audio_task is not None,
@@ -2178,7 +2487,7 @@ async def main():
                 "detail": "" if audio_task is not None else "выключено в настройках",
             },
         },
-        "warnings": [n for n in (objects_note, faces_note, plates_note) if n],
+        "warnings": [n for n in (objects_note, faces_note, plates_warning) if n],
     })
 
     logger.info("AI Detector running. Ctrl+C to stop.")

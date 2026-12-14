@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { BellRing, ChevronDown, ChevronUp, History, Loader2, Megaphone, Power, Trash2 } from 'lucide-react'
-import { watchAPI, type WatchHit, type WatchTask } from '../api/client'
+import {
+  BellRing, ChevronDown, ChevronUp, History, Loader2, Megaphone, Pencil, Plus, Power, Trash2,
+} from 'lucide-react'
+import { watchAPI, type WatchHit, type WatchTask, type WatchTaskInput } from '../api/client'
+import WatchTaskEditor from '../components/WatchTaskEditor'
 import { useToast } from '../context/ToastContext'
 
 /**
@@ -32,6 +35,11 @@ export default function WatchTasksPage() {
   // Черновик отдельно от задачи, иначе каждый символ уходил бы на сервер.
   const [speakId, setSpeakId] = useState<string | null>(null)
   const [speakDraft, setSpeakDraft] = useState('')
+
+  // Форма: null — закрыта, 'new' — создание, иначе — правка этой задачи.
+  // Строка, а не объект: после сохранения задача перечитывается списком, и
+  // держать копию в форме значило бы показывать устаревшие поля.
+  const [editorFor, setEditorFor] = useState<string | null>(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -160,6 +168,30 @@ export default function WatchTasksPage() {
     [error, speakDraft, success, t],
   )
 
+  // Сохранение формы: одна функция на создание и правку.
+  //
+  // После успеха список перечитывается, а не правится на месте: сервер сам
+  // подставляет адресата приложения и нормализует каналы, и повторять это
+  // в интерфейсе — значит завести вторую версию правил.
+  const saveTask = useCallback(
+    async (input: WatchTaskInput, id?: string) => {
+      try {
+        if (id) {
+          await watchAPI.update(id, input)
+          success(t('watchTasksPage.saved'))
+        } else {
+          await watchAPI.create(input)
+          success(t('watchTasksPage.created'))
+        }
+        await load()
+      } catch (e: any) {
+        error(e?.response?.data?.error || t('watchTasksPage.saveFailed'))
+        throw e
+      }
+    },
+    [error, load, success, t],
+  )
+
   return (
     <div>
       <div className="page-header">
@@ -170,7 +202,25 @@ export default function WatchTasksPage() {
           </h1>
           <p>{t('watchTasksPage.subtitle')}</p>
         </div>
+        <button
+          className="btn btn-primary"
+          onClick={() => setEditorFor(editorFor === 'new' ? null : 'new')}
+        >
+          <Plus size={16} />
+          {t('watchTasksPage.create')}
+        </button>
       </div>
+
+      {editorFor === 'new' && (
+        <div style={{ marginBottom: 12 }}>
+          <WatchTaskEditor
+            task={null}
+            onSaved={() => setEditorFor(null)}
+            onCancel={() => setEditorFor(null)}
+            onSubmit={saveTask}
+          />
+        </div>
+      )}
 
       {loading ? (
         <div style={{ display: 'flex', justifyContent: 'center', padding: 40 }}>
@@ -209,7 +259,10 @@ export default function WatchTasksPage() {
                       </div>
                     )}
                     <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 6 }}>
-                      {describeCriteria(task)}
+                      {describeCriteria(task, t)}
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
+                      {describeDelivery(task, t)}
                     </div>
                     <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 4 }}>
                       {t('watchTasksPage.meta', {
@@ -246,6 +299,13 @@ export default function WatchTasksPage() {
                     </button>
                     <button
                       className="btn btn-outline btn-sm"
+                      onClick={() => setEditorFor(editorFor === task.id ? null : task.id)}
+                    >
+                      <Pencil size={14} />
+                      {t('watchTasksPage.edit')}
+                    </button>
+                    <button
+                      className="btn btn-outline btn-sm"
                       disabled={busy}
                       onClick={() => void toggleActive(task)}
                     >
@@ -263,6 +323,17 @@ export default function WatchTasksPage() {
                     </button>
                   </div>
                 </div>
+
+                {editorFor === task.id && (
+                  <div style={{ marginTop: 12 }}>
+                    <WatchTaskEditor
+                      task={task}
+                      onSaved={() => setEditorFor(null)}
+                      onCancel={() => setEditorFor(null)}
+                      onSubmit={saveTask}
+                    />
+                  </div>
+                )}
 
                 {speakId === task.id && (
                   <div style={{ marginTop: 12, paddingTop: 12, borderTop: '1px solid var(--border)' }}>
@@ -364,8 +435,16 @@ export default function WatchTasksPage() {
 }
 
 /** Коротко перечисляет критерии задачи: по чему она срабатывает. */
-function describeCriteria(task: WatchTask): string {
+function describeCriteria(
+  task: WatchTask,
+  t: (key: string, opts?: { defaultValue?: string }) => string,
+): string {
   const parts: string[] = []
+  for (const kind of task.detection_kinds ?? []) {
+    // «объект» не выводим: это значение по умолчанию, и оно только
+    // загромождает строку. Линия и лицо — наоборот, главное в задаче.
+    if (kind && kind !== 'object') parts.push(t(`watchTasksPage.kind_${kind}`))
+  }
   for (const p of task.plate_patterns ?? []) {
     if (p.value) parts.push(`№ ${p.value}`)
   }
@@ -374,12 +453,46 @@ function describeCriteria(task: WatchTask): string {
   }
   if ((task.match_types ?? []).includes('unknown')) parts.push('?')
   for (const cls of task.object_classes ?? []) {
-    if (cls) parts.push(cls)
+    // Класс берётся из настроек детекции латиницей; в списке показываем
+    // перевод, а если такого класса нет в словаре — как есть.
+    if (cls) parts.push(t(`watchTasksPage.class_${cls}`, { defaultValue: cls }))
   }
   for (const color of task.colors ?? []) {
     if (color) parts.push(color)
   }
   return parts.length > 0 ? parts.join(', ') : '—'
+}
+
+/**
+ * Строка «куда и когда сообщать».
+ *
+ * Без неё в списке видно только критерии, и человек не понимает, почему
+ * уведомление не пришло ночью: расписание было задано в форме.
+ */
+function describeDelivery(
+  task: WatchTask,
+  t: (key: string, opts?: { defaultValue?: string }) => string,
+): string {
+  const channels = task.channels?.length ? task.channels : task.channel ? [task.channel] : []
+  // Каналы переводим: «tts» в списке читается как опечатка, а не как
+  // «озвучка на камере».
+  const parts = [
+    channels.map((ch) => t(`watchTasksPage.channel_${ch}`, { defaultValue: ch })).join(', ') || '—',
+  ]
+  const from = minutesToClock(task.notify_from_min)
+  const to = minutesToClock(task.notify_to_min)
+  if (from || to) {
+    parts.push(`${from || '00:00'}–${to || '24:00'}`)
+  }
+  return parts.join(' · ')
+}
+
+/** Минуты от полуночи → «ЧЧ:ММ». */
+function minutesToClock(value: number | null | undefined): string {
+  if (value === null || value === undefined || value < 0) return ''
+  const h = Math.floor(value / 60)
+  const m = value % 60
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
 }
 
 /** Строка о том, что именно совпало в этом срабатывании. */

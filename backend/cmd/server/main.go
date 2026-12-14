@@ -171,6 +171,12 @@ func main() {
 	// Последние рамки кадра по камерам: наложение в просмотре рисуется
 	// по ним, а не по событиям (события пишутся эпизодами).
 	trackStore := live.NewTrackStore()
+	// Тепловая карта: где и сколько времени стоят люди. Считается по тем же
+	// рамкам кадра, что и наложение, — других данных со всеми объектами нет,
+	// а события прорежены фильтрами. Периодический сброс в базу отдельной
+	// горутиной: на горячем пути обработчика треков поход в базу недопустим.
+	heatmapCollector := live.NewHeatmapCollector()
+	go live.RunHeatmapFlusher(context.Background(), heatmapCollector, db, 30*time.Second)
 
 	// Слежение PTZ: читает последние рамки и ведёт человека короткими
 	// RelativeMove. Запускается только после создания хранилища треков.
@@ -209,6 +215,7 @@ func main() {
 			// Живые рамки кадра: наложение в просмотре рисуется по ним.
 			detSubscriber.WithTracks(trackStore)
 			detSubscriber.WithDecisions(decisionStore)
+			detSubscriber.WithHeatmap(heatmapCollector)
 		}
 	}
 
@@ -991,6 +998,22 @@ func main() {
 			tgBot.WithWatchPlanner(llmClient)
 		}
 
+		// Ссылка на момент события в архиве: без неё найденную запись
+		// приходится искать руками, хотя бот уже знает камеру и время.
+		tgBot.WithArchiveLink(func(cameraID uuid.UUID, at time.Time) string {
+			if strings.TrimSpace(cfg.PublicURL) == "" || cameraID == uuid.Nil {
+				return ""
+			}
+			params := []string{
+				"date=" + at.Format("2006-01-02"),
+				"cameras=" + cameraID.String(),
+				"from_time=" + at.Add(-time.Minute).Format("15:04"),
+				"to_time=" + at.Add(2*time.Minute).Format("15:04"),
+				"t=" + at.Format("15:04:05"),
+			}
+			return strings.TrimRight(cfg.PublicURL, "/") + "/recordings?" + strings.Join(params, "&")
+		})
+
 		// Записи и снимки по запросу: «пришли видео с курятника».
 		// Хранилище знает и локальные пути, и MinIO; описание кадра даёт
 		// та же зрячая модель, что пишет подписи событий.
@@ -1256,6 +1279,14 @@ func main() {
 		Scanner:           scanner,
 		VideoRepo:         videoRepo,
 		StorageSvc:        storageSvc,
+		// Поток, из которого вырезается зона номеров: интерфейс рисует зону
+		// по тому же кадру, иначе она сдвигается.
+		PlateSourceStream: cfg.PlateSourceStream,
+		// Адрес хранилища берём из настройки NVR, а не из публичного:
+		// оператору нужен тот адрес, по которому пишет сервер.
+		S3Endpoint: cfg.MinioEndpoint,
+		S3StatsURL: cfg.S3StatsURL,
+		S3VolumeMB: cfg.S3VolumeMB,
 		RetentionSvc:      retentionSvc,
 		AudioSvc:          audioSvc,
 		SpeakSvc:          speakSvc,

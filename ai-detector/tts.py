@@ -122,11 +122,22 @@ class SpeechSynthesizer:
         clean = strip_markup(text)
 
         with self._lock:
-            audio = self._model.apply_tts(
-                text=clean,
-                speaker=voice or self.voice,
-                sample_rate=self.sample_rate,
-            )
+            try:
+                audio = self._model.apply_tts(
+                    text=clean,
+                    speaker=voice or self.voice,
+                    sample_rate=self.sample_rate,
+                )
+            except ValueError as e:
+                # Сама модель бросает ValueError() без текста, когда текст
+                # не подходит языку модели: в журнале остаётся пустая
+                # причина, и оператор ищет её в камере вместо текста фразы.
+                # Проверено на стенде: английская фраза на v4_ru даёт
+                # ровно такой пустой ValueError.
+                raise ValueError(
+                    "модель синтеза отказалась от текста (нет русских букв "
+                    "или незнакомый голос): " + (str(e) or "без пояснения")
+                ) from e
 
         samples = audio.detach().cpu().numpy()
         samples = np.clip(samples, -1.0, 1.0)

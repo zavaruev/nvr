@@ -27,7 +27,7 @@ func NewEventRepo(db *pgxpool.Pool) *EventRepo {
 // поверх записи, интерфейс запрашивает события только за её время, а не
 // всю историю камеры.
 func (r *EventRepo) List(ctx context.Context, cameraID *uuid.UUID, cameraIDs []uuid.UUID, objectClass string,
-	from, to *time.Time, search string, page, pageSize int) ([]domain.DetectionEvent, int64, error) {
+	from, to *time.Time, search, kind string, page, pageSize int) ([]domain.DetectionEvent, int64, error) {
 	where := "WHERE 1=1"
 	args := []interface{}{}
 	argIdx := 1
@@ -48,6 +48,15 @@ func (r *EventRepo) List(ctx context.Context, cameraID *uuid.UUID, cameraIDs []u
 	if cameraIDs != nil {
 		where += " AND camera_id = ANY($" + itoa(argIdx) + "::uuid[])"
 		args = append(args, cameraIDs)
+		argIdx++
+	}
+
+	// Фильтр по типу события: object, line, face, plate. Отдельно от класса
+	// объекта: «только пересечения линии» и «только люди» — разные вопросы, и
+	// одним фильтром по object_class их не задать.
+	if kind != "" {
+		where += " AND event_kind = $" + itoa(argIdx)
+		args = append(args, kind)
 		argIdx++
 	}
 
@@ -100,7 +109,7 @@ func (r *EventRepo) List(ctx context.Context, cameraID *uuid.UUID, cameraIDs []u
 	// snapshot_path и thumbnail_path могут быть NULL, а в domain это string:
 	// без COALESCE rows.Scan падает, и запись молча теряется (было видно
 	// «total есть, а список пуст»).
-	query := `SELECT e.id, e.camera_id, e.timestamp, e.object_class, e.confidence,
+	query := `SELECT e.id, e.camera_id, e.timestamp, e.object_class, COALESCE(e.event_kind,'object'), e.confidence,
 		e.bbox, e.track_id, COALESCE(e.snapshot_path,''), COALESCE(e.thumbnail_path,''),
 		COALESCE(e.metadata,'{}'),
 		COALESCE(c.name, '') as camera_name,
@@ -123,7 +132,7 @@ func (r *EventRepo) List(ctx context.Context, cameraID *uuid.UUID, cameraIDs []u
 		var ev domain.DetectionEvent
 		var bbox, metadata, triggers []byte
 		if err := rows.Scan(&ev.ID, &ev.CameraID, &ev.Timestamp, &ev.ObjectClass,
-			&ev.Confidence, &bbox, &ev.TrackID, &ev.SnapshotPath, &ev.ThumbnailPath,
+			&ev.EventKind, &ev.Confidence, &bbox, &ev.TrackID, &ev.SnapshotPath, &ev.ThumbnailPath,
 			&metadata, &ev.CameraName, &ev.MatchType, &ev.MatchedID, &ev.MatchedName,
 			&ev.Caption, &triggers); err != nil {
 			// Ошибку не глотаем молча: без лога причина «пустого списка»
@@ -168,7 +177,7 @@ func (r *EventRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Detectio
 	var ev domain.DetectionEvent
 	var bbox, metadata, triggers []byte
 	err := r.db.QueryRow(ctx, `
-		SELECT e.id, e.camera_id, e.timestamp, e.object_class, e.confidence,
+		SELECT e.id, e.camera_id, e.timestamp, e.object_class, COALESCE(e.event_kind,'object'), e.confidence,
 		e.bbox, e.track_id, COALESCE(e.snapshot_path,''), COALESCE(e.thumbnail_path,''),
 		COALESCE(e.metadata,'{}'),
 		COALESCE(c.name, '') as camera_name,
@@ -179,7 +188,7 @@ func (r *EventRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Detectio
 		LEFT JOIN event_captions ec ON ec.event_id = e.id
 		WHERE e.id = $1
 	`, id).Scan(&ev.ID, &ev.CameraID, &ev.Timestamp, &ev.ObjectClass,
-		&ev.Confidence, &bbox, &ev.TrackID, &ev.SnapshotPath, &ev.ThumbnailPath,
+		&ev.EventKind, &ev.Confidence, &bbox, &ev.TrackID, &ev.SnapshotPath, &ev.ThumbnailPath,
 		&metadata, &ev.CameraName, &ev.MatchType, &ev.MatchedID, &ev.MatchedName,
 		&ev.Caption, &triggers)
 	if err != nil {

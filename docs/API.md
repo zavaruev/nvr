@@ -806,6 +806,7 @@ GET /api/v1/events?camera_id=<uuid>&page=1&page_size=20
       "camera_id": "…",
       "timestamp": "2026-09-16T19:52:09Z",
       "object_class": "person",
+      "event_kind": "object",
       "confidence": 0.87,
       "bbox": {"x": 412, "y": 180, "w": 96, "h": 240},
       "track_id": 14
@@ -816,6 +817,14 @@ GET /api/v1/events?camera_id=<uuid>&page=1&page_size=20
   "page_size": 20
 }
 ```
+
+Фильтры: `camera_id`, `object_class` (класс объекта: person, car, …),
+`kind` (тип события: `object`, `line`, `face`, `plate`), `from`/`to`, `search`.
+
+`object_class` и `kind` — разные вопросы. «Покажи людей» — это класс,
+«покажи пересечения линии» — тип: человек, пересёкший линию, приходит как
+`event_kind: line` с `object_class: person`, и одним фильтром по классу
+пересечения не найти.
 
 ```http
 GET /api/v1/events/{id}

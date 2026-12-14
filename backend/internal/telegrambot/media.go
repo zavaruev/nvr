@@ -12,6 +12,8 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/nvr/backend/internal/notify"
+
+	"github.com/nvr/backend/internal/textsearch"
 )
 
 // maxVideoBytes — предел размера клипа для отправки в Telegram.
@@ -178,6 +180,12 @@ func parseMediaIntent(question string, cameras []Camera) (mediaIntent, bool) {
 		}
 	}
 	if best == nil {
+		// Опечатка распознавания речи: «замор» вместо «забор». Сравниваем
+		// слова кадра запроса с названиями камер по одной правке — этого
+		// хватает на типичные ошибки ASR и не склеивает разные камеры.
+		best = fuzzyCamera(question, cameras)
+	}
+	if best == nil {
 		// Имени нет — пробуем по значимому слову из названия камеры.
 		//
 		// Сравниваем по основе, а не по целому слову: человек говорит
@@ -199,6 +207,51 @@ func parseMediaIntent(question string, cameras []Camera) (mediaIntent, bool) {
 	}
 	intent.Camera = best
 	return intent, true
+}
+
+// fuzzyCamera ищет камеру по названию с допуском в одну букву.
+//
+// Нужен из-за распознавания речи: на живой установке «с камеры забор»
+// превратилось в «замор», и точное сравнение имён не нашло камеру, хотя
+// человек назвал её верно. Сравниваем каждое слово вопроса с каждым словом
+// названия; при нескольких совпадениях берём более длинное название — так же,
+// как при точном поиске.
+func fuzzyCamera(question string, cameras []Camera) *Camera {
+	words := strings.Fields(normalized(question))
+	if len(words) == 0 {
+		return nil
+	}
+
+	// Слова, которые есть в названиях многих камер («камера», «двор»),
+	// ничего не различают: «камеры» из вопроса совпадёт с «Камера» у всех,
+	// и камерой окажется первая в списке. Считаем частоту и такие слова
+	// не сравниваем.
+	freq := make(map[string]int, len(cameras)*2)
+	for i := range cameras {
+		for _, word := range strings.Fields(normalized(cameras[i].Name)) {
+			if len([]rune(word)) >= 4 {
+				freq[word]++
+			}
+		}
+	}
+
+	var best *Camera
+	for i := range cameras {
+		for _, nameWord := range strings.Fields(normalized(cameras[i].Name)) {
+			if len([]rune(nameWord)) < 4 || freq[nameWord] > 1 {
+				continue
+			}
+			for _, word := range words {
+				if !textsearch.WordsClose(word, nameWord) {
+					continue
+				}
+				if best == nil || len([]rune(cameras[i].Name)) > len([]rune(best.Name)) {
+					best = &cameras[i]
+				}
+			}
+		}
+	}
+	return best
 }
 
 // stem отрезает у слова окончание: «курятника» и «курятник» должны
@@ -244,6 +297,14 @@ type mediaResult struct {
 
 // resolveMedia разбирает просьбу прислать запись или снимок.
 func (b *Bot) resolveMedia(ctx context.Context, question string) mediaResult {
+	return b.resolveMediaScoped(ctx, question, uuid.Nil)
+}
+
+// resolveMediaScoped — то же, но в пределах камеры из карточки.
+//
+// Камера из области подставляется в намерение, если человек не назвал другую:
+// «пришли последнюю запись» в карточке камеры «кухня» — это запись кухни.
+func (b *Bot) resolveMediaScoped(ctx context.Context, question string, cameraID uuid.UUID) mediaResult {
 	if b.files == nil {
 		return mediaResult{}
 	}
@@ -254,8 +315,21 @@ func (b *Bot) resolveMedia(ctx context.Context, question string) mediaResult {
 	}
 
 	intent, ok := parseMediaIntent(question, cameras)
+	if !ok && cameraID != uuid.Nil {
+		// Область камеры сама по себе достаточный смысл: в карточке
+		// «покажи последнее» не требует слова «видео».
+		intent, ok = mediaIntent{Video: true, Seconds: 10}, true
+	}
 	if !ok {
 		return mediaResult{}
+	}
+	if intent.Camera == nil && cameraID != uuid.Nil {
+		for i := range cameras {
+			if cameras[i].ID == cameraID {
+				intent.Camera = &cameras[i]
+				break
+			}
+		}
 	}
 
 	if intent.Camera == nil {
@@ -376,6 +450,41 @@ func (b *Bot) mediaReply(ctx context.Context, tg *notify.Telegram, token string,
 	return true
 }
 
+// searchMediaReply отправляет файл события, найденного по описанию.
+//
+// Отдельно от mediaReply: там разбирается просьба «пришли видео с камеры»
+// (камера названа явно), здесь — «найди шкода октавия». Порядок важен:
+// сначала проверяется просьба с камерой, иначе «покажи видео с курятника»
+// ушло бы в поиск по словам.
+func (b *Bot) searchMediaReply(ctx context.Context, tg *notify.Telegram, token string, chatID int64, question string) bool {
+	result := b.searchMedia(ctx, question)
+	if !result.Handled || result.Payload == nil {
+		return false
+	}
+
+	id := formatChatID(chatID)
+	payload := result.Payload
+
+	_ = tg.SendChatAction(ctx, token, id, "upload_video")
+
+	var err error
+	switch payload.Kind {
+	case "video":
+		err = tg.SendVideo(ctx, token, id, payload.Data, payload.Caption)
+	case "photo":
+		err = tg.SendPhoto(ctx, token, id, payload.Data, payload.Caption)
+	}
+	if err != nil {
+		log.Warn().Err(err).Str("kind", payload.Kind).Msg("Telegram-бот: найденное видео не отправилось")
+		return false
+	}
+
+	log.Info().Str("camera", payload.CameraName).Str("kind", payload.Kind).
+		Int64("bytes", int64(len(payload.Data))).
+		Msg("Telegram-бот: отправлено найденное по описанию событие")
+	return true
+}
+
 // mediaCaption собирает подпись к видео.
 func (b *Bot) mediaCaption(ctx context.Context, cam *Camera, start time.Time, seconds float64, trigger string, snap *snapshotRef) string {
 	parts := []string{fmt.Sprintf("<b>%s</b> · %s · %d с",
@@ -456,4 +565,48 @@ func trimCaption(text string) string {
 		return text
 	}
 	return string(runes[:limit]) + "…"
+}
+
+// ClipAt возвращает запись камеры, в которую попало указанное время.
+//
+// Зачем отдельно от LatestClip. Поиск по описанию («найди шкода октавия»)
+// находит событие в прошлом, и человеку нужна запись ИМЕННО того момента.
+// LatestClip вернул бы последнюю запись камеры — то есть чужое видео, и это
+// хуже, чем ничего: событие нашли, а показали не его.
+func (s *PGStore) ClipAt(ctx context.Context, cameraID uuid.UUID, at time.Time) (*clipRef, error) {
+	if s == nil || s.db == nil {
+		return nil, fmt.Errorf("база недоступна")
+	}
+	if cameraID == uuid.Nil {
+		return nil, nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	var c clipRef
+	err := s.db.QueryRow(ctx,
+		`SELECT id, file_path,
+		        start_time,
+		        EXTRACT(EPOCH FROM (end_time - start_time)),
+		        COALESCE(file_size, 0),
+		        COALESCE(trigger_detail, '')
+		   FROM recordings
+		  WHERE camera_id = $1
+		    -- Допуск в десять секунд с каждой стороны: запись, снятая по
+		    -- событию, начинается с пребуфера, но метки события и начала
+		    -- файла не совпадают секунда в секунду.
+		    AND start_time <= $2::timestamptz + interval '10 seconds'
+		    AND end_time >= $2::timestamptz - interval '10 seconds'
+		    AND COALESCE(file_path, '') <> ''
+		  ORDER BY start_time DESC
+		  LIMIT 1`, cameraID, at).
+		Scan(&c.ID, &c.Path, &c.Start, &c.Duration, &c.Size, &c.Trigger)
+	if err != nil {
+		if strings.Contains(err.Error(), "no rows") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &c, nil
 }

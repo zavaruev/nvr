@@ -96,6 +96,22 @@ check("номер не подтверждается человеком на сн
       not keeps_object(expected_plate,
                        [{"object_class": "person", "bbox": box(0.30, 0.40, 0.40, 0.40)}]))
 
+# --- Снимок с другого потока: положение не сравнивается ---------------------
+# Основной и субпоток камеры отличаются соотношением сторон и углом обзора,
+# поэтому та же машина оказывается в других долях кадра. Проверка по месту
+# такой снимок отвергала, хотя объект на нём есть.
+elsewhere = [{"object_class": "car", "bbox": box(0.05, 0.05, 0.15, 0.15)}]
+check("по месту объект не найден — снимок отбрасывается",
+      not keeps_object(expected_car, elsewhere))
+check("без сравнения места объект найден — снимок годится",
+      keeps_object(expected_car, elsewhere, ignore_position=True))
+check("без сравнения места чужой класс всё равно отбрасывается",
+      not keeps_object(expected_car,
+                       [{"object_class": "person", "bbox": box(0.05, 0.05, 0.15, 0.15)}],
+                       ignore_position=True))
+check("без сравнения места пустой снимок отбрасывается",
+      not keeps_object(expected_car, [], ignore_position=True))
+
 print()
 if failures:
     print(f"ПРОВАЛЕНО: {len(failures)} — {failures}")

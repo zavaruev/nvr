@@ -97,6 +97,11 @@ type job struct {
 	eventID  uuid.UUID
 	cameraID string
 	jpeg     []byte
+	// facts — признаки машины от движка атрибутов: марка, цвет, год.
+	// Передаются в промпт зрячей модели, чтобы подпись называла ту же
+	// машину, что лежит в признаках события. Пусто у событий без
+	// атрибутов — тогда подпись считается как раньше.
+	facts    []string
 	queuedAt time.Time
 }
 
@@ -206,7 +211,7 @@ func (c *Client) Backfill(ctx context.Context, since time.Duration, limit int) (
 			continue
 		}
 		before := c.dropped.Load()
-		c.Submit(p.id, p.camera.String(), jpeg)
+		c.Submit(p.id, p.camera.String(), jpeg, nil)
 		if c.dropped.Load() == before {
 			queued++
 		}
@@ -226,10 +231,14 @@ func (c *Client) WithPublisher(p Publisher) *Client {
 
 // Submit ставит событие в очередь на подпись.
 //
+// facts — признаки машины (марка, цвет, год) от движка атрибутов. Они уже
+// отфильтрованы настройками приёма, поэтому в подпись не попадёт того,
+// что оператор принимать отказался. Пустой список означает обычную подпись.
+//
 // Неблокирующий: если очередь полна, задание отбрасывается и это видно в
 // журнале по счётчику. Ждать здесь нельзя — обработчик события держит
 // NATS-сообщение и задерживает остальные.
-func (c *Client) Submit(eventID uuid.UUID, cameraID string, jpeg []byte) {
+func (c *Client) Submit(eventID uuid.UUID, cameraID string, jpeg []byte, facts []string) {
 	if c == nil || len(jpeg) == 0 {
 		return
 	}
@@ -239,7 +248,7 @@ func (c *Client) Submit(eventID uuid.UUID, cameraID string, jpeg []byte) {
 		return
 	}
 	select {
-	case c.queue <- job{eventID: eventID, cameraID: cameraID, jpeg: jpeg, queuedAt: time.Now()}:
+	case c.queue <- job{eventID: eventID, cameraID: cameraID, jpeg: jpeg, facts: facts, queuedAt: time.Now()}:
 	default:
 		if dropped := c.dropped.Add(1); dropped%50 == 1 {
 			log.Warn().Int64("dropped", dropped).
@@ -263,7 +272,7 @@ func (c *Client) worker() {
 		// и одно зависшее задание не должно останавливать очередь.
 		started := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), captionTimeout)
-		text, err := c.llm.CaptionImage(ctx, item.jpeg, c.model)
+		text, err := c.llm.CaptionImageFacts(ctx, item.jpeg, c.model, item.facts)
 		cancel()
 		if err != nil {
 			// Модель недоступна, занята или вернула ошибку — событие

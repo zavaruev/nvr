@@ -131,6 +131,34 @@ func (s *Service) List(ctx context.Context) ([]Task, error) {
 	return out, rows.Err()
 }
 
+// ListForOwner возвращает задачи, созданные этой учётной записью.
+//
+// Зачем отдельно от ListForTarget. Раньше задача адресовалась одним каналом,
+// и выборка шла по channel+target. С появлением нескольких каналов задача из
+// браузера может быть без канала push (только Telegram, только озвучка), и
+// по старому фильтру она пропадала из списка — создать её было можно, а
+// увидеть и отредактировать нельзя. Владелец записан в created_by при
+// создании, поэтому он и есть правильный признак.
+func (s *Service) ListForOwner(ctx context.Context, owner uuid.UUID) ([]Task, error) {
+	rows, err := s.db.Query(ctx, selectTasks+`
+		WHERE created_by = $1
+		ORDER BY created_at DESC`, owner)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]Task, 0, 8)
+	for rows.Next() {
+		item, scanErr := scanTask(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
 // ListForTarget возвращает задачи конкретного адресата.
 //
 // Нужен боту и приложению: человек должен видеть СВОИ задачи, а не весь
@@ -163,7 +191,10 @@ func (s *Service) Create(ctx context.Context, input Input, createdBy uuid.UUID) 
 	if !hasCriteria(input) {
 		return nil, ErrEmptyTask
 	}
-	if strings.TrimSpace(input.Target) == "" {
+	// Адресат обязателен только для приложения: там получатель — конкретный
+	// человек. Telegram и MAX берут чат из общих настроек уведомлений, и
+	// задача, заведённая в браузере, своего адресата не имеет.
+	if strings.TrimSpace(input.Target) == "" && onlyPush(normalizedChannels(input)) {
 		return nil, errors.New("не указан адресат: задача должна знать, кому сообщать")
 	}
 
@@ -204,8 +235,9 @@ func (s *Service) Create(ctx context.Context, input Input, createdBy uuid.UUID) 
 			 detection_kinds, object_classes, colors, camera_ids, match_types,
 			 person_names, face_ids, plate_patterns, semantic, query_text, min_score,
 			 send_snapshot, send_clip, speak_text, speak_voice,
-			 cooldown_minutes, once, expires_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+			 cooldown_minutes, once, expires_at,
+			 channels, message_text, notify_from_min, notify_to_min, speak_camera_ids)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28)
 		RETURNING `+taskColumns,
 		titleFor(input), strings.TrimSpace(input.SourceText), nullableUUID(createdBy),
 		input.Channel, strings.TrimSpace(input.Target),
@@ -217,6 +249,9 @@ func (s *Service) Create(ctx context.Context, input Input, createdBy uuid.UUID) 
 		sendSnapshot, sendClip,
 		strings.TrimSpace(input.SpeakText), strings.TrimSpace(input.SpeakVoice),
 		cooldown, once, input.ExpiresAt,
+		normalizedChannels(input), strings.TrimSpace(input.MessageText),
+		clampMinutes(input.NotifyFromMin), clampMinutes(input.NotifyToMin),
+		emptyIfNil(input.SpeakCameraIDs),
 	)
 
 	item, err := scanTask(row)
@@ -227,7 +262,16 @@ func (s *Service) Create(ctx context.Context, input Input, createdBy uuid.UUID) 
 	return &item, nil
 }
 
-// UpdateInput — частичное изменение задачи.
+// UpdateInput — изменение задачи.
+//
+// Здесь меняется всё, включая критерии. Раньше критерии не правились
+// намеренно: задачу заводили словами, и «правка» критериев означала бы
+// другую задачу. В браузере человек видит форму и правит в ней то, что сам
+// же заполнил; запрет на правку критериев заставлял бы удалять и заводить
+// задачу заново, теряя историю срабатываний.
+//
+// Указатели нужны, чтобы «не передали» отличалось от «передали пусто»:
+// очистить список камер — такая же правка, как его заполнить.
 type UpdateInput struct {
 	Title    *string `json:"title,omitempty"`
 	Active   *bool   `json:"active,omitempty"`
@@ -237,27 +281,84 @@ type UpdateInput struct {
 	// когда слышно, как она звучит в живую.
 	SpeakText  *string `json:"speak_text,omitempty"`
 	SpeakVoice *string `json:"speak_voice,omitempty"`
+
+	DetectionKinds *[]string `json:"detection_kinds,omitempty"`
+	ObjectClasses  *[]string `json:"object_classes,omitempty"`
+	Colors         *[]string `json:"colors,omitempty"`
+	CameraIDs      *[]uuid.UUID `json:"camera_ids,omitempty"`
+	MatchTypes     *[]string `json:"match_types,omitempty"`
+	PersonNames    *[]string `json:"person_names,omitempty"`
+	PlatePatterns  *[]PlatePattern `json:"plate_patterns,omitempty"`
+
+	SendSnapshot *bool `json:"send_snapshot,omitempty"`
+	SendClip     *bool `json:"send_clip,omitempty"`
+	Once         *bool `json:"once,omitempty"`
+
+	Channels    *[]string `json:"channels,omitempty"`
+	MessageText *string   `json:"message_text,omitempty"`
+	// NotifyFromMin / NotifyToMin: -1 означает «снять ограничение».
+	NotifyFromMin *int `json:"notify_from_min,omitempty"`
+	NotifyToMin   *int `json:"notify_to_min,omitempty"`
+	// SpeakCameraIDs — камеры с динамиком; пустой список — камера события.
+	SpeakCameraIDs *[]uuid.UUID `json:"speak_camera_ids,omitempty"`
 }
 
-// Update меняет заголовок, активность и задержку повторов.
-//
-// Критерии здесь не меняются намеренно: правка критериев — это, по сути,
-// новая задача. Так человек, отменяя одну задачу, случайно не изменит
-// другую с тем же названием.
+// Update меняет задачу целиком или частично.
 func (s *Service) Update(ctx context.Context, id uuid.UUID, in UpdateInput) error {
 	if in.Title == nil && in.Active == nil && in.Cooldown == nil &&
-		in.SpeakText == nil && in.SpeakVoice == nil {
+		in.SpeakText == nil && in.SpeakVoice == nil &&
+		in.DetectionKinds == nil && in.ObjectClasses == nil && in.Colors == nil &&
+		in.CameraIDs == nil && in.MatchTypes == nil && in.PersonNames == nil &&
+		in.PlatePatterns == nil && in.SendSnapshot == nil && in.SendClip == nil &&
+		in.Once == nil && in.Channels == nil && in.MessageText == nil &&
+		in.NotifyFromMin == nil && in.NotifyToMin == nil && in.SpeakCameraIDs == nil {
 		return errors.New("нечего менять")
 	}
+
+	// Списки приходят указателями: nil — не менять, пустой список — очистить.
+	// Поэтому для массивов не COALESCE, а явная развилка.
+	var patternsJSON []byte
+	if in.PlatePatterns != nil {
+		patternsJSON, _ = json.Marshal(nonNilPatterns(*in.PlatePatterns))
+	}
+
 	_, err := s.db.Exec(ctx, `
 		UPDATE watch_tasks SET
 			title = COALESCE($2, title),
 			active = COALESCE($3, active),
 			cooldown_minutes = COALESCE($4, cooldown_minutes),
 			speak_text = COALESCE($5, speak_text),
-			speak_voice = COALESCE($6, speak_voice)
+			speak_voice = COALESCE($6, speak_voice),
+			detection_kinds = CASE WHEN $7::text[] IS NULL THEN detection_kinds ELSE $7 END,
+			object_classes = CASE WHEN $8::text[] IS NULL THEN object_classes ELSE $8 END,
+			colors = CASE WHEN $9::text[] IS NULL THEN colors ELSE $9 END,
+			camera_ids = CASE WHEN $10::uuid[] IS NULL THEN camera_ids ELSE $10 END,
+			match_types = CASE WHEN $11::text[] IS NULL THEN match_types ELSE $11 END,
+			person_names = CASE WHEN $12::text[] IS NULL THEN person_names ELSE $12 END,
+			plate_patterns = CASE WHEN $13::jsonb IS NULL THEN plate_patterns ELSE $13 END,
+			send_snapshot = COALESCE($14, send_snapshot),
+			send_clip = COALESCE($15, send_clip),
+			once = COALESCE($16, once),
+			channels = CASE WHEN $17::text[] IS NULL THEN channels ELSE $17 END,
+			message_text = COALESCE($18, message_text),
+			-- -1 значит «снять ограничение»: NULL в базе и есть «без окна»,
+			-- а отличить «не передали» от «снять» можно только отдельным
+			-- значением. Отрицательные числа иначе не имеют смысла.
+			notify_from_min = CASE WHEN $19::int IS NULL THEN notify_from_min
+				WHEN $19 < 0 THEN NULL ELSE $19 END,
+			notify_to_min = CASE WHEN $20::int IS NULL THEN notify_to_min
+				WHEN $20 < 0 THEN NULL ELSE $20 END,
+			speak_camera_ids = CASE WHEN $21::uuid[] IS NULL THEN speak_camera_ids ELSE $21 END
 		WHERE id = $1`,
-		id, in.Title, in.Active, in.Cooldown, in.SpeakText, in.SpeakVoice)
+		id, in.Title, in.Active, in.Cooldown, in.SpeakText, in.SpeakVoice,
+		derefStrings(in.DetectionKinds), derefStrings(in.ObjectClasses),
+		derefStrings(in.Colors), derefUUIDs(in.CameraIDs),
+		derefStrings(in.MatchTypes), derefStrings(in.PersonNames),
+		nullableJSON(patternsJSON),
+		in.SendSnapshot, in.SendClip, in.Once,
+		derefChannels(in.Channels),
+		in.MessageText, in.NotifyFromMin, in.NotifyToMin,
+		derefUUIDs(in.SpeakCameraIDs))
 	if err == nil {
 		s.invalidate()
 	}
@@ -297,6 +398,13 @@ func (s *Service) Observe(ctx context.Context, f Features) {
 		if !s.matchesSemantic(task, f) {
 			continue
 		}
+		// Расписание проверяем после критериев, но до кулдауна: событие
+		// вне окна не должно ни доставляться, ни занимать место в истории
+		// как «сообщено». Иначе человек увидит срабатывание ночной задачи
+		// днём и решит, что расписание не работает.
+		if !withinNotifyWindow(task, now) {
+			continue
+		}
 
 		key := cooldownKey(task, f)
 		if !s.cooldownAllows(task, key, now) {
@@ -321,9 +429,15 @@ func (s *Service) Observe(ctx context.Context, f Features) {
 		// Озвучка идёт параллельно доставке: синтез занимает секунды, а
 		// фраза нужна там, где стоит человек, — то есть сразу. Кулдаун
 		// уже проверен, поэтому повторов не будет.
-		if s.speaker != nil && task.SpeakText != "" {
+		// Озвучка — такой же канал доставки, как мессенджер: она звучит,
+		// только если её выбрали в задаче. Раньше фраза произносилась всегда,
+		// когда была задана, и человек, оставивший текст от прошлого раза,
+		// получал голос на камере, где его не ждали.
+		if s.speaker != nil && task.SpeakText != "" && wantsSpeak(task) {
 			if text := speakTextFor(task.SpeakText, f); text != "" {
-				go s.speaker(context.Background(), f.CameraID, text, task.SpeakVoice)
+				for _, camID := range speakTargets(task, f.CameraID) {
+					go s.speaker(context.Background(), camID, text, task.SpeakVoice)
+				}
 			}
 		}
 		s.markCooldown(key, now)
@@ -530,6 +644,7 @@ const taskColumns = `id, title, source_text, created_by, channel, target,
 	person_names, face_ids, plate_patterns, semantic, query_text, min_score,
         send_snapshot, send_clip, speak_text, speak_voice,
         cooldown_minutes, once, active, expires_at,
+	channels, message_text, notify_from_min, notify_to_min, speak_camera_ids,
 	triggered_count, last_triggered_at, created_at`
 const selectTasks = `SELECT ` + taskColumns + ` FROM watch_tasks`
 
@@ -547,7 +662,10 @@ func scanTask(row rowScanner) (Task, error) {
 		&item.Semantic, &item.QueryText, &item.MinScore,
 		&item.SendSnapshot, &item.SendClip, &item.SpeakText, &item.SpeakVoice,
 		&item.CooldownMinutes, &item.Once,
-		&item.Active, &item.ExpiresAt, &item.TriggeredCount, &item.LastTriggeredAt, &item.CreatedAt,
+		&item.Active, &item.ExpiresAt,
+		&item.Channels, &item.MessageText, &item.NotifyFromMin, &item.NotifyToMin,
+		&item.SpeakCameraIDs,
+		&item.TriggeredCount, &item.LastTriggeredAt, &item.CreatedAt,
 	)
 	if err != nil {
 		return Task{}, err
@@ -581,6 +699,9 @@ func scanTask(row rowScanner) (Task, error) {
 	if item.FaceIDs == nil {
 		item.FaceIDs = []uuid.UUID{}
 	}
+	if item.Channels == nil {
+		item.Channels = []string{}
+	}
 	return item, nil
 }
 
@@ -595,6 +716,12 @@ func buildHit(task Task, f Features) Hit {
 	}
 	if detail == "" {
 		detail = f.ObjectClass
+	}
+	// Подстановки в свой текст уведомления делаем здесь, а не в доставщике:
+	// у доставщика нет полей события, а шаблон один и тот же у озвучки и у
+	// сообщения — так обе фразы не разойдутся в наборе подстановок.
+	if strings.TrimSpace(task.MessageText) != "" {
+		task.MessageText = speakTextFor(task.MessageText, f)
 	}
 	return Hit{
 		Task:         task,
@@ -614,7 +741,19 @@ func buildHit(task Task, f Features) Hit {
 func normalizeInput(in *Input) {
 	in.Channel = strings.ToLower(strings.TrimSpace(in.Channel))
 	if in.Channel == "" {
-		in.Channel = "telegram"
+		// Старое поле повторяет первый канал: по нему доставляют задачи,
+		// созданные до списка каналов, и пустое значение там означало бы
+		// «неизвестно куда».
+		for _, ch := range in.Channels {
+			ch = strings.ToLower(strings.TrimSpace(ch))
+			if knownChannel(ch) {
+				in.Channel = ch
+				break
+			}
+		}
+		if in.Channel == "" {
+			in.Channel = "telegram"
+		}
 	}
 	if in.Title == "" {
 		in.Title = strings.TrimSpace(in.SourceText)
@@ -658,6 +797,196 @@ func nullableUUID(id uuid.UUID) any {
 		return nil
 	}
 	return id
+}
+
+// normalizedChannels — список каналов доставки при создании задачи.
+//
+// Пустой список означает «как раньше»: единственный канал из Channel.
+// Неизвестные каналы отбрасываем здесь, а не при отправке: задача с
+// опечаткой в канале иначе тихо не доставляла бы ничего, и человек искал
+// бы причину в событиях.
+func normalizedChannels(in Input) []string {
+	out := make([]string, 0, len(in.Channels)+1)
+	seen := map[string]bool{}
+	for _, ch := range in.Channels {
+		ch = strings.ToLower(strings.TrimSpace(ch))
+		if !knownChannel(ch) || seen[ch] {
+			continue
+		}
+		seen[ch] = true
+		out = append(out, ch)
+	}
+	if len(out) == 0 && knownChannel(strings.ToLower(strings.TrimSpace(in.Channel))) {
+		out = append(out, strings.ToLower(strings.TrimSpace(in.Channel)))
+	}
+	return out
+}
+
+// knownChannel — канал, который умеет доставлять задачи наблюдения.
+func knownChannel(ch string) bool {
+	switch ch {
+	case "telegram", "push", "max", "tts":
+		return true
+	}
+	return false
+}
+
+// onlyPush — задача адресована только в приложение.
+func onlyPush(channels []string) bool {
+	if len(channels) == 0 {
+		return false
+	}
+	for _, ch := range channels {
+		if ch != "push" {
+			return false
+		}
+	}
+	return true
+}
+
+// wantsSpeak — выбран ли канал озвучки.
+//
+// Задачи, заведённые до появления каналов, получают tts миграцией, поэтому
+// здесь достаточно проверки списка: отдельной ветки «старый формат» нет.
+func wantsSpeak(task Task) bool {
+	for _, ch := range ChannelsFor(task) {
+		if ch == "tts" {
+			return true
+		}
+	}
+	return false
+}
+
+// speakTargets — камеры, которые должны произнести фразу.
+//
+// Пустой список означает «камера события»: это прежнее поведение и самый
+// частый случай — динамик на той же камере, что и смотрит.
+//
+// Камеры без повторов: две одинаковые строки в списке означали бы, что
+// фраза начнёт звучать дважды с интервалом в доли секунды.
+func speakTargets(task Task, eventCamera uuid.UUID) []uuid.UUID {
+	if len(task.SpeakCameraIDs) == 0 {
+		if eventCamera == uuid.Nil {
+			return nil
+		}
+		return []uuid.UUID{eventCamera}
+	}
+	out := make([]uuid.UUID, 0, len(task.SpeakCameraIDs))
+	seen := map[uuid.UUID]bool{}
+	for _, id := range task.SpeakCameraIDs {
+		if id == uuid.Nil || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
+// clampMinutes приводит время окна к суткам. NULL остаётся NULL: это
+// «без ограничения», а не «полночь».
+func clampMinutes(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	m := *v
+	if m < 0 {
+		return nil
+	}
+	if m > 24*60-1 {
+		m = 24*60 - 1
+	}
+	return &m
+}
+
+// ChannelsFor возвращает каналы доставки задачи с учётом старого поля.
+//
+// Задачи из бота и приложения заводятся с одним каналом; список channels у
+// них пуст. Дублировать логику выбора в доставщике нельзя: иначе задача,
+// созданная до обновления, перестала бы приходить.
+func ChannelsFor(task Task) []string {
+	if len(task.Channels) > 0 {
+		return task.Channels
+	}
+	if ch := strings.ToLower(strings.TrimSpace(task.Channel)); knownChannel(ch) {
+		return []string{ch}
+	}
+	return nil
+}
+
+// withinNotifyWindow проверяет, попадает ли время в окно уведомлений.
+//
+// Окно может переходить через полночь (22:00 → 07:00): тогда «с» больше
+// «до», и попадание считается по обе стороны. Пустые границы означают
+// «без ограничения»: задача на весь день — обычный случай, и требовать
+// вводить 00:00 и 23:59 не нужно.
+func withinNotifyWindow(task Task, now time.Time) bool {
+	from, to := task.NotifyFromMin, task.NotifyToMin
+	if from == nil && to == nil {
+		return true
+	}
+	minute := now.Hour()*60 + now.Minute()
+	if from == nil {
+		return minute < *to
+	}
+	if to == nil {
+		return minute >= *from
+	}
+	if *from == *to {
+		// Одинаковые границы означают «круглые сутки»: иначе окно было бы
+		// пустым, и задача не сработала бы никогда.
+		return true
+	}
+	if *from < *to {
+		return minute >= *from && minute < *to
+	}
+	return minute >= *from || minute < *to
+}
+
+// derefStrings разворачивает указатель на список: nil остаётся nil, чтобы
+// SQL отличил «не менять» от «очистить».
+func derefStrings(v *[]string) []string {
+	if v == nil {
+		return nil
+	}
+	return emptyIfNil(*v)
+}
+
+func derefUUIDs(v *[]uuid.UUID) []uuid.UUID {
+	if v == nil {
+		return nil
+	}
+	if *v == nil {
+		return []uuid.UUID{}
+	}
+	return *v
+}
+
+// derefChannels нормализует список каналов при правке.
+func derefChannels(v *[]string) []string {
+	if v == nil {
+		return nil
+	}
+	out := make([]string, 0, len(*v))
+	seen := map[string]bool{}
+	for _, ch := range *v {
+		ch = strings.ToLower(strings.TrimSpace(ch))
+		if !knownChannel(ch) || seen[ch] {
+			continue
+		}
+		seen[ch] = true
+		out = append(out, ch)
+	}
+	return out
+}
+
+// nullableJSON отдаёт nil, если правил нет: jsonb-колонка хранит список, и
+// пустая строка вместо NULL сломала бы разбор при чтении.
+func nullableJSON(raw []byte) any {
+	if len(raw) == 0 {
+		return nil
+	}
+	return raw
 }
 
 // speakTextFor собирает фразу из шаблона и полей события.

@@ -47,7 +47,14 @@ DEFAULTS = {
         "tracking": True,
     },
     "faces": {"enabled": True, "device": "auto", "min_confidence": 0.6, "requires_person": True},
-    "plates": {"enabled": True, "device": "auto", "region": "ru", "interval": 0.5, "confirm_frames": 2},
+    "plates": {"enabled": True, "device": "auto", "region": "ru", "interval": 0.5, "confirm_frames": 2,
+               # ocr — чем читать номер: «ocr3» (обучен под РФ/КЗ) или
+               # имя модели fast-plate-ocr (универсальные cct/vit). Пусто —
+               # как задано при установке (переменная PLATE_OCR_ENGINE).
+               "ocr": "",
+               # detector_model — модель поиска области номера (путь к файлу).
+               # Пусто — как задано при установке (PLATE_DETECTOR_MODEL).
+               "detector_model": ""},
     "audio": {"enabled": True, "threshold": 0.5},
 }
 
@@ -82,6 +89,11 @@ class EnginesSettings:
     plates_device: str = "auto"
     plate_region: str = "ru"
     plate_interval: float = 0.5
+    # Чем читать номер: «ocr3» или имя модели fast-plate-ocr (cct/vit).
+    # Пусто — значение установки (PLATE_OCR_ENGINE).
+    plate_ocr_engine: str = ""
+    # Модель поиска области номера. Пусто — значение установки.
+    plate_detector_model: str = ""
 
     audio_enabled: bool = True
 
@@ -114,6 +126,8 @@ def _from_env() -> EnginesSettings:
         plates_enabled=_env_flag("ENABLE_PLATE_RECOGNITION", True),
         plates_device=os.getenv("AI_PLATES_DEVICE", "auto") or "auto",
         plate_region=os.getenv("PLATE_REGION", "ru"),
+        plate_ocr_engine=os.getenv("PLATE_OCR_ENGINE", ""),
+        plate_detector_model=os.getenv("PLATE_DETECTOR_MODEL", ""),
         plate_interval=float(os.getenv("PLATE_OCR_INTERVAL", DEFAULTS["plates"]["interval"])),
         audio_enabled=_env_flag("ENABLE_AUDIO_DETECTION", True),
         source="переменные окружения",
@@ -202,6 +216,13 @@ def apply_settings(base: EnginesSettings, data: dict) -> EnginesSettings:
     settings.plates_device = str(plates.get("device") or settings.plates_device)
     settings.plate_region = str(plates.get("region") or settings.plate_region)
     settings.plate_interval = float(plates.get("interval", settings.plate_interval))
+    # Выбор модели: пустая строка означает «как задано при установке», а не
+    # «выключить» — иначе сохранение страницы с незаполненным полем ломало бы
+    # распознавание номеров.
+    if plates.get("ocr"):
+        settings.plate_ocr_engine = str(plates["ocr"])
+    if plates.get("detector_model"):
+        settings.plate_detector_model = str(plates["detector_model"])
     settings.audio_enabled = bool(audio.get("enabled", settings.audio_enabled))
     return settings
 

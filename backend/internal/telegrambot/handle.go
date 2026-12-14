@@ -88,7 +88,19 @@ func (b *Bot) handleMessage(ctx context.Context, tg *notify.Telegram, token stri
 
 	// «Пришли видео с курятника» — отправляем запись или снимок. Проверяем
 	// после подсчёта: «сколько видео» — это вопрос о числе, а не просьба.
+	// Сначала просьба про медиа вообще («пришли видео с камеры»), затем
+	// поиск по описанию — он тоже отдаёт файл, но по найденному событию.
+	// Текст вопроса — на уровне debug. По умолчанию его в журнале нет
+	// намеренно, но при разборе «помощник не понял» без него не обойтись:
+	// видно только размер сообщения. Включается уровнем журнала.
+	log.Debug().Str("question", question).Msg("Telegram-бот: вопрос")
+
 	if b.mediaReply(ctx, tg, token, m.Chat.ID, question) {
+		return
+	}
+	// Поиск по описанию («найди шкода октавия»): если событие нашлось,
+	// отправляем видео или снимок именно того момента.
+	if b.searchMediaReply(ctx, tg, token, m.Chat.ID, question) {
 		return
 	}
 
@@ -250,6 +262,11 @@ func (b *Bot) localReply(ctx context.Context, text string) (string, bool) {
 // answer отвечает на свободный вопрос: через модель, если она есть, иначе
 // сводкой.
 func (b *Bot) answer(ctx context.Context, question string, botCfg domain.TelegramBotSettings) string {
+	// Сначала пробуем поиск по архиву: «найди шкода октавия» — вопрос про
+	// прошлое, а сводка описывает только текущее состояние.
+	if reply, ok := b.searchAnswer(ctx, question); ok {
+		return escapeKeepTags(reply)
+	}
 	contextText := b.systemContext(ctx, botCfg)
 	if b.llm == nil {
 		// Модели нет — не притворяемся, что поняли вопрос: показываем

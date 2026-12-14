@@ -6,7 +6,7 @@ import {
   LayoutDashboard, Video, AlertTriangle, HardDrive,
   Shield, LogOut, Camera, Search, Settings, ScanFace, Volume2, Share2,
   LayoutGrid, Bell, Server, ScrollText, Activity, Users, Map, EthernetPort, UserCog,
-  PhoneCall, Cpu, BarChart3, Bot, BellRing, UserRound, ShieldAlert
+  PhoneCall, Cpu, BarChart3, Bot, BellRing, UserRound, ShieldAlert, Footprints, Flame
 } from 'lucide-react'
 
 // Ключи перевода, а не готовые подписи: подпись берётся из словаря
@@ -27,6 +27,13 @@ const navItems = [
   // событие — системный (запись, озвучка, тревога), а не личное сообщение.
   { to: '/security', icon: ShieldAlert, key: 'nav.security', perm: 'security.view' },
   { to: '/stats', icon: BarChart3, key: 'nav.stats', perm: 'events.view' },
+  // Посетители идут сразу за статистикой: там нагрузка детекции, здесь
+  // итог по людям. Право то же — число проходов говорит о камере не меньше,
+  // чем список её событий.
+  { to: '/visitors', icon: Footprints, key: 'nav.visitors', perm: 'events.view' },
+  // Горячие зоны — там же, где посетители: те же данные о людях, только
+  // показано не «сколько», а «где».
+  { to: '/heatmap', icon: Flame, key: 'nav.heatmap', perm: 'events.view' },
   { to: '/audio-events', icon: Volume2, key: 'nav.audioEvents', perm: 'audio.listen' },
   { to: '/recordings', icon: HardDrive, key: 'nav.recordings', perm: 'archive.view' },
   // Логи стоят после архива: и то, и другое нужно при разборе

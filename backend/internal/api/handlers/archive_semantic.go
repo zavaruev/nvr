@@ -16,7 +16,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nvr/backend/internal/llm"
-        "github.com/nvr/backend/internal/repository/postgres"
+	"github.com/nvr/backend/internal/repository/postgres"
+	"github.com/nvr/backend/internal/textsearch"
 	"github.com/nvr/backend/internal/vector"
 	"github.com/rs/zerolog/log"
 )
@@ -117,7 +118,7 @@ type SemanticResult struct {
 	// нашлось по словам (класс, номер, цвет), а не по картинке.
 	Score float32 `json:"score"`
 	// Lexical — событие совпало по точным признакам.
-	Lexical      bool   `json:"lexical,omitempty"`
+	Lexical bool `json:"lexical,omitempty"`
 	// ByCaption — событие нашлось по тексту подписи, а не по классу, номеру
 	// или имени. Подпись считает маленькая зрячая модель, и она может
 	// ошибиться в цвете или предмете. Оператор должен видеть, что кадр
@@ -155,6 +156,9 @@ type VehicleDescription struct {
 	Body        string `json:"body,omitempty"`
 	Color       string `json:"color,omitempty"`
 	Orientation string `json:"orientation,omitempty"`
+	// Kind — тип кузова по IR-детектору номеров (sedan, suv, van).
+	// В отличие от остальных полей есть и без движка атрибутики.
+	Kind string `json:"kind,omitempty"`
 	// Год выпуска — диапазоном: оценка модели, а не точная дата.
 	YearFrom int `json:"year_from,omitempty"`
 	YearTo   int `json:"year_to,omitempty"`
@@ -191,6 +195,7 @@ func vehicleFromMetadata(raw []byte) *VehicleDescription {
 		Body:        text("vehicle_body"),
 		Color:       text("vehicle_color"),
 		Orientation: text("vehicle_orientation"),
+		Kind:        text("vehicle_kind"),
 		YearFrom:    number("vehicle_year_from"),
 		YearTo:      number("vehicle_year_to"),
 	}
@@ -471,11 +476,11 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-        // Пороги, заданные на камеру. Косинус CLIP зависит от того, что
-        // вообще попадает в кадр: в тёмном коридоре он ниже, и общий порог
-        // отсекает там всё. Порог из запроса (min_score) сильнее настройки
-        // камеры — оператор, двигающий ползунок, должен видеть эффект.
-        cameraScores := h.cameraSearchThresholds(r.Context())
+	// Пороги, заданные на камеру. Косинус CLIP зависит от того, что
+	// вообще попадает в кадр: в тёмном коридоре он ниже, и общий порог
+	// отсекает там всё. Порог из запроса (min_score) сильнее настройки
+	// камеры — оператор, двигающий ползунок, должен видеть эффект.
+	cameraScores := h.cameraSearchThresholds(r.Context())
 
 	// Сколько кандидатов просить у векторной выдачи: страница плюс смещение,
 	// с запасом на отсев по порогу. Верхняя граница держит память и время
@@ -496,7 +501,7 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 		if !byName {
 			var vecErr error
 			vectorHits, vecErr = h.vectorHits(r.Context(), windowStart, windowEnd, cameraFilter,
-                                model, queryVector, parsed, minScore, cameraScores, calibrated, modelScale, modelBias, want)
+				model, queryVector, parsed, minScore, cameraScores, calibrated, modelScale, modelBias, want)
 			if vecErr != nil {
 				return nil, vecErr
 			}
@@ -1499,7 +1504,159 @@ func (h *ArchiveSearchHandler) lexicalCandidates(
 		hit.ByCaption = captionHit && !textHit
 		hits = append(hits, hit)
 	}
-	return hits, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Второй заход — по названиям марок и моделей без участия языковой
+	// модели. Нужен ровно для случая «ищу шкода октавия, а в данных
+	// Skoda Octavia»: SQL сравнивает строки буквально, и кириллица с
+	// латиницей не сходится. Подробности — в vehicle_words.go.
+	extra, extraErr := h.vehicleWordCandidates(ctx, from, to, cameras, search.Query, limit)
+	if extraErr != nil {
+		// Ошибка этого прохода не должна отменять уже найденное: поиск по
+		// точным признакам и смыслу работает и без него.
+		log.Warn().Err(extraErr).Msg("поиск: сравнение марок не удалось")
+		return hits, nil
+	}
+	if len(extra) > 0 {
+		known := make(map[string]bool, len(hits))
+		for _, hit := range hits {
+			known[hit.EventID] = true
+		}
+		for _, hit := range extra {
+			if known[hit.EventID] {
+				continue
+			}
+			hits = append(hits, hit)
+			if len(hits) >= limit*3 {
+				break
+			}
+		}
+	}
+	return hits, nil
+}
+
+// vehicleWordCandidates ищет события по названиям марок и моделей.
+//
+// Сравнение идёт в Go, а не в SQL: нужен перевод кириллицы в латиницу и
+// сравнение «скелетов» слов (см. vehicle_words.go), а расширений для
+// нечёткого поиска в базе нет и ставить их ради одной задачи не хочется.
+// Цена — чтение окна событий с признаками машины и подписями: это сотни
+// строк на диапазон в сутки, то есть доли миллисекунды на строку.
+func (h *ArchiveSearchHandler) vehicleWordCandidates(
+	ctx context.Context, from, to time.Time, cameras []uuid.UUID, queryText string, limit int,
+) ([]SemanticResult, error) {
+	words := make([]string, 0, 4)
+	for _, word := range strings.Fields(queryText) {
+		// Слова короче четырёх букв не сравниваем: «в», «на», «и» совпадут
+		// со всем подряд и принесут весь архив.
+		if len([]rune(word)) >= 4 {
+			words = append(words, word)
+		}
+	}
+	if len(words) == 0 {
+		return nil, nil
+	}
+
+	args := []any{from.UTC(), to.UTC()}
+	cameraCondition := ""
+	if cameras != nil {
+		cameraCondition = ` AND e.camera_id = ANY($3::uuid[])`
+		args = append(args, cameras)
+	}
+
+	rows, err := h.db.Query(ctx, `
+		SELECT e.id, COALESCE(e.metadata->>'vehicle_make', ''),
+		       COALESCE(e.metadata->>'vehicle_model', ''),
+		       COALESCE(e.metadata->>'vehicle_body', ''),
+		       COALESCE(ec.text, '')
+		FROM detection_events e
+		LEFT JOIN event_captions ec ON ec.event_id = e.id
+		WHERE e.timestamp >= $1 AND e.timestamp < $2`+cameraCondition+`
+		  AND ((e.metadata ? 'vehicle_make') OR ec.text IS NOT NULL)
+		ORDER BY e.timestamp DESC
+		LIMIT 3000`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	matched := make([]uuid.UUID, 0, 8)
+	seen := make(map[uuid.UUID]bool)
+	for rows.Next() {
+		var (
+			id                          uuid.UUID
+			makeName, model, body, text string
+		)
+		if scanErr := rows.Scan(&id, &makeName, &model, &body, &text); scanErr != nil {
+			continue
+		}
+		if seen[id] {
+			continue
+		}
+		ok := true
+		for _, word := range words {
+			if textsearch.VehicleWordsMatch(word, makeName) || textsearch.VehicleWordsMatch(word, model) ||
+				textsearch.VehicleWordsMatch(word, body) || textsearch.VehicleTextMatches(word, text) {
+				continue
+			}
+			ok = false
+			break
+		}
+		if !ok {
+			continue
+		}
+		seen[id] = true
+		matched = append(matched, id)
+		if len(matched) >= limit {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(matched) == 0 {
+		return nil, nil
+	}
+
+	// Полные данные найденных событий: тот же набор полей, что в основном
+	// запросе, иначе результаты из двух проходов нельзя склеить.
+	full, err := h.db.Query(ctx, `
+		SELECT e.id, e.camera_id, COALESCE(c.name, ''), e.timestamp,
+		       e.object_class, COALESCE(e.snapshot_path, ''),
+		       COALESCE(e.metadata->>'color', ''),
+		       COALESCE(e.matched_name, '')
+		FROM detection_events e
+		LEFT JOIN cameras c ON c.id = e.camera_id
+		WHERE e.id = ANY($1::uuid[])
+		ORDER BY e.timestamp DESC`, matched)
+	if err != nil {
+		return nil, err
+	}
+	defer full.Close()
+
+	out := make([]SemanticResult, 0, len(matched))
+	for full.Next() {
+		var (
+			hit       SemanticResult
+			eventID   uuid.UUID
+			timestamp time.Time
+		)
+		if scanErr := full.Scan(&eventID, &hit.CameraID, &hit.CameraName, &timestamp,
+			&hit.ObjectClass, &hit.SnapshotPath, &hit.Color, &hit.MatchedName); scanErr != nil {
+			continue
+		}
+		// EventID в результате — строка, как в JSON-ответе; в базе это uuid.
+		hit.EventID = eventID.String()
+		hit.Timestamp = timestamp.In(localZone()).Format(time.RFC3339)
+		hit.Lexical = true
+		// Найдено по названию марки или модели — это факт из метаданных,
+		// а не догадка по описанию кадра.
+		hit.ByCaption = false
+		out = append(out, hit)
+	}
+	return out, full.Err()
 }
 
 // sigmoid переводит логит в вероятность.

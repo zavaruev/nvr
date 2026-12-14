@@ -96,6 +96,25 @@ func (r *VideoRepo) Bucket() string {
 	return r.bucket
 }
 
+// Healthy проверяет, что хранилище отвечает и бакет на месте.
+//
+// Проверяем именно бакет, а не просто TCP: когда бакет удалили вручную или
+// подменили ключи, соединение устанавливается, и без этой проверки интерфейс
+// показывал бы «хранилище доступно», а запись молча падала бы.
+// Таймаут короткий: это запрос для панели, а не для записи видео.
+func (r *VideoRepo) Healthy(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	ok, err := r.client.BucketExists(ctx, r.bucket)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("bucket %q not found", r.bucket)
+	}
+	return nil
+}
+
 // BuildKey формирует ключ объекта для записи камеры.
 func BuildKey(cameraID string, start time.Time, ext string) string {
 	if ext == "" {

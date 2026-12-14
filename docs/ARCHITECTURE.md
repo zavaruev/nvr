@@ -13,7 +13,7 @@
 | `go2rtc` | go2rtc | 8554, 1984, 8555 | Приём RTSP, раздача MSE/WebRTC/HLS |
 | `rtsp-proxy` | nginx (модуль `stream`) | 9784 | RTSP для внешних систем |
 | `postgres` | PostgreSQL 16 | 5434 | Метаданные |
-| `minio` | MinIO (S3) | 9000, 9001 | Видеоархив |
+| `minio` | S3-хранилище архива (SeaweedFS 3.80) | 9000 | Видеоархив, режим S3 |
 | `nats` | NATS JetStream | 4222 | Шина событий |
 | `ai-detector` | Python, YOLOv8 | — | Детекция объектов |
 
@@ -43,7 +43,7 @@ internal/service/           бизнес-логика
         │
 internal/repository/
   postgres/                 доступ к БД, миграции
-  minio/                    S3-хранилище архива
+  minio/                    S3-хранилище архива (SeaweedFS, профиль minio)
         │
 internal/nats/              подписка на события от детектора
 internal/tunnel/            WireGuard (заготовка)

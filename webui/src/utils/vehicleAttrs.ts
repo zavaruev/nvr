@@ -10,6 +10,7 @@ export interface VehicleDescription {
   make?: string
   model?: string
   body?: string
+  kind?: string
   color?: string
   orientation?: string
   // Год выпуска — диапазоном: это оценка модели, а не точная дата.
@@ -36,10 +37,14 @@ export function vehicleFromMetadata(
     const value = meta[key]
     return typeof value === 'number' && Number.isFinite(value) ? value : 0
   }
+  // Тип кузова от IR-детектора номеров. «unknown» — это «не понял»,
+  // а не признак: такой кадр показываем просто без кузова.
+  const kind = text('vehicle_kind')
   const out: VehicleDescription = {
     make: text('vehicle_make'),
     model: text('vehicle_model'),
     body: text('vehicle_body'),
+    kind: kind && kind.toLowerCase() !== 'unknown' ? kind : '',
     color: text('vehicle_color'),
     orientation: text('vehicle_orientation'),
     yearFrom: num('vehicle_year_from'),
@@ -61,6 +66,7 @@ export function vehicleFromApi(
         make?: string
         model?: string
         body?: string
+        kind?: string
         color?: string
         orientation?: string
         year_from?: number
@@ -74,6 +80,7 @@ export function vehicleFromApi(
     make: v.make,
     model: v.model,
     body: v.body,
+    kind: v.kind,
     color: v.color,
     orientation: v.orientation,
     yearFrom: v.year_from,
@@ -95,11 +102,19 @@ export function vehicleAttrsText(vehicle: VehicleDescription | null | undefined)
   const parts: string[] = []
   const name = [vehicle.make, vehicle.model].map((x) => (x || '').trim()).filter(Boolean).join(' ')
   if (name) parts.push(name)
+  // Кузов mm2 — точнее, чем грубый тип IR-детектора: показываем один.
+  // Тип детектора спасает подпись, когда атрибутика выключена.
   if (vehicle.body) parts.push(vehicle.body)
+  else if (vehicle.kind) parts.push(vehicle.kind)
   if (vehicle.color) parts.push(vehicle.color)
   if (vehicle.orientation) parts.push(vehicle.orientation)
   if (vehicle.yearFrom) {
-    const to = vehicle.yearTo ? `–${vehicle.yearTo}` : ''
+    // Год выпуска модель отдаёт диапазоном, и часто он вырожденный
+    // (2016–2016). В таком случае печатаем одно число: «2016–2016» читается
+    // как ошибка вывода, а не как «выпуск 2016 года».
+    const to = vehicle.yearTo && vehicle.yearTo !== vehicle.yearFrom
+      ? `–${vehicle.yearTo}`
+      : ''
     parts.push(`${vehicle.yearFrom}${to}`)
   }
   return parts.join(' · ')

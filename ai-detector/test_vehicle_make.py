@@ -717,6 +717,34 @@ probe2 = recognition.PlateProbe(
 check("атрибуты заполняются",
       probe2.vehicle.make == "Toyota" and probe2.vehicle.model == "Corolla")
 
+# --- выбор кадра при уточнении атрибутов по нескольким кадрам ---
+#
+# Марку модель читает неустойчиво, поэтому при чтении номера смотрят
+# несколько кадров и берут лучший. Правило: марка важнее остального.
+print("\n=== выбор лучшего кадра для атрибутов ===")
+
+
+def attrs(make=None, conf=0.0, color=None, year=None):
+    return vm.VehicleAttrs(make=make, model="X" if make else None,
+                           make_confidence=conf, color=color,
+                           year_from=year)
+
+
+check("кандидата нет — оставляем текущего",
+      not vm.better_vehicle(attrs("Honda", 0.6), None))
+check("у текущего нет марки, у кандидата есть — берём кандидата",
+      vm.better_vehicle(attrs(color="black", year=2008), attrs("Toyota", 0.55)))
+check("марка есть у обоих — берём более уверенного",
+      vm.better_vehicle(attrs("Honda", 0.51), attrs("Toyota", 0.9)))
+check("марка есть у обоих, кандидат слабее — оставляем текущего",
+      not vm.better_vehicle(attrs("Toyota", 0.9), attrs("Honda", 0.51)))
+check("у кандидата марки нет — не переключаемся",
+      not vm.better_vehicle(attrs("Toyota", 0.9), attrs(color="white")))
+check("текущего нет вовсе, кандидат дал хоть что-то — берём",
+      vm.better_vehicle(None, attrs(color="white", year=2015)))
+check("текущего нет, кандидат не дал ничего — оставляем пусто",
+      not vm.better_vehicle(None, vm.VehicleAttrs()))
+
 print()
 if failures:
     print(f"ПРОВАЛЕНО: {len(failures)}")

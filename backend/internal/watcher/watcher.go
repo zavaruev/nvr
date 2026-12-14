@@ -72,6 +72,22 @@ type Task struct {
 	Channel string `json:"channel"`
 	Target  string `json:"target"`
 
+	// Channels — куда доставлять: telegram, push, max. Пустой список
+	// означает «как раньше» — единственный канал из Channel. Отдельный
+	// список, а не набор задач: критерии у задачи одни, и три копии
+	// разошлись бы при первой же правке.
+	Channels []string `json:"channels"`
+
+	// MessageText — свой текст уведомления с подстановками. Пусто —
+	// собирается автоматически, как раньше.
+	MessageText string `json:"message_text"`
+
+	// NotifyFromMin / NotifyToMin — окно уведомлений в минутах от полуночи.
+	// NULL с любой стороны — без ограничения с этой стороны. Окно может
+	// переходить через полночь: 22:00 → 07:00.
+	NotifyFromMin *int `json:"notify_from_min,omitempty"`
+	NotifyToMin   *int `json:"notify_to_min,omitempty"`
+
 	DetectionKinds []string       `json:"detection_kinds"`
 	ObjectClasses  []string       `json:"object_classes"`
 	Colors         []string       `json:"colors"`
@@ -97,6 +113,14 @@ type Task struct {
 	// сработала, а не первую из списка.
 	SpeakText  string `json:"speak_text"`
 	SpeakVoice string `json:"speak_voice"`
+
+	// SpeakCameraIDs — на каких камерах произносить фразу. Пустой
+	// список означает «на той камере, где сработало событие»: это
+	// прежнее поведение и самый частый случай.
+	//
+	// Отдельное поле, а не фильтр камер: камера события и камера с
+	// динамиком — разные вещи. «Увидели на въезде — скажи в беседке».
+	SpeakCameraIDs []uuid.UUID `json:"speak_camera_ids"`
 
 	// CooldownMinutes — сколько минут не повторять уведомление по той же
 	// личности на той же камере. 0 — без задержки.
@@ -138,6 +162,16 @@ type Input struct {
 	Cooldown     *int       `json:"cooldown_minutes,omitempty"`
 	Once         *bool      `json:"once,omitempty"`
 	ExpiresAt    *time.Time `json:"expires_at,omitempty"`
+
+	// Channels — несколько каналов сразу. Пустой список — берётся Channel.
+	Channels []string `json:"channels,omitempty"`
+	// MessageText — текст уведомления с подстановками; пусто — автотекст.
+	MessageText string `json:"message_text"`
+	// NotifyFromMin / NotifyToMin — окно уведомлений, минуты от полуночи.
+	NotifyFromMin *int `json:"notify_from_min"`
+	NotifyToMin   *int `json:"notify_to_min"`
+	// SpeakCameraIDs — камеры с динамиком для озвучки.
+	SpeakCameraIDs []uuid.UUID `json:"speak_camera_ids"`
 
 	// SpeakText и SpeakVoice — озвучка на динамике камеры при
 	// срабатывании (см. Task.SpeakText).

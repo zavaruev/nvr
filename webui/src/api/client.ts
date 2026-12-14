@@ -655,6 +655,8 @@ export interface DetectionEvent {
   camera_name?: string
   timestamp: string
   object_class: string
+  /** Тип события: object, line, face, plate. Отдельно от класса объекта. */
+  event_kind?: string
   confidence: number
   bbox?: { x: number; y: number; w: number; h: number }
   track_id?: number
@@ -1372,6 +1374,13 @@ export interface StorageStat {
   data_gb: number
   files: number
   retention_days: number
+  /**
+   * Доступно ли внешнее хранилище. Не задано для локального диска:
+   * там ответ «доступно» даёт сам раздел, а не сетевой сервис.
+   */
+  online?: boolean
+  /** Адрес внешнего хранилища — куда именно пишется архив. */
+  endpoint?: string
   error?: string
 }
 
@@ -2340,7 +2349,7 @@ export const scannerAPI = {
 export const eventsAPI = {
   // from/to ограничивают период (ISO). Нужны архиву: детекции запрашиваются
   // за время записи, а не за всю историю камеры.
-  list: (params?: { camera_id?: string; object_class?: string; from?: string; to?: string; search?: string; page?: number; page_size?: number }) =>
+  list: (params?: { camera_id?: string; object_class?: string; kind?: string; from?: string; to?: string; search?: string; page?: number; page_size?: number }) =>
     api.get<PaginatedResponse<DetectionEvent> & { events: DetectionEvent[] }>('/events', { params }),
   get: (id: string) => api.get<DetectionEvent>(`/events/${id}`),
 }
@@ -3202,6 +3211,11 @@ export interface DetectionSettings {
   // static_seconds — время неподвижности, после которого объект перестаёт
   // считаться целью. 0 = проверка выключена.
   static_seconds: number
+  // Забытые предметы: секунд неподвижности предмета без человека рядом.
+  // 0 = режим выключен.
+  abandoned_seconds?: number
+  // Классы предметов для режима; пусто — все классы камеры.
+  abandoned_classes?: string[]
   // face_min_confidence — порог уверенности человека для запуска поиска лиц.
   face_min_confidence: number
   // class_thresholds — порог уверенности по классам: {"person": 0.6}.
@@ -3317,6 +3331,107 @@ export const detectionAPI = {
   crossings: (cameraId: string, hours = 24) =>
     api.get<{ hours: number; forward: number; backward: number; total: number }>(
       `/cameras/${cameraId}/crossings?hours=${hours}`),
+}
+
+/**
+ * Один интервал подсчёта посетителей.
+ *
+ * entered/exited, а не одно число: по разнице видно, ушёл ли тот, кто вошёл.
+ * Направление задаёт линия на камере — «вперёд» и «назад» по её нормали,
+ * поэтому в интерфейсе они подписаны как вход и выход.
+ */
+export interface VisitorPoint {
+  at: string
+  entered: number
+  exited: number
+}
+
+/** Итог подсчёта за период: сумма по всем камерам или по одной. */
+export interface VisitorSeries {
+  hours: number
+  group: 'hour' | 'day'
+  from: string
+  to: string
+  entered: number
+  exited: number
+  total: number
+  points: VisitorPoint[]
+}
+
+/** Счётчик одной камеры в сводке. */
+export interface VisitorCameraStat {
+  camera_id: string
+  camera_name: string
+  status: string
+  enabled: boolean
+  /** false — на камере не настроена линия, считать нечего. */
+  enabled_line: boolean
+  /** both | forward (только вход) | backward (только выход). */
+  line_direction: 'both' | 'forward' | 'backward' | string
+  entered: number
+  exited: number
+}
+
+export interface VisitorSummary {
+  hours: number
+  from: string
+  to: string
+  entered: number
+  exited: number
+  total: number
+  cameras: VisitorCameraStat[]
+}
+
+/** Клетка тепловой карты: hits — сколько кадров центр объекта был в клетке. */
+export interface HeatmapCell {
+  x: number
+  y: number
+  hits: number
+}
+
+export interface HeatmapData {
+  camera_id: string
+  hours: number
+  grid_w: number
+  grid_h: number
+  cells: HeatmapCell[]
+  max: number
+  total: number
+}
+
+export const heatmapAPI = {
+  /**
+   * Тепловая карта камеры за период.
+   *
+   * hours ограничен 90 днями на сервере: дальше сводка перестаёт быть
+   * полезной, а запрос растёт без нужды.
+   */
+  get: (cameraId: string, hours = 24) =>
+    api.get<HeatmapData>(`/heatmap?camera_id=${cameraId}&hours=${hours}`),
+}
+
+export const visitorsAPI = {
+  /**
+   * Ряды по интервалам для графика.
+   *
+   * class=all нужен, когда на линии считают машины: по умолчанию сервер
+   * считает только людей.
+   */
+  series: (params: { hours?: number; group?: 'hour' | 'day'; cameraId?: string; class?: 'person' | 'all' }) => {
+    const q = new URLSearchParams()
+    q.set('hours', String(params.hours ?? 24))
+    if (params.group) q.set('group', params.group)
+    if (params.cameraId) q.set('camera_id', params.cameraId)
+    if (params.class) q.set('class', params.class)
+    return api.get<VisitorSeries>(`/visitors?${q.toString()}`)
+  },
+  /** Сводка по камерам за период. */
+  summary: (params: { hours?: number; class?: 'person' | 'all' } = {}) => {
+    const q = new URLSearchParams()
+    q.set('hours', String(params.hours ?? 24))
+    if (params.class) q.set('class', params.class)
+    return api.get<VisitorSummary>(`/visitors/summary?${q.toString()}`)
+  },
 }
 
 export const settingsAPI = {
@@ -3832,6 +3947,16 @@ export interface PlateEngineSettings {
   region: string
   interval: number
   confirm_frames: number
+  /**
+   * Чем читать номер: `ocr3` (модель под РФ/КЗ) или имя модели
+   * fast-plate-ocr. Пусто — значение установки (PLATE_OCR_ENGINE).
+   */
+  ocr?: string
+  /**
+   * Файл модели поиска области номера (.xml — OpenVINO/процессор,
+   * .pt — torch/видеокарта). Пусто — значение установки.
+   */
+  detector_model?: string
 }
 
 /**
@@ -3852,6 +3977,12 @@ export interface DetectionEnginesSettings {
   faces: FaceEngineSettings
   plates: PlateEngineSettings
   audio: AudioEngineSettings
+  /**
+   * Из какого потока камеры вырезается зона номеров: main или sub.
+   * По этому значению выбирается кадр, на котором рисуется зона: иначе
+   * зона из субпотока применяется к основному и попадает не на место.
+   */
+  plate_source_stream?: 'main' | 'sub' | string
   updated_at?: string
 }
 
@@ -3861,6 +3992,10 @@ export interface EngineRuntime {
   device: string
   model: string
   detail: string
+  /** Какие модели OCR номеров есть на диске у детектора (для выбора). */
+  ocr_models?: string[]
+  /** Какие модели детектора области номера есть на диске у детектора. */
+  detector_models?: string[]
 }
 
 /**
@@ -4324,7 +4459,48 @@ export interface WatchTask {
   speak_text: string
   /** Голос синтезатора для этой задачи. Пусто — по умолчанию. */
   speak_voice: string
+  /** Каналы доставки: telegram, push, max. Пустой — один channel. */
+  channels: string[]
+  /** Свой текст уведомления; пусто — собирается автоматически. */
+  message_text: string
+  /** Окно уведомлений, минуты от полуночи. Нет — без ограничения. */
+  notify_from_min?: number | null
+  notify_to_min?: number | null
+  /** Камеры с динамиком для озвучки; пусто — камера события. */
+  speak_camera_ids: string[]
+  /** Прикладывать к уведомлению снимок и видео. */
+  send_snapshot: boolean
+  send_clip: boolean
   created_at: string
+}
+
+/**
+ * Данные формы задачи наблюдения.
+ *
+ * Один тип и для создания, и для правки: в браузере форма одна, и два
+ * разных набора полей разошлись бы при первой же новой настройке.
+ */
+export interface WatchTaskInput {
+  title: string
+  detection_kinds: string[]
+  object_classes: string[]
+  colors?: string[]
+  camera_ids: string[]
+  match_types: string[]
+  person_names: string[]
+  plate_patterns: { mode: string; value: string }[]
+  channels: string[]
+  message_text: string
+  speak_text: string
+  speak_voice: string
+  send_snapshot: boolean
+  send_clip: boolean
+  cooldown_minutes: number
+  active: boolean
+  once: boolean
+  notify_from_min: number | null
+  notify_to_min: number | null
+  speak_camera_ids: string[]
 }
 
 /** Одно срабатывание задачи: что, когда и на какой камере совпало. */
@@ -4345,6 +4521,24 @@ export interface WatchHit {
 
 export const watchAPI = {
   list: () => api.get<{ tasks: WatchTask[] }>('/watch-tasks'),
+  /** Создание задачи из формы в браузере. */
+  create: (input: WatchTaskInput) =>
+    api.post<WatchTask>('/watch-tasks', {
+      ...input,
+      source_text: '',
+      // Канал одиночным полем оставляем пустым: список channels новее и
+      // точнее, а сервер подставит адресата приложения сам.
+      channel: '',
+      target: '',
+    }),
+  /**
+   * Полная правка задачи, включая критерии.
+   *
+   * В форме человек правит то же, что сам заполнял; разница только в том,
+   * что поля уже заполнены.
+   */
+  update: (id: string, input: WatchTaskInput) =>
+    api.patch<WatchTask>(`/watch-tasks/${id}`, input),
   /**
    * Включает или выключает задачу, не удаляя критерии.
    *
@@ -4367,6 +4561,43 @@ export const watchAPI = {
   /** История срабатываний. before — время самой ранней показанной записи. */
   hits: (id: string, params?: { limit?: number; before?: string }) =>
     api.get<{ hits: WatchHit[] }>(`/watch-tasks/${id}/hits`, { params: params ?? {} }),
+}
+
+// --- Помощник ---
+
+/** Файл, который помощник приложил к ответу. */
+export interface AssistantMedia {
+  kind: 'video' | 'photo'
+  caption: string
+  camera: string
+  when: string
+  /** По этим идентификаторам файл запрашивается отдельно. */
+  recording_id?: string
+  event_id?: string
+}
+
+/** Ответ помощника: текст и, если нашлось событие, файл. */
+export interface AssistantAnswer {
+  text: string
+  media?: AssistantMedia
+}
+
+export const assistantAPI = {
+  /**
+   * Вопрос помощнику.
+   *
+   * `cameraId` — область вопроса: из карточки камеры спрашивают про неё, и
+   * камеру не нужно называть словами. Это не только удобство: голосовое
+   * распознавание путает названия камер, и без области вопросы уходят не
+   * туда.
+   */
+  ask: (text: string, cameraId?: string) =>
+    api.post<AssistantAnswer>(
+      '/assistant/ask',
+      { text, ...(cameraId ? { camera_id: cameraId } : {}) },
+      // Разбор фразы моделью бывает долгим: обычных 15 секунд не хватает.
+      { timeout: 60000 },
+    ),
 }
 
 /** Зона охраны: набор камер и дверей СКУД. */

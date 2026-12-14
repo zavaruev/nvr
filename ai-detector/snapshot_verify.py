@@ -86,7 +86,7 @@ def bbox_center_inside(outer: dict, inner: dict) -> bool:
 
 
 def keeps_object(expected: list[dict], found: list[dict],
-                 min_iou: float = 0.1) -> bool:
+                 min_iou: float = 0.1, ignore_position: bool = False) -> bool:
     """Остался ли на снимке хотя бы один объект события.
 
     expected — рамки объектов события в долях кадра;
@@ -96,12 +96,21 @@ def keeps_object(expected: list[dict], found: list[dict],
     несколько секунд, объект успевает сместиться, и требовать высокого
     совпадения значило бы отбрасывать правильные снимки. Задача проверки
     обратная: отсечь кадр, где объекта нет ВООБЩЕ.
+
+    ignore_position — сравнивать только класс, без положения. Нужно, когда
+    снимок сделан с другого потока: у основного и субпотока камеры бывает
+    разное соотношение сторон и угол обзора, поэтому доли кадра не совпадают
+    и проверка по месту даёт промах на ровном месте. В этом режиме ответ
+    «есть ли объект этого класса хоть где-то» — достаточный: событие
+    записано из-за объекта, и человек или машина на снимке должны быть.
     """
     for exp in expected:
         wanted = parent_classes(str(exp.get("object_class") or ""))
         for box in found:
             if box.get("object_class") not in wanted:
                 continue
+            if ignore_position:
+                return True
             if bbox_iou(exp["bbox"], box["bbox"]) >= min_iou:
                 return True
             if bbox_center_inside(box["bbox"], exp["bbox"]):

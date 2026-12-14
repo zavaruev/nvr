@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -139,6 +140,15 @@ func (s *onvifSource) discover(ctx context.Context) (string, error) {
 	return s.eventsURL, nil
 }
 
+// ErrEventsUnsupported — камера не умеет отдавать события через PullPoint.
+//
+// Так ведёт себя 192.168.1.8 («парковка»): GetCapabilities отвечает, адрес
+// службы событий отдаёт, а CreatePullPointSubscription возвращает голый
+// HTTP 500 «500 Server Error» — и без учётных данных, и с ними. Ошибка
+// постоянная: повторять её каждые две секунды бессмысленно, а в журнале
+// она выглядит как временный сбой.
+var ErrEventsUnsupported = errors.New("служба событий камеры не поддерживает подписку")
+
 // subscribe создаёт подписку PullPoint.
 func (s *onvifSource) subscribe(ctx context.Context, eventsURL string) (string, time.Time, error) {
 	body := `<tev:CreatePullPointSubscription>
@@ -147,6 +157,12 @@ func (s *onvifSource) subscribe(ctx context.Context, eventsURL string) (string, 
 
 	raw, err := s.call(ctx, eventsURL, body)
 	if err != nil {
+		// 500/501 на создание подписки у камеры, которая только что отдала
+		// возможности, — это отказ устройства, а не пропавшая сеть.
+		msg := err.Error()
+		if strings.Contains(msg, "кодом 50") {
+			return "", time.Time{}, fmt.Errorf("%w: %v", ErrEventsUnsupported, err)
+		}
 		return "", time.Time{}, err
 	}
 
@@ -224,9 +240,30 @@ func (s *onvifSource) call(ctx context.Context, rawURL, body string) ([]byte, er
 		return nil, fmt.Errorf("ONVIF вернул отказ: %s", fault)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("ONVIF ответил кодом %d", resp.StatusCode)
+			// Тело отказа несёт причину от устройства. Без него в журнале
+			// остаётся только код: «ONVIF ответил кодом 500» ничего не говорит
+			// ни о том, какой запрос отказан, ни о том, что не так в камере.
+			return nil, fmt.Errorf("ONVIF ответил кодом %d: %s", resp.StatusCode, bodySnippet(raw))
+		}
+		return raw, nil
+}
+
+// bodySnippet обрезает тело ответа для журнала.
+//
+// Ответ камеры бывает несколько килобайт XML, а в журнал попадает строка:
+// нужна только причина отказа, а не весь конверт. Режем по рунам, чтобы не
+// разорвать многобайтовый символ и не получить в журнале мусор.
+func bodySnippet(raw []byte) string {
+	text := strings.Join(strings.Fields(string(raw)), " ")
+	const limit = 300
+	chars := []rune(text)
+	if len(chars) > limit {
+		return string(chars[:limit]) + "…"
 	}
-	return raw, nil
+	if text == "" {
+		return "пустой ответ"
+	}
+	return text
 }
 
 // envelope собирает SOAP-конверт с WS-Security.

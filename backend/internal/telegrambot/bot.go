@@ -53,9 +53,22 @@ type Store interface {
 	Cameras(ctx context.Context) ([]Camera, error)
 	Summary(ctx context.Context, since time.Time) (Summary, error)
 	RecentEvents(ctx context.Context, since time.Time, limit int) ([]Event, error)
+	// SearchEvents ищет события по словам запроса: подпись кадра, номер,
+	// имя из справочника, признаки машины. Нужен помощнику: на вопрос
+	// «найди шкода октавия» сводка состояния ответить не может — в ней
+	// только сегодняшние счётчики.
+	SearchEvents(ctx context.Context, query string, since time.Time, limit int) ([]Event, error)
+	// SearchEventsIn — то же в пределах одной камеры. cameraID == uuid.Nil
+	// означает «по всей системе»: карточка камеры спрашивает про себя, и
+	// камеру не нужно называть словами.
+	SearchEventsIn(ctx context.Context, query string, since time.Time, limit int, cameraID uuid.UUID) ([]Event, error)
 	// LatestClip и LatestSnapshot — для просьб «пришли видео с камеры».
 	// nil без ошибки означает «за период ничего не было».
 	LatestClip(ctx context.Context, cameraID uuid.UUID, since time.Time) (*clipRef, error)
+	// ClipAt — запись камеры, в которую попало указанное время. Нужна
+	// поиску: человек ищет машину по описанию, а дальше смотрит видео
+	// именно того момента, а не последнюю запись камеры.
+	ClipAt(ctx context.Context, cameraID uuid.UUID, at time.Time) (*clipRef, error)
 	LatestSnapshot(ctx context.Context, cameraID uuid.UUID, since time.Time) (*snapshotRef, error)
 }
 
@@ -73,6 +86,13 @@ type Answerer interface {
 	// так же, как охрана»). Пустая строка означает встроенную инструкцию.
 	Answer(ctx context.Context, question, contextText, extraPrompt string) (string, error)
 }
+
+// ArchiveLinker собирает ссылку на запись в интерфейсе.
+//
+// Может быть nil: тогда в ответе не будет ссылки, а файл и так приходит.
+// Отдаём функцию, а не адрес: адрес знает сервер (с учётом public_url), и
+// бот не должен собирать его у себя второй раз.
+type ArchiveLinker func(cameraID uuid.UUID, at time.Time) string
 
 // FaceRef — человек из справочника лиц.
 //
@@ -139,12 +159,17 @@ type Summary struct {
 
 // Event — событие для сводки.
 type Event struct {
+	// ID и CameraID нужны поиску по архиву: по ним открывается само
+	// событие и находится запись, в которой оно произошло.
+	ID       uuid.UUID
+	CameraID uuid.UUID
 	Time     time.Time
 	Camera   string
 	Class    string
 	Conf     float64
 	Caption  string
 	Matched  string
+	Snapshot string
 	Triggers []string
 }
 
@@ -180,8 +205,10 @@ type Bot struct {
 	// files и captioner нужны, чтобы присылать записи и снимки по
 	// запросу. Могут быть nil: установка без хранилища отвечает, что
 	// медиа недоступны, а не молчит.
-	files        FileReader
-	captioner    Captioner
+	files     FileReader
+	captioner Captioner
+	// archiveLink собирает ссылку на запись; nil — ссылки в ответе нет.
+	archiveLink  ArchiveLinker
 	captionModel string
 
 	// watch, planner и faces — задачи наблюдения. Могут быть nil: тогда
@@ -293,6 +320,15 @@ func (b *Bot) WithMedia(files FileReader, captioner Captioner, captionModel stri
 	b.files = files
 	b.captioner = captioner
 	b.captionModel = captionModel
+	return b
+}
+
+// WithArchiveLink подключает построитель ссылок на записи.
+//
+// Нужен, чтобы в ответе на «найди …» была кнопка «открыть в архиве»:
+// найденное событие без ссылки всё равно приходится искать руками.
+func (b *Bot) WithArchiveLink(link ArchiveLinker) *Bot {
+	b.archiveLink = link
 	return b
 }
 

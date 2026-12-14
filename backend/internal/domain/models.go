@@ -203,11 +203,16 @@ type Site struct {
 
 // DetectionEvent — событие AI-детекции
 type DetectionEvent struct {
-	ID            uuid.UUID          `json:"id"`
-	CameraID      uuid.UUID          `json:"camera_id"`
-	CameraName    string             `json:"camera_name,omitempty"`
-	Timestamp     time.Time          `json:"timestamp"`
-	ObjectClass   string             `json:"object_class"` // person, car, truck, dog...
+	ID          uuid.UUID `json:"id"`
+	CameraID    uuid.UUID `json:"camera_id"`
+	CameraName  string    `json:"camera_name,omitempty"`
+	Timestamp   time.Time `json:"timestamp"`
+	ObjectClass string    `json:"object_class"` // person, car, truck, dog...
+	// EventKind — что это за событие: object, line, face, plate (далее
+	// abandoned, removed, smoke). Отдельно от ObjectClass: «person» — это
+	// класс, а «line» и «plate» — тип события, и в одной колонке они путали
+	// фильтры.
+	EventKind     string             `json:"event_kind,omitempty"`
 	Confidence    float64            `json:"confidence"`
 	BBox          map[string]float64 `json:"bbox,omitempty"` // x, y, w, h
 	TrackID       *int               `json:"track_id,omitempty"`
@@ -582,6 +587,14 @@ type DetectionSettings struct {
 	// Класс без своей записи считается по MinConfidence.
 	ClassThresholds map[string]float64 `json:"class_thresholds"`
 
+	// AbandonedSeconds — сколько секунд предмет должен пролежать на месте,
+	// чтобы считаться забытым. 0 — режим выключен (значение по умолчанию:
+	// обновление сервера не должно включать новое поведение само).
+	AbandonedSeconds int `json:"abandoned_seconds"`
+	// AbandonedClasses — какие классы предметов считаются «забываемыми».
+	// Пусто при включённом режиме — все классы из ObjectClasses.
+	AbandonedClasses []string `json:"abandoned_classes"`
+
 	// VehicleAttributes — считать ли атрибуты машины для номеров этой
 	// камеры (марка, модель, кузов, цвет, ракурс, направление, год).
 	//
@@ -641,6 +654,12 @@ type UpdateDetectionSettingsRequest struct {
 	// VehicleAttributes — считать ли атрибуты машины по номерам этой
 	// камеры. nil = не менять.
 	VehicleAttributes *bool `json:"vehicle_attributes,omitempty"`
+
+	// Забытые предметы. nil = не менять; 0 — выключить режим.
+	AbandonedSeconds *int `json:"abandoned_seconds,omitempty"`
+	// Пустой массив — осознанное «все классы камеры», поэтому nil
+	// (не передано) и [] (очистить) различаем.
+	AbandonedClasses *[]string `json:"abandoned_classes,omitempty"`
 }
 
 // StorageConfig — куда складывать записи и снимки.
@@ -1759,6 +1778,15 @@ type StorageStat struct {
 	DataGB        float64 `json:"data_gb"`
 	Files         int64   `json:"files"`
 	RetentionDays int     `json:"retention_days"`
+	// Online — доступно ли внешнее хранилище прямо сейчас. Указатель, потому
+	// что три состояния различаются по смыслу: nil — проверка не выполнялась
+	// (локальный диск), true — доступно, false — не отвечает. Без этого
+	// оператор видел пустой архив и не знал, чья это вина.
+	Online *bool `json:"online,omitempty"`
+	// Endpoint — адрес внешнего хранилища, чтобы в интерфейсе было видно,
+	// куда именно пишется архив: на стенде с двумя серверами это первое, что
+	// нужно проверить.
+	Endpoint string `json:"endpoint,omitempty"`
 	// Error — почему цифры не получены. Пустое значение означает успех.
 	Error string `json:"error,omitempty"`
 }
@@ -1773,4 +1801,40 @@ type GPUStat struct {
 	MemoryUsedMB  *float64 `json:"memory_used_mb"`
 	MemoryTotalMB *float64 `json:"memory_total_mb"`
 	Temperature   *float64 `json:"temperature"`
+}
+
+// VisitorPoint — один интервал в подсчёте посетителей.
+//
+// Разделение на вход и выход, а не одно число: по разнице видно, ушёл ли
+// человек, который вошёл, а по сумме нельзя этого понять вовсе. Направление
+// приходит от детектора: он сравнивает, с какой стороны линии был объект в
+// прошлом кадре и с какой — в текущем.
+type VisitorPoint struct {
+	// At — начало интервала (час или сутки) в часовом поясе сервера.
+	//
+	// Строка, а не time.Time: значение приходит из SQL уже приведённым к поясу
+	// сервера, и если отдать его как метку времени, сериализация добавит «Z» —
+	// браузер прочитает это как UTC и покажет время со сдвигом.
+	At      string `json:"at"`
+	Entered int    `json:"entered"`
+	Exited  int    `json:"exited"`
+}
+
+// VisitorCameraStat — счётчик одной камеры за период.
+//
+// EnabledLine говорит, настроена ли на камере линия: ноль у камеры без линии
+// означает «нечего считать», а не «никто не проходил». Без этого признака
+// оператор искал бы поломку там, где просто не включён подсчёт.
+type VisitorCameraStat struct {
+	CameraID    uuid.UUID `json:"camera_id"`
+	CameraName  string    `json:"camera_name"`
+	Status      string    `json:"status"`
+	Enabled     bool      `json:"enabled"`
+	EnabledLine bool      `json:"enabled_line"`
+	// LineDirection — что камера считает: both, forward (только вход) или
+	// backward (только выход). Без этого признака ноль в одной из колонок
+	// выглядит одинаково и при «не считаем», и при «никто не проходил».
+	LineDirection string `json:"line_direction"`
+	Entered       int    `json:"entered"`
+	Exited        int    `json:"exited"`
 }

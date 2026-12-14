@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -94,6 +95,15 @@ type PlateEngineSettings struct {
 	// ConfirmFrames — сколько кадров подряд номер должен подтвердиться,
 	// прежде чем станет событием.
 	ConfirmFrames int `json:"confirm_frames"`
+	// OCR — чем читать номер: "ocr3" (модель под РФ/КЗ, на замерах проекта
+	// 86.0% против 63.5% у универсальных) или имя модели fast-plate-ocr
+	// (например "european-plates-mobile-vit-v2-model"). Пусто — значение
+	// установки (переменная PLATE_OCR_ENGINE).
+	OCR string `json:"ocr,omitempty"`
+	// DetectorModel — файл модели поиска области номера. Расширение решает
+	// рантайм: .xml — OpenVINO (процессор), .pt — torch (может на карте).
+	// Пусто — значение установки (PLATE_DETECTOR_MODEL).
+	DetectorModel string `json:"detector_model,omitempty"`
 }
 
 // AudioEngineSettings — анализ звука (YAMNet).
@@ -120,6 +130,14 @@ type DetectionEnginesSettings struct {
 	Plates PlateEngineSettings `json:"plates"`
 	// Audio — анализ звука.
 	Audio AudioEngineSettings `json:"audio"`
+
+	// PlateSourceStream — из какого потока камеры вырезается зона номеров:
+	// "main" или "sub". Не настройка в базе, а состояние сервера (переменная
+	// PLATE_SOURCE_STREAM у публикатора кадров), но интерфейсу она нужна:
+	// зону номеров надо рисовать по тому же кадру, из которого идёт вырезка,
+	// иначе выделенная область попадает не туда. У камер парка поля
+	// субпотока и основного потока различаются — проверено на стенде.
+	PlateSourceStream string `json:"plate_source_stream,omitempty"`
 
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -185,6 +203,12 @@ type EngineRuntime struct {
 	Model string `json:"model"`
 	// Detail — пояснение: почему вышло именно так.
 	Detail string `json:"detail"`
+	// OCRModels и DetectorModels — что можно выбрать в интерфейсе у номеров.
+	// Отдаёт детектор: только он видит свои каталоги весов. Хранить список в
+	// коде бэкенда нельзя — установка с другим набором моделей получила бы
+	// выбор, который молча уводит распознавание на запасной движок.
+	OCRModels      []string `json:"ocr_models,omitempty"`
+	DetectorModels []string `json:"detector_models,omitempty"`
 }
 
 // DetectionRuntimeStatus — отчёт детектора о своём состоянии.
@@ -237,6 +261,17 @@ func ValidateDetectionEngines(cfg DetectionEnginesSettings) error {
 	// Регион — короткий код страны: по нему выбирается шаблон формата.
 	if len(cfg.Plates.Region) > 3 {
 		return errText("длина кода региона номера — не больше трёх символов")
+	}
+	// Модели выбираются из списка, который отдаёт сам детектор (он один
+	// видит свои каталоги), поэтому здесь только защита от мусора: пустая
+	// строка — «как в установке», путь — абсолютный и без переходов вверх.
+	if len(cfg.Plates.OCR) > 128 {
+		return errText("имя модели OCR номеров — не больше 128 символов")
+	}
+	if cfg.Plates.DetectorModel != "" &&
+		(cfg.Plates.DetectorModel[0] != '/' ||
+			strings.Contains(cfg.Plates.DetectorModel, "..")) {
+		return errText("модель детектора номеров — абсолютный путь без «..»")
 	}
 	if cfg.Audio.Threshold < 0.05 || cfg.Audio.Threshold > 0.99 {
 		return errOutOfRange("порог звука", 0.05, 0.99)

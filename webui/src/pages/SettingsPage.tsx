@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { HardDrive, Save, Loader2, Camera as CameraIcon, Server, AlertCircle } from 'lucide-react'
+import { HardDrive, Save, Loader2, Camera as CameraIcon, Server, AlertCircle, CheckCircle2, XCircle } from 'lucide-react'
 import { settingsAPI, statsAPI, type ServerSettings, type StorageConfig, type StorageStat } from '../api/client'
 import { useToast } from '../context/ToastContext'
 
@@ -24,7 +24,13 @@ function StorageSection({
   const { t } = useTranslation()
   // Порог достигнут — очистка уже режет архив; об этом надо сказать явно,
   // иначе владелец узнаёт о потере записей только по факту.
-  const overLimit = !!usage && value.max_used_percent > 0 && usage.used_percent >= value.max_used_percent
+  //
+  // Только для локального диска: для S3 процент занятости относится ко всему
+  // хранилищу, и порог «не занимать больше N%» там не действует — иначе у
+  // оператора с внешним архивом постоянно горело бы ложное предупреждение о
+  // том, что старые записи удаляются.
+  const overLimit = !!usage && value.backend === 'local' && value.max_used_percent > 0
+    && usage.used_percent >= value.max_used_percent
   return (
     <div className="card" style={{ marginBottom: 16 }}>
       <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, fontSize: 15 }}>
@@ -125,6 +131,53 @@ function StorageSection({
               <AlertCircle size={13} style={{ marginTop: 1, flexShrink: 0 }} />
               <span>{t('settingsPage.diskOverLimit')}</span>
             </div>
+          )}
+        </div>
+      )}
+
+      {/* Внешнее хранилище: цифры раздела диска тут ни при чём — архив лежит
+          на другой машине. Без этой строки оператор видел только «архив
+          пуст» и не мог отличить пустое хранилище от упавшего. */}
+      {usage && usage.backend !== 'local' && (
+        <div style={{ marginTop: 12, fontSize: 12, color: 'var(--text-secondary)' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {usage.online === false ? (
+              <>
+                <XCircle size={13} style={{ color: 'var(--danger)', flexShrink: 0 }} />
+                <span style={{ color: 'var(--danger)' }}>{t('settingsPage.storageOffline')}</span>
+              </>
+            ) : usage.online ? (
+              <>
+                <CheckCircle2 size={13} style={{ color: 'var(--success)', flexShrink: 0 }} />
+                <span>{t('settingsPage.storageOnline')}</span>
+              </>
+            ) : (
+              <span>{t('settingsPage.storageUnknown')}</span>
+            )}
+          </div>
+          {usage.endpoint && (
+            <div style={{ marginTop: 4 }}>
+              {t('settingsPage.storageEndpoint', { endpoint: usage.endpoint })}
+            </div>
+          )}
+          {usage.kind === 'recordings' && (
+            <div style={{ marginTop: 4 }}>
+              {t('settingsPage.archiveFiles', {
+                size: usage.data_gb.toFixed(1),
+                files: usage.files.toLocaleString(),
+              })}
+            </div>
+          )}
+          {usage.total_gb > 0 ? (
+            <div style={{ marginTop: 4 }}>
+              {t('settingsPage.storageVolume', {
+                percent: usage.used_percent.toFixed(0),
+                free: usage.free_gb.toFixed(0),
+                total: usage.total_gb.toFixed(0),
+              })}
+            </div>
+          ) : (
+            <div style={{ marginTop: 4 }}>{t('settingsPage.storageVolumeUnknown')}</div>
           )}
         </div>
       )}

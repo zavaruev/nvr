@@ -82,6 +82,24 @@ type Config struct {
 	MinioAccessKey      string
 	MinioSecretKey      string
 	MinioBucket         string
+	// S3StatsURL — адрес API самого хранилища (SeaweedFS master, порт 9333
+	// на машине-хранилище). По нему берётся свободное место: S3 API такого
+	// не отдаёт, а оператору нужно видеть, что место кончается, до того как
+	// запись встанет.
+	//
+	// Пусто — статистика места не показывается, остаются только состояние
+	// «доступно/недоступно» и размер архива. Это нормальное значение по
+	// умолчанию: не каждое внешнее хранилище разрешает опрос своего API.
+	S3StatsURL string
+	// PlateSourceStream — из какого потока камеры вырезается зона номеров:
+	// "main" или "sub". Должно совпадать с PLATE_SOURCE_STREAM публикатора
+	// кадров: по этому значению интерфейс выбирает кадр, на котором оператор
+	// рисует зону номеров, и расхождение сдвигает зону.
+	PlateSourceStream string
+	// S3VolumeMB — размер файла тома в хранилище. Нужен, чтобы перевести
+	// количество свободных томов в гигабайты; должен совпадать со значением
+	// на машине-хранилище.
+	S3VolumeMB int
 	// RecordBufferDir — каталог для сегментов записи, из которых собираются клипы
 	RecordBufferDir string
 	// AudioClipDir — каталог для звуковых фрагментов (события аудиодетекции)
@@ -242,17 +260,22 @@ func Load() (*Config, error) {
 		// docker-сети (localhost или имя контейнера). Если подставить его
 		// в ссылку для браузера, браузер будет стучаться в свой собственный
 		// localhost и соединение не установится.
-		Go2rtcPublicHost:    envStr("GO2RTC_PUBLIC_HOST", ""),
-		MinioEndpoint:       envStr("MINIO_ENDPOINT", ""),
-		MinioPublicEndpoint: envStr("MINIO_PUBLIC_ENDPOINT", ""),
-		MinioUseSSL:         envBool("MINIO_USE_SSL", false),
-		MinioAccessKey:      envStr("MINIO_ACCESS_KEY", "minioadmin"),
-		MinioSecretKey:      envStr("MINIO_SECRET_KEY", "minioadmin"),
-		MinioBucket:         envStr("MINIO_BUCKET", "nvr-recordings"),
-		RecordBufferDir:     envStr("RECORD_BUFFER_DIR", "/var/lib/nvr/buffer"),
-		AudioClipDir:        envStr("AUDIO_CLIP_DIR", "/var/lib/nvr/audio"),
-		HostAgentSocket:     envStr("HOST_AGENT_SOCKET", "/run/nvr-agent/agent.sock"),
-		SyslogListen:        envStr("SYSLOG_LISTEN", ":514"),
+		Go2rtcPublicHost: envStr("GO2RTC_PUBLIC_HOST", ""),
+		MinioEndpoint:    envStr("MINIO_ENDPOINT", ""), MinioPublicEndpoint: envStr("MINIO_PUBLIC_ENDPOINT", ""),
+		MinioUseSSL:       envBool("MINIO_USE_SSL", false),
+		MinioAccessKey:    envStr("MINIO_ACCESS_KEY", "minioadmin"),
+		MinioSecretKey:    envStr("MINIO_SECRET_KEY", "minioadmin"),
+		MinioBucket:       envStr("MINIO_BUCKET", "nvr-recordings"),
+		PlateSourceStream: envStr("PLATE_SOURCE_STREAM", "main"),
+		S3StatsURL:        envStr("S3_STATS_URL", ""),
+		// Значение по умолчанию 1024 совпадает с S3_VOLUME_MB в
+		// docker-compose.yml — иначе свободное место в интерфейсе
+		// разойдётся с реальным в разы.
+		S3VolumeMB:      envInt("S3_VOLUME_MB", 1024),
+		RecordBufferDir: envStr("RECORD_BUFFER_DIR", "/var/lib/nvr/buffer"),
+		AudioClipDir:    envStr("AUDIO_CLIP_DIR", "/var/lib/nvr/audio"),
+		HostAgentSocket: envStr("HOST_AGENT_SOCKET", "/run/nvr-agent/agent.sock"),
+		SyslogListen:    envStr("SYSLOG_LISTEN", ":514"),
 		// Пусто — значит адрес определяет сам сервис (первый не-loopback
 		// адрес хоста). Это разумное значение по умолчанию: в типовой
 		// установке камеры и сервер в одной сети, и подставлять что-то

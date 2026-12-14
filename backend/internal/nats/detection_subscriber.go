@@ -107,6 +107,9 @@ type DetectionSubscriber struct {
 	// tracks — последние рамки кадра по камерам. Из них рисуется наложение
 	// поверх видео: события пишутся эпизодами и для наложения не годятся.
 	tracks *live.TrackStore
+	// heatmap накапливает попадания объектов в клетки сетки. nil — тепловые
+	// карты выключены (например, в тестах).
+	heatmap *live.HeatmapCollector
 	// decisions — последние решения детектора: что прошло фильтры, что
 	// отклонено и почему. Без них «камера видит машину, а события нет»
 	// неотличимо от поломки.
@@ -130,7 +133,13 @@ type DetectionSubscriber struct {
 // Интерфейс, а не конкретный клиент: подписчик не должен зависеть от
 // модели и от порядка инициализации, а в тестах хватает заглушки.
 type CaptionSink interface {
-	Submit(eventID uuid.UUID, cameraID string, jpeg []byte)
+	// Submit ставит событие в очередь на описание.
+	//
+	// facts — проверенные признаки, которые модель описания сама
+	// разобрать не может: марка, цвет и год машины от движка атрибутов.
+	// Передаются в промпт, чтобы подпись называла ту же машину, что лежит
+	// в признаках события; пустой список означает обычную подпись.
+	Submit(eventID uuid.UUID, cameraID string, jpeg []byte, facts []string)
 }
 
 // Notifier отправляет уведомления о событиях во внешние каналы.
@@ -514,6 +523,15 @@ func (s *DetectionSubscriber) saveDecisions(msg *nats.Msg) {
 	s.decisions.Put(payload.CameraID, out)
 }
 
+// WithHeatmap подключает сбор тепловой карты.
+//
+// Отдельным методом, а не аргументом: сборщик нужен только работающему
+// серверу, а тесты подписчика обходятся без него.
+func (s *DetectionSubscriber) WithHeatmap(c *live.HeatmapCollector) *DetectionSubscriber {
+	s.heatmap = c
+	return s
+}
+
 func (s *DetectionSubscriber) saveTracks(msg *nats.Msg) {
 	var frame struct {
 		CameraID  string  `json:"camera_id"`
@@ -563,6 +581,14 @@ func (s *DetectionSubscriber) saveTracks(msg *nats.Msg) {
 		FrameH:   frame.FrameH,
 		Boxes:    boxes,
 	})
+	// Тепловая карта считается здесь же: другой точки, где есть все рамки
+	// кадра, нет, а события для неё не годятся — они прорежены фильтрами и
+	// показывают один объект одним событием.
+	if s.heatmap != nil {
+		if id, err := uuid.Parse(frame.CameraID); err == nil {
+			s.heatmap.Collect(id, boxes, frame.FrameW, frame.FrameH, timestamp)
+		}
+	}
 }
 
 // AudioEventMessage — событие от детектора звука.
@@ -799,10 +825,13 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 	}
 	triggersJSON, _ := json.Marshal(triggers)
 
+	// Тип события: вычисляем здесь, а не полагаемся на класс объекта —
+	// иначе фильтр «покажи пересечения линии» не находил бы их в журнале.
+	eventKind := domain.EventKindFor(ev.ObjectClass, meta)
 	_, err = s.db.Exec(ctx, `
-		INSERT INTO detection_events (id, camera_id, timestamp, object_class, confidence, bbox, track_id, snapshot_path, metadata, match_type, matched_id, matched_name, triggers)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-	`, eventID, cameraID, eventTime, ev.ObjectClass, ev.Confidence, bboxJSON, ev.TrackID,
+		INSERT INTO detection_events (id, camera_id, timestamp, object_class, event_kind, confidence, bbox, track_id, snapshot_path, metadata, match_type, matched_id, matched_name, triggers)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+	`, eventID, cameraID, eventTime, ev.ObjectClass, eventKind, ev.Confidence, bboxJSON, ev.TrackID,
 		nullIfEmpty(snapshotPath), metaJSON, string(match.Type),
 		nullIfZeroUUID(match.ID), nullIfEmpty(match.Name), triggersJSON)
 
@@ -820,7 +849,10 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 		saveFaceEmbedding(ctx, s.db, eventID, cameraID, eventTime, ev.RecognizeFace.Embedding)
 	}
 	if s.captioner != nil {
-		s.captioner.Submit(eventID, cameraID.String(), captionJPEG)
+		// Признаки машины идут в промпт зрячей модели: марку и год она
+		// по картинке часто не разбирает, а движок атрибутов их уже знает.
+		// Пустой список у событий без атрибутов — подпись будет обычной.
+		s.captioner.Submit(eventID, cameraID.String(), captionJPEG, domain.VehicleFacts(meta))
 	}
 
 	// Вектор события для поиска по смыслу. Ошибка здесь не должна терять
@@ -1199,7 +1231,7 @@ func (s *DetectionSubscriber) Close() {
 // значение пришло от движка атрибутики, а не посчитано по гистограмме.
 var attributeNames = []string{"color", "color_top", "color_bottom", "plate_text",
 	"vehicle_make", "vehicle_model", "vehicle_body", "vehicle_color",
-	"vehicle_orientation"}
+	"vehicle_orientation", "vehicle_kind"}
 
 // VehicleAttributePolicy отвечает, принимать ли атрибуты машины.
 //
@@ -1223,11 +1255,13 @@ type VehicleAttributeCameraPolicy interface {
 // VehicleAttributeAnalyzer считает атрибуты машины по снимку события.
 //
 // Реализация ходит в детектор по шине: модели живут там, у сервера своего
-// инференса нет. Возвращает метаданные с ключами `vehicle_*` — теми же,
-// что приходят с серверного пути чтения номеров, чтобы поиск в архиве
-// работал одинаково для обоих путей.
+// инференса нет. cameraID передаётся, чтобы детектор мог добрать соседние
+// кадры камеры, если по одному снимку марку прочитать не удалось.
+// Возвращает метаданные с ключами `vehicle_*` — теми же, что приходят с
+// серверного пути чтения номеров, чтобы поиск в архиве работал одинаково
+// для обоих путей.
 type VehicleAttributeAnalyzer interface {
-	VehicleAttributes(ctx context.Context, jpeg []byte) (map[string]any, error)
+	VehicleAttributes(ctx context.Context, cameraID uuid.UUID, jpeg []byte) (map[string]any, error)
 }
 
 // WithVehicleAttributes подключает правила приёма атрибутов машины.
@@ -1294,7 +1328,7 @@ func (s *DetectionSubscriber) enrichVehicleAttributes(ctx context.Context, camer
 
 	reqCtx, cancel := context.WithTimeout(ctx, vehicleAnalyzeTimeout)
 	defer cancel()
-	attrs, err := s.vehicleAnalyzer.VehicleAttributes(reqCtx, jpeg)
+	attrs, err := s.vehicleAnalyzer.VehicleAttributes(reqCtx, cameraID, jpeg)
 	if err != nil {
 		log.Debug().Err(err).Str("camera_id", ev.CameraID[:8]).
 			Msg("атрибуты машины: детектор не ответил, событие сохраняется без них")
@@ -1327,6 +1361,13 @@ var vehicleAttributeGroups = [][]string{
 	{"vehicle_orientation", "vehicle_orientation_confidence"},
 	{"vehicle_direction", "vehicle_direction_confidence"},
 	{"vehicle_year_from", "vehicle_year_to", "vehicle_year_confidence"},
+	// Тип кузова приходит не от движка атрибутики, а от IR-детектора
+	// номеров (ai-detector/plate_detector_ov.py) — тем же проходом,
+	// что и рамка номера. Без своей группы фильтр вырезал бы его из
+	// метаданных события о номере. Оценка — уверенность найденной
+	// рамки машины: без неё приём не отличит уверенный тип от находки
+	// наугад.
+	{"vehicle_kind", "vehicle_kind_confidence"},
 }
 
 // filterVehicleAttributes применяет настройку приёма к метаданным события.

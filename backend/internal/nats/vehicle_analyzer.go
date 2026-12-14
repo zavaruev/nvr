@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 )
 
@@ -40,16 +41,22 @@ type vehicleAttrsResponse struct {
 
 // VehicleAttributes отправляет снимок в детектор и возвращает атрибуты.
 //
+// cameraID нужен детектору, чтобы добрать соседние кадры этой же камеры,
+// когда марку по снимку события прочитать не удалось: машина на соседнем
+// кадре бывает ближе и ровнее. Без идентификатора детектор обойдётся
+// одним снимком — это прежнее поведение.
+//
 // Пустая карта без ошибки означает «считать нечего»: машины в кадре нет,
 // движок mm2 выключен или кадр слишком мелкий. Это не сбой, и событие
 // сохраняется как обычно.
-func (a *NATSVehicleAnalyzer) VehicleAttributes(ctx context.Context, jpeg []byte) (map[string]any, error) {
+func (a *NATSVehicleAnalyzer) VehicleAttributes(ctx context.Context, cameraID uuid.UUID, jpeg []byte) (map[string]any, error) {
 	if a == nil || a.nc == nil {
 		return nil, fmt.Errorf("шина недоступна")
 	}
 
 	payload, err := json.Marshal(map[string]string{
-		"image": base64.StdEncoding.EncodeToString(jpeg),
+		"camera_id": cameraID.String(),
+		"image":     base64.StdEncoding.EncodeToString(jpeg),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("не удалось собрать запрос: %w", err)

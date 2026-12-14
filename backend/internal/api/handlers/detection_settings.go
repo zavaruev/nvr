@@ -336,6 +336,20 @@ func validateDetectionSettings(req *domain.UpdateDetectionSettingsRequest) error
 	if req.StaticSeconds != nil && (*req.StaticSeconds < 0 || *req.StaticSeconds > 3600) {
 		return errStr("static_seconds must be between 0 and 3600")
 	}
+	// Забытые предметы: 0 выключает режим, верхняя граница — час. Меньше
+	// 10 секунд смысла не имеет: человек успевает отойти, но не «забыть»
+	// предмет, и порог давал бы поток ложных срабатываний.
+	if req.AbandonedSeconds != nil &&
+		(*req.AbandonedSeconds < 0 || *req.AbandonedSeconds > 3600) {
+		return errStr("abandoned_seconds must be between 0 and 3600")
+	}
+	if req.AbandonedClasses != nil {
+		for _, c := range *req.AbandonedClasses {
+			if strings.TrimSpace(c) == "" {
+				return errStr("abandoned_classes contains an empty class")
+			}
+		}
+	}
 	if req.FaceMinConfidence != nil &&
 		(*req.FaceMinConfidence < 0 || *req.FaceMinConfidence > 1) {
 		return errStr("face_min_confidence must be between 0 and 1")
