@@ -1002,6 +1002,73 @@ class FramePublisher:
         # кадрами нет накопления задержки, которое было бы, если поток
         # выдавал больше кадров, чем мы читаем.
         fps = self._detect_fps(cam)
+
+        # Кадры низкой частоты берём готовым JPEG с самой камеры, а не
+        # непрерывным декодированием.
+        #
+        # Постоянный ffmpeg декодирует ВЕСЬ входной поток (25 кадров/с
+        # основного потока 1920×1080), хотя детекции нужен один кадр в
+        # секунду: на стенде с семью камерами это было ~160% ядра на
+        # публикатор (замер docker stats, декабрь 2026). Камера отдаёт
+        # снимок /image.jpg за 0,1-0,3 с в полном разрешении (см.
+        # http_snapshot), и тот же кадр для детекции не хуже
+        # декодированного. Снимок события при этом по-прежнему берётся
+        # отдельно из основного потока — см. _snapshot_loop.
+        #
+        # Условие по частоте: HTTP-запрос занимает заметную долю
+        # периода, поэтому быстрее ~1,5 кадров/с надёжнее остаётся
+        # постоянный ffmpeg (PTZ-камеры с их 4 кадрами/с сюда не
+        # попадают). Три неудачи подряд прекращают попытки: у части
+        # прошивок адреса снимка нет вовсе, и камера уходит на
+        # прежний RTSP-путь ниже. Отключается FRAME_HTTP_SNAPSHOT=0.
+        if (os.getenv("FRAME_HTTP_SNAPSHOT", "1").strip().lower()
+                in ("1", "true", "yes", "on")
+                and fps <= 1.5 and cam.get("ip")):
+            period = 1.0 / fps if fps > 0 else 1.0
+            logger.info(f"[{cam_id[:8]}] {cam['name']}: кадры детекции — "
+                        f"http-снимок с камеры ({fps:.1f} кадров/с)")
+            http_fails = 0
+            while True:
+                started = time.monotonic()
+                jpeg = await asyncio.get_running_loop().run_in_executor(
+                    self.read_pool, http_snapshot, cam, 2.0)
+                if jpeg is not None:
+                    if http_fails:
+                        logger.info(
+                            f"[{cam_id[:8]}] {cam['name']}: http-снимок "
+                            f"восстановлен")
+                    http_fails = 0
+                    self.failures[cam_id] = 0
+                    payload = cam_id.encode().ljust(36) + jpeg
+                    try:
+                        await self.nc.publish(
+                            f"cameras.{cam_id}.frame", payload)
+                    except Exception as e:
+                        logger.warning(
+                            f"[{cam_id[:8]}] публикация не удалась: {e}")
+                    else:
+                        self.published[cam_id] = (
+                            self.published.get(cam_id, 0) + 1)
+                    # Период держим от начала запроса, а не от конца:
+                    # иначе медленная камера уезжала бы всё реже
+                    # номинальной частоты.
+                    await asyncio.sleep(max(
+                        0.0, period - (time.monotonic() - started)))
+                    continue
+
+                http_fails += 1
+                self.failures[cam_id] = self.failures.get(cam_id, 0) + 1
+                if http_fails == 1:
+                    logger.warning(
+                        f"[{cam_id[:8]}] {cam['name']}: http-снимок не "
+                        f"получен, повторяю")
+                if http_fails >= 3:
+                    logger.warning(
+                        f"[{cam_id[:8]}] {cam['name']}: http-снимок "
+                        f"недоступен — детекция переведена на RTSP-поток")
+                    break
+                await asyncio.sleep(period)
+
         stream = FFmpegStream(url, self.width, None, fps=fps,
                               timeout=self.ffmpeg_timeout)
         stream.start()
