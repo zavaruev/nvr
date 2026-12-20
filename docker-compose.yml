@@ -352,6 +352,7 @@ services:
       # qwen2.5vl:7b — описания заметно точнее (см. docs/ARCHIVE-SEARCH.md
       # и замер tools/caption_compare.py).
       CAPTION_MODEL: "${AI_CAPTION_MODEL:-qwen2.5vl:3b}"
+      CAPTION_MAX_TOKENS: "${AI_CAPTION_MAX_TOKENS:-120}"
       # Медиасервер go2rtc. API — регистрация и проверка потоков, RTSP —
       # откуда берётся звук камер для перекодирования.
       GO2RTC_API: "http://localhost:1984"

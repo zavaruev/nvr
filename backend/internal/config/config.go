@@ -54,6 +54,11 @@ type Config struct {
 	// Требует видеокарты и отдельной загрузки модели.
 	CaptionEnabled bool
 	CaptionModel   string
+	// CaptionMaxTokens — предел токенов ответа при описании кадра.
+	// Reasoning-моделям облачных провайдеров на подпись нужно намного
+	// больше прежних 120: бюджет уходит на внутреннее рассуждение до
+	// текста подписи (подробнее — llm.Config.CaptionMaxTokens).
+	CaptionMaxTokens int
 	// Go2rtcAPI — адрес API медиасервера go2rtc (регистрация потоков,
 	// список, статус). Со схемой: запросы идут через net/http.
 	Go2rtcAPI string
@@ -245,8 +250,9 @@ func Load() (*Config, error) {
 		LLMTimeoutSec: envInt("LLM_TIMEOUT_SEC", 25),
 		// Подписи к событиям. По умолчанию выключены: без видеокарты
 		// одна подпись занимает секунды и отнимает её у детекции.
-		CaptionEnabled: envBool("CAPTION_ENABLED", false),
-		CaptionModel:   envStr("CAPTION_MODEL", "qwen2.5vl:3b"),
+		CaptionEnabled:   envBool("CAPTION_ENABLED", false),
+		CaptionModel:     envStr("CAPTION_MODEL", "qwen2.5vl:3b"),
+		CaptionMaxTokens: envInt("CAPTION_MAX_TOKENS", 120),
 		// Медиасервер: go2rtc вместо go2rtc (см. plans/go2rtc-migration.md).
 		//
 		// API и RTSP — два разных порта: по API бэкенд регистрирует потоки,

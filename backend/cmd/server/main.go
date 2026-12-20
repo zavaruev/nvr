@@ -910,10 +910,11 @@ func main() {
 	// зависит от железа, а контракт один. Пустой адрес — модель не
 	// настроена, поиск разбирает запрос словарём.
 	llmClient := llm.New(llm.Config{
-		BaseURL: cfg.LLMBaseURL,
-		Model:   cfg.LLMModel,
-		APIKey:  cfg.LLMAPIKey,
-		Timeout: time.Duration(cfg.LLMTimeoutSec) * time.Second,
+		BaseURL:          cfg.LLMBaseURL,
+		Model:            cfg.LLMModel,
+		APIKey:           cfg.LLMAPIKey,
+		Timeout:          time.Duration(cfg.LLMTimeoutSec) * time.Second,
+		CaptionMaxTokens: cfg.CaptionMaxTokens,
 	})
 	if llmClient != nil {
 		log.Info().Str("model", cfg.LLMModel).Msg("разбор запросов к архиву: языковая модель") // Загружаем веса заранее, в фоне: иначе первый поиск оператора
@@ -1273,31 +1274,31 @@ func main() {
 		WGManager:        wgManager,
 		DB:               db,
 		// nil допустим: тогда поиск по описанию отвечает «модель недоступна».
-		Embedder:          embedder,
-		FaceEmbedder:      faceEmbedder,
-		FaceAnalyzer:      faceAnalyzer,
-		RecognitionSvc:    recognitionSvc,
-		VoiceEmbedder:     voiceEmbedder,
-		VoiceSvc:          voiceSvc,
-		TelegramSpeaker:   tgSpeaker,
-		TelegramBot:       tgBot,
-		LLM:               llmClient,
-		SavedSearchSvc:    savedSearchSvc,
-		WatchSvc:          watchSvc,
-		Go2rtcAPI:         cfg.Go2rtcAPI,
-		Go2rtcPublicHost:  cfg.Go2rtcPublicHost,
-		NatsURL:           cfg.NatsURL,
-		Scanner:           scanner,
-		VideoRepo:         videoRepo,
-		StorageSvc:        storageSvc,
+		Embedder:         embedder,
+		FaceEmbedder:     faceEmbedder,
+		FaceAnalyzer:     faceAnalyzer,
+		RecognitionSvc:   recognitionSvc,
+		VoiceEmbedder:    voiceEmbedder,
+		VoiceSvc:         voiceSvc,
+		TelegramSpeaker:  tgSpeaker,
+		TelegramBot:      tgBot,
+		LLM:              llmClient,
+		SavedSearchSvc:   savedSearchSvc,
+		WatchSvc:         watchSvc,
+		Go2rtcAPI:        cfg.Go2rtcAPI,
+		Go2rtcPublicHost: cfg.Go2rtcPublicHost,
+		NatsURL:          cfg.NatsURL,
+		Scanner:          scanner,
+		VideoRepo:        videoRepo,
+		StorageSvc:       storageSvc,
 		// Поток, из которого вырезается зона номеров: интерфейс рисует зону
 		// по тому же кадру, иначе она сдвигается.
 		PlateSourceStream: cfg.PlateSourceStream,
 		// Адрес хранилища берём из настройки NVR, а не из публичного:
 		// оператору нужен тот адрес, по которому пишет сервер.
-		S3Endpoint: cfg.MinioEndpoint,
-		S3StatsURL: cfg.S3StatsURL,
-		S3VolumeMB: cfg.S3VolumeMB,
+		S3Endpoint:        cfg.MinioEndpoint,
+		S3StatsURL:        cfg.S3StatsURL,
+		S3VolumeMB:        cfg.S3VolumeMB,
 		RetentionSvc:      retentionSvc,
 		AudioSvc:          audioSvc,
 		SpeakSvc:          speakSvc,
