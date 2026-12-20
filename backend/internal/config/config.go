@@ -157,8 +157,14 @@ type Config struct {
 	//
 	// Не путать с адресом для браузера (MediamtxPublicHost): здесь нужен
 	// адрес, по которому сервер виден со стороны контроллеров и камер.
-	PublicURL string
-	// AsteriskConfigDir — каталог конфигурации Asterisk. Туда сервер
+	PublicURL string // FirmwareBaseURL — адрес сервера, по которому камеры скачивают
+	// загруженные нами образы прошивок (sysupgrade --url).
+	//
+	// Нужен отдельно от PublicURL: PUBLIC_URL может быть внешним адресом
+	// или не задан вовсе (тогда его определяют по адресу запроса), а
+	// камера живёт в своей локальной сети и видит сервер по её адресу.
+	// Пусто — берётся PUBLIC_URL, а если и он пуст — адрес запроса.
+	FirmwareBaseURL string // AsteriskConfigDir — каталог конфигурации Asterisk. Туда сервер
 	// записывает файлы абонентов и правил вызова, собранные из базы.
 	//
 	// Пусто — значит SIP-домофония не настроена: сервер не трогает
@@ -301,6 +307,9 @@ func Load() (*Config, error) {
 		UpdateBranch:  envStr("UPDATE_BRANCH", "main"),
 		// Пусто — значит адрес определяет сам сервис по адресу запроса.
 		PublicURL: envStr("PUBLIC_URL", ""),
+		// Адрес, по которому камеры скачивают наши образы прошивок.
+		// Пусто — пробуем PUBLIC_URL, затем адрес запроса.
+		FirmwareBaseURL: envStr("FIRMWARE_BASE_URL", ""),
 		// По умолчанию пусто: конфигурацию Asterisk правим только если
 		// её каталог смонтирован явно (см. docker-compose.yml).
 		AsteriskConfigDir: envStr("ASTERISK_CONFIG_DIR", ""),

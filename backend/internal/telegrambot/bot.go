@@ -57,11 +57,17 @@ type Store interface {
 	// имя из справочника, признаки машины. Нужен помощнику: на вопрос
 	// «найди шкода октавия» сводка состояния ответить не может — в ней
 	// только сегодняшние счётчики.
-	SearchEvents(ctx context.Context, query string, since time.Time, limit int) ([]Event, error)
+	//
+	// until — верхняя граница окна (нулевое время — «до сейчас»): она нужна
+	// вопросам про прошлое («что было вчера вечером») — без неё поиск
+	// вернул бы самые свежие события недели вместо вчерашних.
+	// Пустой query допустим: тогда ищутся все события окна (см. «что было
+	// вчера ночью» — предмета вопроса нет, но время задано).
+	SearchEvents(ctx context.Context, query string, since, until time.Time, limit int) ([]Event, error)
 	// SearchEventsIn — то же в пределах одной камеры. cameraID == uuid.Nil
 	// означает «по всей системе»: карточка камеры спрашивает про себя, и
 	// камеру не нужно называть словами.
-	SearchEventsIn(ctx context.Context, query string, since time.Time, limit int, cameraID uuid.UUID) ([]Event, error)
+	SearchEventsIn(ctx context.Context, query string, since, until time.Time, limit int, cameraID uuid.UUID) ([]Event, error)
 	// LatestClip и LatestSnapshot — для просьб «пришли видео с камеры».
 	// nil без ошибки означает «за период ничего не было».
 	LatestClip(ctx context.Context, cameraID uuid.UUID, since time.Time) (*clipRef, error)

@@ -419,6 +419,85 @@ const SHOTS = [
       await page.waitForTimeout(4500)
     },
   },
+  {
+    file: '40-scenarios.png',
+    title: 'Сценарии: условия (номер, цвет, время) → действие Home Assistant',
+    viewport: { width: 1440, height: 900 },
+    prepare: async (page) => {
+      await page.goto(`${BASE}/scenarios`, { waitUntil: 'domcontentloaded' })
+      // Ждём именно появления кнопки: список правил, камеры, контроллеры и
+      // сущности Home Assistant приходят четырьмя запросами, и на
+      // медленном сервере страница показывает спиннер не одну секунду.
+      await page.locator('button:has-text("Добавить сценарий")').first()
+        .waitFor({ timeout: 25000 })
+      await page.waitForTimeout(2500)
+      // Пустая форма не объясняет, что в ней выбирают: показываем
+      // заполненный сценарий «белая машина 217 → реле ворот».
+      await page.locator('button:has-text("Добавить сценарий")').first().click()
+      await page.waitForTimeout(600)
+      await page.locator('input[placeholder^="Название"]').first().fill('Белая машина *217 днём → ворота')
+      await page.locator('button:has-text("Номер")').first().click()
+      await page.locator('input[placeholder="А123ВС77, А123*, *147"]').first().fill('*217')
+      await page.locator('button:has-text("белый")').first().click()
+      // Действие Home Assistant: включаем и выбираем реле из списка.
+      // Если связь с HA не настроена (список пуст), снимок всё равно
+      // останется годным — просто без выбранного устройства.
+      await page.locator('label:has-text("Устройство Home Assistant") input').first().check()
+      await page.waitForTimeout(500)
+      const sel = page.locator('select:has(option[value="switch.door_open_4"])')
+      if (await sel.count()) {
+        await sel.first().selectOption('switch.door_open_4')
+      }
+      await page.waitForTimeout(500)
+      // Прокручиваем к началу формы: список сценариев остаётся выше, а в
+      // кадр попадает вся форма целиком (она помещается в 900 px).
+      await page.evaluate(() => {
+        const el = document.querySelector('input[placeholder^="Название"]')
+        if (el) el.scrollIntoView({ block: 'start' })
+        window.scrollBy(0, -70)
+      })
+      await page.waitForTimeout(500)
+    },
+  },
+  {
+    file: '42-scenario-action.png',
+    title: 'Сценарий: что сделать — дверь СКУД, Home Assistant, HTTP, уведомление',
+    viewport: { width: 1440, height: 900 },
+    prepare: async (page) => {
+      await page.goto(`${BASE}/scenarios`, { waitUntil: 'domcontentloaded' })
+      await page.locator('button:has-text("Добавить сценарий")').first()
+        .waitFor({ timeout: 25000 })
+      await page.waitForTimeout(2000)
+      await page.locator('button:has-text("Добавить сценарий")').first().click()
+      await page.waitForTimeout(600)
+      await page.locator('input[placeholder^="Название"]').first().fill('Белая машина *217 днём → ворота')
+      await page.locator('label:has-text("Устройство Home Assistant") input').first().check()
+      await page.waitForTimeout(500)
+      const sel = page.locator('select:has(option[value="switch.door_open_4"])')
+      if (await sel.count()) {
+        await sel.first().selectOption('switch.door_open_4')
+      }
+      await page.waitForTimeout(500)
+      // Прокручиваем к блоку «Что сделать»: видно все действия и выбранное
+      // реле ворот в Home Assistant.
+      await page.evaluate(() => {
+        const el = [...document.querySelectorAll('h4')]
+          .find((e) => e.textContent.includes('Что сделать'))
+        if (el) el.scrollIntoView({ block: 'start' })
+        window.scrollBy(0, -40)
+      })
+      await page.waitForTimeout(500)
+    },
+  },
+  {
+    file: '41-home-assistant.png',
+    title: 'Связь с Home Assistant: адрес и токен',
+    prepare: async (page) => {
+      await page.goto(`${BASE}/scenarios`, { waitUntil: 'domcontentloaded' })
+      await page.locator('text=Home Assistant').first().waitFor({ timeout: 25000 })
+      await page.waitForTimeout(1500)
+    },
+  },
 ]
 
 /**

@@ -467,6 +467,11 @@ export default function RecordingsPage() {
   // Плеер: запись, цвет дорожки и — при переходе из уведомления — секунда,
   // с которой начать просмотр.
   const [playing, setPlaying] = useState<{ item: TimelineItem; color: string; startAt?: number } | null>(null)
+  // Счётчик перезагрузки дня: после удаления записи или смены защиты шкалу
+  // надо перечитать — иначе удалённый клип остался бы нарисованным.
+  const [reloadToken, setReloadToken] = useState(0)
+  // Над записью идёт запрос (защита или удаление): кнопки в плеере неактивны.
+  const [clipBusy, setClipBusy] = useState(false)
 
   const timelineRef = useRef<HTMLDivElement>(null)
   // Блок плеера: при переходе из уведомления его надо показать оператору,
@@ -710,7 +715,7 @@ export default function RecordingsPage() {
     // Имена камер читаются из замыкания: список нужен только для подписи,
     // и его обновление не должно перезапускать загрузку записей.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedDate, camerasKey, timeFrom, timeTo, searchQuery, toast, detectionFilter])
+  }, [selectedDate, camerasKey, timeFrom, timeTo, searchQuery, toast, detectionFilter, reloadToken])
 
   /**
    * Открытие записи в момент события из уведомления.
@@ -1174,6 +1179,48 @@ export default function RecordingsPage() {
     }
     setPlaying(null)
   }, [])
+
+  /**
+   * Защита записи от удаления. Сервер ставит флаг, и очистка по сроку её
+   * больше не трогает; шкалу перечитываем, чтобы состояние клипа на ней
+   * совпадало с базой.
+   */
+  const toggleProtectClip = async (item: TimelineItem) => {
+    setClipBusy(true)
+    try {
+      await recordingsAPI.setProtected(item.id, !item.protected)
+      toast.success(item.protected
+        ? t('recordingsPage.unprotected')
+        : t('recordingsPage.protected'))
+      // Плеер держит свою копию элемента: без обновления замок на кнопке
+      // оставался бы старым до закрытия плеера.
+      setPlaying((prev) => (prev && prev.item.id === item.id
+        ? { ...prev, item: { ...prev.item, protected: !item.protected } }
+        : prev))
+      setReloadToken((n) => n + 1)
+    } catch {
+      toast.error(t('recordingsPage.protectFailed'))
+    } finally {
+      setClipBusy(false)
+    }
+  }
+
+  /** Удаление записи. Спрашиваем подтверждение: файл стирается без возврата. */
+  const deleteClip = async (item: TimelineItem) => {
+    if (!confirm(t('recordingsPage.confirmDelete'))) return
+    setClipBusy(true)
+    try {
+      await recordingsAPI.delete(item.id)
+      toast.success(t('recordingsPage.deleted'))
+      setPlaying(null)
+      setReloadToken((n) => n + 1)
+    } catch {
+      // Чаще всего 409: запись успели защитить в другой вкладке.
+      toast.error(t('recordingsPage.deleteFailed'))
+    } finally {
+      setClipBusy(false)
+    }
+  }
 
   /** Экспорт одного клипа. */
   const exportClip = useCallback((item: TimelineItem) => {
@@ -2117,6 +2164,10 @@ export default function RecordingsPage() {
                 onNext={adjacentClip(1)}
                 onDownload={() => exportClip(playing.item)}
                 onSaveClip={saveClipFragment}
+                onToggleProtect={() => void toggleProtectClip(playing.item)}
+                onDelete={() => void deleteClip(playing.item)}
+                protected={Boolean(playing.item.protected)}
+                busy={clipBusy}
               />
             </div>
           )}

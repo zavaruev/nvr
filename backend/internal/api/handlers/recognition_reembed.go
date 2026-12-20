@@ -88,7 +88,7 @@ func (h *RecognitionHandler) ReembedFaces(w http.ResponseWriter, r *http.Request
 		return
 	}
 	for _, face := range known {
-		embedding, embedErr := h.embedSnapshot(r.Context(), face.PhotoPath)
+		embedding, crop, embedErr := h.embedSnapshot(r.Context(), face.PhotoPath)
 		if embedErr != nil || len(embedding) == 0 {
 			resp.Failed++
 			continue
@@ -96,6 +96,15 @@ func (h *RecognitionHandler) ReembedFaces(w http.ResponseWriter, r *http.Request
 		if saveErr := h.repo.SaveKnownFaceEmbedding(r.Context(), face.ID, embedding, model); saveErr != nil {
 			resp.Failed++
 			continue
+		}
+		// Заодно чиним эталонный снимок: если в справочнике лежал кадр
+		// целиком (так его сохранял старый код), заменяем вырезанным
+		// лицом. Иначе пересчёт векторов оставлял бы в справочнике
+		// общий план камеры, где лица почти не видно.
+		if len(crop) > 0 {
+			if photoErr := h.saveReferencePhotoBytes(r.Context(), "faces", face.ID, crop); photoErr != nil {
+				log.Warn().Err(photoErr).Msg("пересчёт лиц: не удалось заменить эталон вырезанным лицом")
+			}
 		}
 		resp.Processed++
 	}
@@ -116,7 +125,7 @@ func (h *RecognitionHandler) ReembedFaces(w http.ResponseWriter, r *http.Request
 			return
 		}
 		for _, event := range events {
-			embedding, embedErr := h.embedSnapshot(r.Context(), event.SnapshotPath)
+			embedding, _, embedErr := h.embedSnapshot(r.Context(), event.SnapshotPath)
 			if embedErr != nil || len(embedding) == 0 {
 				// Помечаем, чтобы этот снимок не возвращался в очередь
 				// бесконечно: лицо на нём не находится, и повтор ничего не
@@ -178,10 +187,10 @@ func (h *RecognitionHandler) FacesReembedStatus(w http.ResponseWriter, r *http.R
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"model":        model,
-		"events":       events,
-		"known_faces":  known,
-		"failed":       failed,
-		"total":        events + known,
+		"model":       model,
+		"events":      events,
+		"known_faces": known,
+		"failed":      failed,
+		"total":       events + known,
 	})
 }

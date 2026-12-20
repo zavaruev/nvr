@@ -88,6 +88,11 @@ var routeRules = []Rule{
 	{Prefix: "/api/v1/cameras", Perm: domain.PermCamerasManage},
 	{Prefix: "/api/v1/scanner", Perm: domain.PermCamerasManage},
 	{Prefix: "/api/v1/majestic", Perm: domain.PermCamerasManage},
+	// Прошивки камер: список образов смотреть может тот, кому доступны
+	// камеры, а загружать образы и обновлять их — тот, кому доверено ими
+	// управлять.
+	{Prefix: "/api/v1/firmware/cameras", Method: http.MethodGet, Perm: domain.PermCamerasView},
+	{Prefix: "/api/v1/firmware/cameras", Perm: domain.PermCamerasManage},
 
 	// СКУД: просмотр и управление разведены.
 	{Prefix: "/api/v1/acs", Method: http.MethodGet, Perm: domain.PermACSView},
@@ -126,6 +131,10 @@ var routeRules = []Rule{
 	// Обслуживание.
 	{Prefix: "/api/v1/logs", Perm: domain.PermLogsView},
 	{Prefix: "/api/v1/settings", Perm: domain.PermSettingsManage},
+	// Список сущностей Home Assistant для выбора в сценарии: его читает
+	// форма сценария, поэтому право — просмотр охраны, а не настройки
+	// сервера (адрес и токен HA остаются под /api/v1/settings).
+	{Prefix: "/api/v1/home-assistant", Method: http.MethodGet, Perm: domain.PermSecurityView},
 	// Перенос настроек на другой сервер: импорт переписывает конфигурацию
 	// целиком — камеры, СКУД, домофонию и учётные записи сразу, — поэтому
 	// право то же, что и на настройки сервера.

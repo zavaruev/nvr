@@ -56,7 +56,7 @@ func (h *RecordingHandler) ByEvent(w http.ResponseWriter, r *http.Request) {
 		        COALESCE(r.metadata,'{}') AS metadata,
 		        COALESCE(r.trigger_type,'') AS trigger_type,
 		        COALESCE(r.trigger_detail,'') AS trigger_detail,
-		        COALESCE(r.triggers, '[]') AS triggers
+		        COALESCE(r.triggers, '[]') AS triggers, r.protected
 		   FROM recordings r
 		   LEFT JOIN cameras c ON c.id = r.camera_id
 		  WHERE r.camera_id = $1
@@ -68,7 +68,7 @@ func (h *RecordingHandler) ByEvent(w http.ResponseWriter, r *http.Request) {
 			&rec.ID, &rec.CameraID, &rec.CameraName, &rec.StartTime, &rec.EndTime,
 			&rec.Duration, &rec.FilePath, &rec.FileSize,
 			&rec.Resolution, &rec.Codec, &rec.EventTriggered, &rec.Metadata,
-			&rec.TriggerType, &rec.TriggerDetail, &triggersJSON,
+			&rec.TriggerType, &rec.TriggerDetail, &triggersJSON, &rec.Protected,
 		)
 	if err != nil {
 		// Событие есть, а записи за это время нет: не велось или клип уже

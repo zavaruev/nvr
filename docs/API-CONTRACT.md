@@ -495,6 +495,81 @@ GET    /api/v1/security/schedules      PUT /api/v1/security/schedules/{id}
 `PUT` с `id = "new"` создаёт запись. Изменения — с правом
 `security.manage`, чтение — `security.view`.
 
+#### Правило: условие по номеру и действия
+
+Правило — пара «условие → действия». Помимо классов и справочника, условие
+бывает по распознанному номеру:
+
+```json
+{
+  "name": "Белая машина *217 днём → открыть ворота",
+  "source": "detection",
+  "object_classes": ["plate"],
+  "plate_patterns": ["А123ВС77", "А123*", "*147"],
+  "colors": ["white"],
+  "camera_ids": ["<uuid камеры>"],
+  "weekdays": [1, 2, 3, 4, 5],
+  "time_from": "08:00",
+  "time_to": "20:00",
+  "plate_cooldown_sec": 60,
+  "any_mode": true,
+  "actions": {
+    "open_door": {"controller_id": "<uuid>", "door_id": "1"},
+    "http": {
+      "url": "http://homeassistant.local:8123/api/services/switch/turn_on",
+      "method": "POST",
+      "headers": {"Authorization": "Bearer <токен>"},
+      "body": "{\"entity_id\":\"switch.gate\",\"plate\":\"{plate}\"}"
+    }
+  },
+  "cooldown_sec": 0,
+  "active": true
+}
+```
+
+- `plate_patterns` — номера или шаблоны со `*` (`*` — любое число символов);
+  при сохранении приводятся к одному виду (верхний регистр, кириллица →
+  латиница). Пусто — условие по номеру не задано. Событие без текста номера
+  условие не выполняет.
+- `plate_cooldown_sec` — пауза по номеру: один проезд даёт несколько
+  чтений, и действие выполняется один раз за паузу.
+- `colors` — цвет объекта из детекции (`white`, `black`, `grey`, `silver`, …);
+  сверяется и с `metadata.color`, и с `metadata.vehicle_color`. Пусто — любой.
+- `camera_ids` — камеры сценария; пусто — с любой.
+- `weekdays` (0 = воскресенье … 6 = суббота) и `time_from`/`time_to`
+  («HH:MM», местное время сервера) — окно действия сценария. Пусто — всегда;
+  окно через полночь (22:00 → 06:00) — штатный случай. Задавать окно надо
+  целиком (оба поля).
+- `any_mode` — выполнять правило в любом режиме охраны, включая «снято с
+  охраны» (сценарий по номеру — не реакция на тревогу).
+- `open_door` — открыть дверь СКУД (`POST /api/v1/acs/doors/{controllerID}/open`
+  тем же путём, с записью в журнал СКУД).
+- `http` — исходящий запрос; подстановки в URL, заголовках и теле:
+  `{plate}`, `{camera}`, `{name}`, `{detail}`, `{time}`, `{time_iso}`.
+  В адресе значения кодируются (кириллица в имени камеры не даёт 400).
+  Таймаут 5 с (настраивается до 60 с), ошибка пишется в журнал.
+- `home_assistant` — действие в Home Assistant для сущности:
+  `{"entity_id": "switch.door_open_4", "action": "turn_on"}`. Адрес и
+  токен HA задаются один раз (см. ниже), действие переводится в службу по
+  домену: реле/свет — `turn_on`/`turn_off`/`toggle`, ворота (`cover`) —
+  `open`/`close`/`stop`, `button` — `press`, `script`/`scene` — `run`.
+
+### Связь с Home Assistant
+
+```http
+GET   /api/v1/settings/home-assistant          # адрес и признак «токен задан»
+PATCH /api/v1/settings/home-assistant          {"url": "...", "token": "..."}
+POST  /api/v1/settings/home-assistant/test     # проверка связи (401, число сущностей)
+GET   /api/v1/home-assistant/entities          # сущности для выбора в сценарии
+```
+
+Токен — долгосрочный токен доступа Home Assistant (Профиль → Безопасность →
+Долгосрочные токены доступа). Наружу он не отдаётся: ответ содержит только
+`has_token` и `configured`. Пустой `token` при `PATCH` означает «не менять»
+— форма сохранения без правки поля не стирает токен. Список сущностей
+отдаёт реле, свет, ворота, кнопки, скрипты и сценарии: их и видно в
+выпадающем списке действия «Home Assistant» в сценарии.
+
 ### Внешние сигналы
 
 ```http

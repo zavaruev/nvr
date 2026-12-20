@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nvr/backend/internal/domain"
+	"github.com/rs/zerolog/log"
 )
 
 // Event — нормализованное событие камеры.
@@ -92,6 +93,47 @@ func eventTime(t time.Time) float64 {
 		t = time.Now()
 	}
 	return float64(t.UnixNano()) / 1e9
+}
+
+// Допустимое расхождение часов камеры с нашими.
+//
+// В прошлое — неделя: столько событие может пролежать на камере, пока
+// связь с ней не восстановится. В будущее — час: небольшая поправка часов
+// допустима, но дальше событие уже встаёт в журнале впереди настоящих.
+const (
+	cameraClockBackSkew   = 7 * 24 * time.Hour
+	cameraClockFutureSkew = time.Hour
+)
+
+// cameraClockMin — нижняя граница разумной даты: камера без NTP после
+// сброса часов показывает 1970 год, и событие уезжает в самое начало
+// журнала, где его тоже никто не ищет.
+var cameraClockMin = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// cameraTimeOrNow возвращает время события по часам камеры, если этому
+// времени можно верить, и подменяет его моментом приёма, если нельзя.
+//
+// Камеры сообщают время своих событий сами (ONVIF UtcTime, Hikvision
+// dateTime, OpenIPC agreedReads[].t), но часы у них без NTP сбиты, а
+// прошивка может прислать и вовсе мусор: 16.12.2026 пришло чтение номера с
+// датой 27.03.2223 — и событие оказалось в конце шкалы архива, найти его
+// оператор уже не мог. Поэтому неправдоподобное время заменяем нашим:
+// неточная дата лучше, чем дата, которой не бывает.
+//
+// now передаётся аргументом, чтобы правило проверялось тестом без
+// привязки к текущему времени.
+func cameraTimeOrNow(cameraTime, now time.Time) time.Time {
+	if cameraTime.IsZero() {
+		return now
+	}
+	if cameraTime.Before(cameraClockMin) ||
+		cameraTime.Before(now.Add(-cameraClockBackSkew)) ||
+		cameraTime.After(now.Add(cameraClockFutureSkew)) {
+		log.Warn().Time("camera_time", cameraTime).Time("now", now).
+			Msg("камерные события: время из камеры неправдоподобно, ставим момент приёма")
+		return now
+	}
+	return cameraTime
 }
 
 // settingsFor — настройки приёма событий конкретной камеры.

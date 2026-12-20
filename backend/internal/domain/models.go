@@ -274,6 +274,9 @@ type DetectionEvent struct {
 	// вызвано сразу несколькими (человек и его лицо, машина и её номер), и
 	// журнал должен показывать их все, а не только главное.
 	Triggers []EventTrigger `json:"triggers,omitempty"`
+	// Protected — событие защищено от удаления: оператор пометил его как
+	// нужное, и ни очистка по сроку, ни ручное удаление его не трогают.
+	Protected bool `json:"protected"`
 }
 
 // ACSEvent — событие СКУД
@@ -492,6 +495,9 @@ type Recording struct {
 	// а trigger_type хранит только главную — для уведомлений и интеграций.
 	Triggers []EventTrigger `json:"triggers,omitempty"`
 	Metadata map[string]any `json:"metadata,omitempty"`
+	// Protected — запись защищена от удаления: очистка по сроку и по месту
+	// на диске её не трогает, ручное удаление запрещено.
+	Protected bool `json:"protected"`
 }
 
 // User — пользователь системы

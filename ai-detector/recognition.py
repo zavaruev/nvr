@@ -256,6 +256,50 @@ class FaceRecognizer:
             ))
         return out
 
+    # FACE_CROP_PAD — сколько отступить от рамки лица при вырезке эталона,
+    # в долях от стороны самой рамки. Кроп получается квадратный, лицо
+    # занимает примерно треть его стороны.
+    #
+    # Почему нужен запас, а не выровненный по точкам лица кроп (norm_crop).
+    # Плотно обрезанное выровненное лицо детектор SCRFD не находит (проверено
+    # на norm_crop 112 и 256: “лицо не найдено”), а по эталонному снимку
+    # бэкенд потом пересчитывает вектор (кнопка «пересчитать» и массовый
+    # пересчёт после смены модели). С запасом в сторону лица SCRFD находит
+    # его снова, а косинус с вектором по исходному кадру — 0.92–0.97.
+    FACE_CROP_PAD = 1.0
+
+    def crop_face(self, img: np.ndarray, probe: FaceProbe) -> bytes:
+        """Вырезает лицо по рамке с запасом и возвращает JPEG.
+
+        Зачем: эталоном в справочнике должен быть портрет человека, а не
+        кадр с камеры целиком. По кадру нельзя понять, кого назвали, и
+        модель ищет лицо там же, где его нашла в событии: на общем плане
+        это 20–100 пикселей, и точность узнавания падает.
+        """
+        x = float(probe.bbox.get("x", 0.0))
+        y = float(probe.bbox.get("y", 0.0))
+        w = float(probe.bbox.get("w", 0.0))
+        h = float(probe.bbox.get("h", 0.0))
+        if w <= 0 or h <= 0:
+            return b""
+
+        H, W = img.shape[:2]
+        side = max(w, h) * (1 + 2 * self.FACE_CROP_PAD)
+        half = side / 2
+        cx, cy = x + w / 2, y + h / 2
+        x1 = int(max(0, round(cx - half)))
+        y1 = int(max(0, round(cy - half)))
+        x2 = int(min(W, round(cx + half)))
+        y2 = int(min(H, round(cy + half)))
+        if x2 - x1 < 8 or y2 - y1 < 8:
+            return b""
+
+        crop = img[y1:y2, x1:x2]
+        ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+        if not ok:
+            return b""
+        return buf.tobytes()
+
 
 def face_det_size() -> int:
     """Размер входа детектора лиц, заданный для этой установки.

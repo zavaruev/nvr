@@ -65,10 +65,11 @@ func (n onvifNotification) toEvent() (Event, bool) {
 		return Event{}, false
 	}
 
-	t := time.Now()
-	if parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(n.Message.UtcTime)); err == nil {
-		t = parsed
-	}
+	// UtcTime — часы самой камеры; им верим, только если дата правдоподобна
+	// (см. cameraTimeOrNow). Пустое или непонятное время даёт нулевое
+	// значение, и функция подставит момент приёма.
+	parsed, _ := time.Parse(time.RFC3339Nano, strings.TrimSpace(n.Message.UtcTime))
+	t := cameraTimeOrNow(parsed, time.Now())
 
 	meta := map[string]any{
 		"topic":  n.Topic,

@@ -4,8 +4,9 @@ import { camerasAPI, eventsAPI, DetectionEvent, TriggerType } from '../api/clien
 import { useAsync } from '../hooks/useApi'
 import { useLiveEvents } from '../hooks/useLiveEvents'
 import { TriggerBadges } from '../components/TriggerBadges'
-import { AlertTriangle, Car, User, Dog, Package, Eye, X, Download, DoorOpen } from 'lucide-react'
+import { AlertTriangle, Car, User, Dog, Package, Eye, X, Download, DoorOpen, Lock, LockOpen, Trash2 } from 'lucide-react'
 import { authToken } from '../host/hostBridge'
+import { useToast } from '../context/ToastContext'
 import { vehicleAttrsText, vehicleFromMetadata } from '../utils/vehicleAttrs'
 
 const classIcons: Record<string, any> = {
@@ -81,6 +82,10 @@ function snapshotSrc(eventId: string): string {
 
 export default function EventsPage() {
   const { t } = useTranslation()
+  const toast = useToast()
+  // Событие, над которым сейчас идёт запрос (защита или удаление):
+  // кнопки занятой строки неактивны, чтобы не отправить действие дважды.
+  const [busyId, setBusyId] = useState<string | null>(null)
   const [page, setPage] = useState(1)
   // Фильтр «только со снимками»: основная задача — просмотр кадров детекции,
   // события без картинки в этом режиме только мешают.
@@ -187,6 +192,40 @@ export default function EventsPage() {
   const events = onlySnapshots ? allEvents.filter(hasSnapshot) : allEvents
   const total = data?.total || 0
   const totalPages = Math.ceil(total / 20)
+
+  // Защита события от удаления. Сервер снимает/ставит флаг, после чего
+  // список перечитывается тихо: место на странице при этом не теряется, а
+  // иконка замка сразу показывает новое состояние.
+  const toggleProtect = async (ev: DetectionEvent) => {
+    setBusyId(ev.id)
+    try {
+      await eventsAPI.setProtected(ev.id, !ev.protected)
+      toast.success(ev.protected ? t('eventsPage.unprotected') : t('eventsPage.protected'))
+      await refetchSilent()
+    } catch {
+      toast.error(t('eventsPage.protectFailed'))
+    } finally {
+      setBusyId(null)
+    }
+  }
+
+  // Удаление события. Спрашиваем подтверждение, потому что снимок уйдёт
+  // вместе с ним, а восстановить его нечем.
+  const removeEvent = async (ev: DetectionEvent) => {
+    if (!confirm(t('eventsPage.confirmDelete'))) return
+    setBusyId(ev.id)
+    try {
+      await eventsAPI.remove(ev.id)
+      toast.success(t('eventsPage.deleted'))
+      if (preview?.id === ev.id) setPreview(null)
+      await refetchSilent()
+    } catch {
+      // Чаще всего — 409: событие успели защитить в другой вкладке.
+      toast.error(t('eventsPage.deleteFailed'))
+    } finally {
+      setBusyId(null)
+    }
+  }
 
   if (loading) return <div className="spinner" />
 
@@ -330,6 +369,7 @@ export default function EventsPage() {
                   <th>{t('eventsPage.thCamera')}</th>
                   <th>{t('eventsPage.thCaption')}</th>
                   <th>{t('eventsPage.thSnapshot')}</th>
+                  <th>{t('eventsPage.thActions')}</th>
                 </tr>
               </thead>              <tbody>
                 {events.map((ev) => {
@@ -454,6 +494,33 @@ export default function EventsPage() {
                           <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>—</span>
                         )}
                       </td>
+                      <td>
+                        {/* Замок и корзина: защита от автоочистки и ручное
+                            удаление. У защищённого события корзина
+                            неактивна — сервер всё равно ответит 409. */}
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            className="btn btn-outline btn-sm"
+                            disabled={busyId === ev.id}
+                            onClick={() => void toggleProtect(ev)}
+                            title={ev.protected
+                              ? t('eventsPage.unprotect')
+                              : t('eventsPage.protect')}
+                          >
+                            {ev.protected ? <Lock size={14} /> : <LockOpen size={14} />}
+                          </button>
+                          <button
+                            className="btn btn-outline btn-sm"
+                            disabled={busyId === ev.id || ev.protected}
+                            onClick={() => void removeEvent(ev)}
+                            title={ev.protected
+                              ? t('eventsPage.protectedHint')
+                              : t('eventsPage.delete')}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </td>
                     </tr>
                   )
                 })}
@@ -466,6 +533,9 @@ export default function EventsPage() {
       {preview && (
         <SnapshotModal
           event={preview}
+          busy={busyId === preview.id}
+          onToggleProtect={(ev) => void toggleProtect(ev)}
+          onDelete={(ev) => void removeEvent(ev)}
           onClose={() => setPreview(null)}
         />
       )}
@@ -492,7 +562,13 @@ export default function EventsPage() {
 //
 // Рядом выводим, что именно распознано: для номеров — текст, для лиц —
 // имя из справочника. Это и есть польза снимка — понять, что попало в кадр.
-function SnapshotModal({ event, onClose }: { event: DetectionEvent; onClose: () => void }) {
+function SnapshotModal({ event, onClose, onToggleProtect, onDelete, busy }: {
+  event: DetectionEvent
+  onClose: () => void
+  onToggleProtect: (ev: DetectionEvent) => void
+  onDelete: (ev: DetectionEvent) => void
+  busy: boolean
+}) {
   const { t } = useTranslation()
   const src = snapshotSrc(event.id)
   // Текст номера детектор кладёт в метаданные события
@@ -528,6 +604,27 @@ function SnapshotModal({ event, onClose }: { event: DetectionEvent; onClose: () 
             </p>
           </div>
           <div style={{ display: 'flex', gap: 8 }}>
+            {/* Защита и удаление — те же действия, что в строке журнала. */}
+            <button
+              className="btn btn-outline btn-sm"
+              disabled={busy}
+              onClick={() => onToggleProtect(event)}
+              title={event.protected
+                ? t('eventsPage.unprotect')
+                : t('eventsPage.protect')}
+            >
+              {event.protected ? <Lock size={14} /> : <LockOpen size={14} />}
+            </button>
+            <button
+              className="btn btn-outline btn-sm"
+              disabled={busy || event.protected}
+              onClick={() => onDelete(event)}
+              title={event.protected
+                ? t('eventsPage.protectedHint')
+                : t('eventsPage.delete')}
+            >
+              <Trash2 size={14} />
+            </button>
             {/* Скачивание: ссылка та же, но с атрибутом download */}
             <a
               href={src}

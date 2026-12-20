@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import CameraAssistant from '../components/CameraAssistant'
 import { useParams, useNavigate } from 'react-router-dom'
-import { camerasAPI, logsAPI, majesticAPI, eventsAPI, detectionAPI, detectionEnginesAPI, type Camera, type DetectionEvent, type StreamInfo, type NTPStatus, type LogRemoteState, type MajesticWatchState } from '../api/client'
+import { camerasAPI, logsAPI, majesticAPI, eventsAPI, detectionAPI, detectionEnginesAPI, type Camera, type DetectionEvent, type StreamInfo, type NTPStatus, type CameraSIPStatus, type LogRemoteState, type MajesticWatchState } from '../api/client'
 import { useAsync } from '../hooks/useApi'
 import { useToast } from '../context/ToastContext'
 import { usePermissions } from '../context/PermissionsContext'
@@ -18,6 +18,8 @@ import RecordingSettingsPanel from '../components/RecordingSettingsPanel'
 import DetectionOverlay from '../components/DetectionOverlay'
 import AudioSettingsPanel from '../components/AudioSettingsPanel'
 import CameraSettingsPanel from '../components/CameraSettingsPanel'
+import CameraFirmwarePanel from '../components/CameraFirmwarePanel'
+import CameraSDPanel from '../components/CameraSDPanel'
 import CameraConfigPanel from '../components/CameraConfigPanel'
 import CameraImageProfilePanel from '../components/CameraImageProfilePanel'
 import OpenIPCOnly from '../components/OpenIPCOnly'
@@ -27,7 +29,8 @@ import CameraDeviceCard from '../components/CameraDeviceCard'
 import {
   ArrowLeft, RefreshCw, Wifi, WifiOff, Radio, Info,
   Eye, Settings, AlertTriangle, Pencil, RotateCw, Power, PowerOff, Loader2, Crosshair, Volume2, Sliders,
-  Clock, ScrollText, Activity, Layers, Video, MessageCircle,
+  Clock, ScrollText, Activity, Layers, Video, MessageCircle, ShieldCheck, PhoneCall,
+  HardDrive,
 } from 'lucide-react'
 
 /**
@@ -54,7 +57,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
   // Вкладки показываем по правам: настройки камеры, детекция и звук —
   // разные права, и у диспетчера из них есть только просмотр.
   const { can } = usePermissions()
-  const [tab, setTab] = useState<'live' | 'events' | 'ask' | 'detection' | 'recording' | 'audio' | 'settings' | 'advanced'>('live')
+  const [tab, setTab] = useState<'live' | 'events' | 'ask' | 'detection' | 'recording' | 'audio' | 'settings' | 'sdcard' | 'firmware' | 'advanced'>('live')
   // Команда разговора от оболочки настольного приложения. undefined —
   // обычный браузер, где панель разговора живёт сама по себе.
   const [talkWanted, setTalkWanted] = useState<boolean | undefined>(undefined)
@@ -89,7 +92,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
   // Транспорт живого потока: от него зависит задержка показа рамок детекций.
   const [liveTransport, setLiveTransport] = useState<'webrtc' | 'mse' | null>(null)
   // Какая команда выполняется сейчас: блокируем все кнопки, пока идёт одна.
-  const [busy, setBusy] = useState<'restart' | 'reboot' | 'recreate' | 'ntp' | 'logs' | 'majestic' | null>(null)
+  const [busy, setBusy] = useState<'restart' | 'reboot' | 'recreate' | 'ntp' | 'logs' | 'majestic' | 'sip' | null>(null)
   // Переключение «включена/выключена»: показываем, что запрос идёт.
   const [toggling, setToggling] = useState(false)
 
@@ -97,6 +100,8 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
   // камера ходит за временем в интернет, это лучше увидеть сразу, а не
   // когда в архиве обнаружится неверная дата.
   const [ntp, setNtp] = useState<NTPStatus | null>(null)
+  // SIP на камере: включён ли, на какой сервер смотрит, есть ли линия.
+  const [sip, setSip] = useState<CameraSIPStatus | null>(null)
   // Состояние отправки логов: включена ли она и идут ли они на наш сервер.
   // Без этого нельзя отличить «камера молчит» от «приёмник не получает».
   const [logRemote, setLogRemote] = useState<LogRemoteState | null>(null)
@@ -183,6 +188,15 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
       .catch(() => setNtp(null))
   }
 
+  // Состояние SIP на камере. Ошибку глушим: карточка должна открыться и
+  // тогда, когда камера недоступна.
+  const loadSIP = () => {
+    if (!id) return
+    camerasAPI.sipStatus(id)
+      .then(res => setSip(res.data))
+      .catch(() => setSip(null))
+  }
+
   // Состояние отправки логов. Ошибку глушим по той же причине, что и
   // у времени: камера может быть недоступна, а карточка должна открыться.
   const loadLogRemote = () => {
@@ -212,6 +226,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
     loadStream()
     if (!isOpenIPC) return
     loadNTP()
+    loadSIP()
     loadLogRemote()
     loadMajestic()
   }, [id, isOpenIPC])
@@ -223,6 +238,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
     loadStream()
     if (isOpenIPC) {
       loadNTP()
+      loadSIP()
       loadLogRemote()
       loadMajestic()
     }
@@ -337,6 +353,26 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
 
   // Перезапуск стримера камеры (Majestic). Поток поднимается не сразу,
   // поэтому после команды даём камере время и перечитываем stream-инфо.
+  // Перевести камеру на наш SIP-сервер: сервер сам заводит линию (если её
+  // нет), прописывает реквизиты в Majestic и перезапускает стример.
+  const handleEnableSip = async () => {
+    if (!id) return
+    setBusy('sip')
+    try {
+      const res = await camerasAPI.enableSip(id)
+      setSip(res.data)
+      if (res.data.enabled && res.data.on_our_server) {
+        toast.success(t('cameraPage.sipAdded', { number: res.data.account_number || res.data.username || '' }))
+      } else {
+        toast.error(t('cameraPage.sipAddFailed'))
+      }
+    } catch (e: any) {
+      toast.error(t('cameraPage.sipAddFailed') + (e?.response?.data?.error ? `: ${e.response.data.error}` : ''))
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const handleRestartStreamer = async () => {
     if (!confirm(t('cameraPage.confirmRestartStreamer'))) return
     setBusy('restart')
@@ -549,7 +585,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
 
           {/* Табы: Live / События */}
           <div className="card">
-            <div style={{ display: 'flex', gap: 4, marginBottom: 16 }}>
+            <div className="camera-tabs">
               <button
                 className={`btn ${tab === 'live' ? 'btn-primary' : 'btn-outline'} btn-sm`}
                 onClick={() => setTab('live')}
@@ -616,6 +652,26 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
                   Кнопку показываем только на OpenIPC. На чужой камере
                   схему настроек взять негде, и кнопка вела бы в пустоту:
                   оператор нажал бы и решил, что камера не отвечает. */}
+              {isOpenIPC && (
+                <button
+                  className={`btn ${tab === 'sdcard' ? 'btn-primary' : 'btn-outline'} btn-sm`}
+                  onClick={() => setTab('sdcard')}
+                >
+                  <HardDrive size={14} />
+                  {t('cameraPage.tabSDCard')}
+                </button>
+              )}
+              {/* Прошивка: проверка обновлений штатным апдейтером камеры и
+                  установка сборки с сервера OpenIPC или с нашего сервера. */}
+              {isOpenIPC && (
+                <button
+                  className={`btn ${tab === 'firmware' ? 'btn-primary' : 'btn-outline'} btn-sm`}
+                  onClick={() => setTab('firmware')}
+                >
+                  <ShieldCheck size={14} />
+                  {t('cameraPage.tabUpdate')}
+                </button>
+              )}
               {isOpenIPC && can('cameras.manage') && (
                 <button
                   className={`btn ${tab === 'advanced' ? 'btn-primary' : 'btn-outline'} btn-sm`}
@@ -755,6 +811,10 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
             {/* Настройки по схеме камеры: состав полей приходит
                 с устройства, поэтому здесь есть всё, что поддерживает
                 эта прошивка — и ничего лишнего. */}
+            {tab === 'sdcard' && camera && (
+              <CameraSDPanel cameraId={camera.id} canManage={can('cameras.manage')} />
+            )}
+            {tab === 'firmware' && camera && <CameraFirmwarePanel cameraId={camera.id} />}
             {tab === 'advanced' && (
               <OpenIPCOnly vendor={camera.vendor} title={t('cameraPage.firmwareSettings')}>
                 <CameraConfigPanel cameraId={camera.id} />
@@ -958,6 +1018,94 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
             {!camera.ip && (
               <p style={{ fontSize: 11, color: 'var(--warning)', marginTop: 8 }}>
                 {t('cameraPage.needIpForTime')}
+              </p>
+            )}
+          </div>
+          </OpenIPCOnly>
+
+          {/* SIP на камере: включён ли, на какой сервер смотрит и есть ли
+              линия в нашей телефонной сети. Если SIP не настроен, одна
+              кнопка заводит линию и прописывает реквизиты в камеру. */}
+          <OpenIPCOnly vendor={camera.vendor} title={t('cameraPage.sipTitle')}>
+          <div className="card">
+            <h3 style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8, fontSize: 15 }}>
+              <PhoneCall size={18} style={{ color: 'var(--primary)' }} />
+              {t('cameraPage.sipTitle')}
+            </h3>
+
+            {sip ? (
+              <>
+                {sip.error && !sip.supported ? (
+                  <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>{sip.error}</p>
+                ) : sip.error ? (
+                  <p style={{ fontSize: 12, color: 'var(--warning)', marginBottom: 8 }}>{sip.error}</p>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span style={{ color: 'var(--text-secondary)' }}>{t('cameraPage.lSipOnCamera')}</span>
+                      {sip.enabled ? (
+                        <span style={{ color: sip.on_our_server ? 'var(--success)' : 'var(--warning)' }}>
+                          {sip.on_our_server ? t('cameraPage.sipEnabledOurs') : t('cameraPage.sipEnabledOther')}
+                        </span>
+                      ) : (
+                        <span style={{ color: 'var(--text-secondary)' }}>{t('cameraPage.sipDisabled')}</span>
+                      )}
+                    </div>
+                    {sip.enabled && (
+                      <>
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                          <span style={{ color: 'var(--text-secondary)' }}>{t('cameraPage.lSipServer')}</span>
+                          <span style={{ fontFamily: 'monospace', wordBreak: 'break-all', textAlign: 'right' }}>
+                            {sip.server || '—'}{sip.port ? `:${sip.port}` : ''}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                          <span style={{ color: 'var(--text-secondary)' }}>{t('cameraPage.lSipNumber')}</span>
+                          <span style={{ fontFamily: 'monospace' }}>{sip.username || '—'}</span>
+                        </div>
+                      </>
+                    )}
+                    <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                      <span style={{ color: 'var(--text-secondary)' }}>{t('cameraPage.lSipLine')}</span>
+                      {sip.account_number ? (
+                        <span style={{ fontFamily: 'monospace' }}>
+                          {sip.account_number}{' '}
+                          {sip.registered === true ? (
+                            <span style={{ color: 'var(--success)' }}>{t('cameraPage.sipRegistered')}</span>
+                          ) : sip.registered === false ? (
+                            <span style={{ color: 'var(--warning)' }}>{t('cameraPage.sipNotRegistered')}</span>
+                          ) : null}
+                        </span>
+                      ) : (
+                        <span style={{ color: 'var(--text-secondary)' }}>{t('cameraPage.sipNoLine')}</span>
+                      )}
+                    </div>
+                    {sip.our_address && (
+                      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                        <span style={{ color: 'var(--text-secondary)' }}>{t('cameraPage.lSipOurServer')}</span>
+                        <span style={{ fontFamily: 'monospace' }}>
+                          {sip.our_address}{sip.our_port ? `:${sip.our_port}` : ''}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {sip.supported && (!sip.enabled || !sip.on_our_server) && can('cameras.manage') && (
+                  <button
+                    className="btn btn-outline btn-sm"
+                    style={{ marginTop: 12, width: '100%' }}
+                    onClick={handleEnableSip}
+                    disabled={busy !== null || !camera.ip}
+                  >
+                    {busy === 'sip' ? <Loader2 size={14} className="spin" /> : <PhoneCall size={14} />}
+                    {busy === 'sip' ? t('cameraPage.sipAdding') : t('cameraPage.sipAdd')}
+                  </button>
+                )}
+              </>
+            ) : (
+              <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 12 }}>
+                {t('cameraPage.sipReadFailed')}
               </p>
             )}
           </div>

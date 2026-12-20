@@ -11,9 +11,11 @@ import ScannerPage from './pages/ScannerPage'
 import EventsPage from './pages/EventsPage'
 import WatchTasksPage from './pages/WatchTasksPage'
 import SecurityPage from './pages/SecurityPage'
+import ScenariosPage from './pages/ScenariosPage'
 import DetectionStatsPage from './pages/DetectionStatsPage'
 import VisitorsPage from './pages/VisitorsPage'
 import HeatmapPage from './pages/HeatmapPage'
+import FirmwarePage from './pages/FirmwarePage'
 import AudioEventsPage from './pages/AudioEventsPage'
 import RecordingsPage from './pages/RecordingsPage'
 import LogsPage from './pages/LogsPage'
@@ -154,6 +156,18 @@ export default function App() {
                     </RequirePermission>
                   }
                 />
+                {/* Сценарии: когда распознан номер или машина — что сделать
+                    (открыть ворота, запрос в Home Assistant). Отдельная
+                    страница, а не карточка в «Охране»: сценарии нужны
+                    каждый день и не связаны с режимом «на охране». */}
+                <Route
+                  path="/scenarios"
+                  element={
+                    <RequirePermission perm="security.view">
+                      <ScenariosPage />
+                    </RequirePermission>
+                  }
+                />
                 {/* Статистика детекции — рядом с событиями: сюда заходят
                     после «что-то не срабатывает», чтобы увидеть нагрузку и
                     причины срабатываний. */}
@@ -184,6 +198,17 @@ export default function App() {
                   element={
                     <RequirePermission perm="events.view">
                       <HeatmapPage />
+                    </RequirePermission>
+                  }
+                />
+                {/* Прошивки камер: образы на нашем сервере и обновление
+                    устройств. Право — управление камерами: это действие над
+                    железом, а не просмотр. */}
+                <Route
+                  path="/firmware"
+                  element={
+                    <RequirePermission perm="cameras.manage">
+                      <FirmwarePage />
                     </RequirePermission>
                   }
                 />

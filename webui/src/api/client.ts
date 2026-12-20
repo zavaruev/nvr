@@ -205,6 +205,28 @@ export interface StreamRecreateResult {
  * Для закрытого контура это лишний выход наружу, поэтому их переводят
  * на наш сервер — и важно видеть, получилось ли это.
  */
+/** Состояние SIP на камере и её линия в нашей телефонной сети. */
+export interface CameraSIPStatus {
+  /** Камера OpenIPC: SIP можно прочитать и задать через API Majestic. */
+  supported: boolean
+  /** Включён ли SIP на самой камере. */
+  enabled: boolean
+  server?: string
+  port?: number
+  username?: string
+  call_target?: string
+  /** Линия, заведённая для камеры в нашей сети. */
+  account_id?: string
+  account_number?: string
+  /** Зарегистрирована ли линия на нашей станции. */
+  registered?: boolean
+  /** Прописан ли на камере наш сервер. */
+  on_our_server: boolean
+  our_address?: string
+  our_port?: number
+  error?: string
+}
+
 export interface NTPStatus {
   /** Серверы времени в порядке предпочтения, как они прописаны на камере. */
   configured: string[]
@@ -678,6 +700,9 @@ export interface DetectionEvent {
   // линии, класс объекта. Один кадр часто даёт несколько (человек и его лицо,
   // машина и номер), и журнал показывает их все.
   triggers?: { type: TriggerType; detail?: string }[]
+  // Защита от удаления: такое событие не удаляет ни очистка по сроку
+  // хранения, ни кнопка удаления в журнале.
+  protected?: boolean
 }
 
 /** Состояние очереди описаний кадров (приходит со списком событий). */
@@ -714,6 +739,9 @@ export interface Recording {
   triggers?: { type: TriggerType; detail?: string }[]
   // Временная ссылка на файл (presigned для MinIO, путь к API для локального диска)
   url?: string
+  // Защита от удаления: очистка по сроку и по месту на диске такую запись
+  // не трогает, ручное удаление запрещено сервером (409).
+  protected?: boolean
 }
 
 export interface ACSController {
@@ -1920,6 +1948,11 @@ export const camerasAPI = {
     api.post<StreamRecreateResult>(`/cameras/${id}/recreate-stream`, {}),
   // Состояние времени камеры: какие серверы прописаны и есть ли расхождение.
   ntpStatus: (id: string) => api.get<NTPStatus>(`/cameras/${id}/ntp`),
+  // Состояние SIP на камере (OpenIPC) и её линия в нашей телефонной сети.
+  sipStatus: (id: string) => api.get<CameraSIPStatus>(`/cameras/${id}/sip`),
+  // Перевести камеру на наш SIP-сервер: завести линию, прописать реквизиты
+  // в камеру и перезапустить стример.
+  enableSip: (id: string) => api.post<CameraSIPStatus>(`/cameras/${id}/sip/enable`, {}),
   // Перевод камеры на наш сервер времени. Без списка серверов
   // применяются значения по умолчанию — так оператору не нужно вводить
   // их руками для каждой камеры.
@@ -2362,6 +2395,11 @@ export const eventsAPI = {
   list: (params?: { camera_id?: string; object_class?: string; kind?: string; from?: string; to?: string; search?: string; page?: number; page_size?: number }) =>
     api.get<PaginatedResponse<DetectionEvent> & { events: DetectionEvent[] }>('/events', { params }),
   get: (id: string) => api.get<DetectionEvent>(`/events/${id}`),
+  /** Защита события от удаления (true — защитить, false — снять защиту). */
+  setProtected: (id: string, protectedFlag: boolean) =>
+    api.patch<{ id: string; protected: boolean }>(`/events/${id}`, { protected: protectedFlag }),
+  /** Удалить событие вместе со снимком. Защищённое сервер не удалит (409). */
+  remove: (id: string) => api.delete(`/events/${id}`),
 }
 
 export const recordingsAPI = {
@@ -2369,6 +2407,9 @@ export const recordingsAPI = {
     api.get<PaginatedResponse<Recording> & { recordings: Recording[] }>('/recordings', { params }),
   get: (id: string) => api.get<Recording>(`/recordings/${id}`),
   delete: (id: string) => api.delete(`/recordings/${id}`),
+  /** Защита записи от удаления (true — защитить, false — снять защиту). */
+  setProtected: (id: string, protectedFlag: boolean) =>
+    api.patch<{ id: string; protected: boolean }>(`/recordings/${id}`, { protected: protectedFlag }),
 
   /**
    * Дни месяца, в которые есть записи.
@@ -2717,6 +2758,8 @@ export interface TimelineItem {
   /** Положение на сутках в долях от 0 (полночь) до 1 (следующая полночь). */
   start_ratio: number
   end_ratio: number
+  /** Запись защищена от удаления: шкала показывает замок вместо корзины. */
+  protected?: boolean
 }
 
 export interface TimelineData {
@@ -4049,6 +4092,161 @@ export const detectionEnginesAPI = {
   restart: () =>
     api.post<{ ok: boolean; dir: string; services: string[]; output: string }>('/detection/restart'),
 }
+// --- Прошивки камер (OpenIPC) ---
+
+/** Сборка, доступная для установки на камеру. */
+export interface CameraFirmwareBuild {
+  /** Идентификатор сборки OpenIPC или имя нашего образа. */
+  build: string
+  /** Откуда брать: штатный сервер OpenIPC или наш. */
+  source: 'openipc' | 'server' | string
+  image?: string
+  installed: boolean
+  newer: boolean
+}
+
+/** Состояние прошивки камеры и что для неё доступно. */
+export interface CameraFirmwareStatus {
+  /** Штатное обновление поддерживается (камера OpenIPC). */
+  supported: boolean
+  /** Установленный идентификатор сборки. */
+  installed?: string
+  /** Версия OpenIPC. */
+  version?: string
+  /** lite / ultimate. */
+  option?: string
+  platform?: string
+  soc?: string
+  builds?: CameraFirmwareBuild[]
+  has_update: boolean
+  /** Сохраняются ли настройки камеры между перезагрузками (jffs2 на overlay). */
+  overlay_ok?: boolean
+  /** Почему не удалось спросить камеру. */
+  error?: string
+}
+
+/** Образ прошивки камеры, загруженный на сервер. */
+export interface CameraFirmwareImage {
+  name: string
+  platform?: string
+  option?: string
+  soc?: string
+  size: number
+  sha256?: string
+  uploaded_at: string
+}
+
+/** Резервная копия настроек камеры (описание, без содержимого). */
+export interface CameraBackup {
+  /** Имя копии: дата и имя камеры. */
+  name: string
+  created_at: string
+  camera_name?: string
+  build?: string
+  option?: string
+  platform?: string
+  size: number
+  files?: string[]
+}
+
+export const cameraBackupAPI = {
+  list: (cameraId: string) => api.get<CameraBackup[]>(`/cameras/${cameraId}/backups`),
+  /** Снять резервную копию настроек с камеры (по SSH). */
+  create: (cameraId: string) => api.post<CameraBackup>(`/cameras/${cameraId}/backups`, {}),
+  /** Записать настройки из копии обратно на камеру. */
+  restore: (cameraId: string, name: string) =>
+    api.post<{ restored: boolean }>(`/cameras/${cameraId}/backups/${encodeURIComponent(name)}/restore`, {}),
+  remove: (cameraId: string, name: string) =>
+    api.delete(`/cameras/${cameraId}/backups/${encodeURIComponent(name)}`),
+}
+
+/** SD-карта в самой камере: состояние карты и настройки записи. */
+export interface CameraSDStatus {
+  /** Камера OpenIPC — её CGI-скрипты отвечают про карту. */
+  supported: boolean
+  present: boolean
+  mounted: boolean
+  mountpoint?: string
+  fs?: string
+  /** Здоровье карты (ok, degraded, ...) — пусто на старых прошивках. */
+  health?: string
+  model?: string
+  total_kb?: number
+  used_kb?: number
+  avail_kb?: number
+  /** Идёт ли запись на карту (records.enabled). */
+  recording: boolean
+  path?: string
+  filename?: string
+  split_min?: number
+  max_usage?: number
+  mode?: string
+  /** Почему не удалось спросить камеру. */
+  error?: string
+}
+
+/** День, за который на карте есть записи. */
+export interface CameraSDDay {
+  name: string
+  clips: number
+  mtime?: number
+}
+
+/** Один клип записи на карте. */
+export interface CameraSDClip {
+  name: string
+  size: number
+  mtime: number
+}
+
+export const cameraSDAPI = {
+  /** Состояние карты и настройки записи (ходит на камеру по HTTP). */
+  status: (cameraId: string) => api.get<CameraSDStatus>(`/cameras/${cameraId}/sdcard`),
+  /** Включить/выключить запись и поменять её параметры. */
+  setRecords: (cameraId: string, data: {
+    enabled?: boolean
+    split_min?: number
+    max_usage?: number
+    mode?: string
+  }) => api.post<CameraSDStatus>(`/cameras/${cameraId}/sdcard/records`, data),
+  /** Дни, за которые есть записи. */
+  days: (cameraId: string) =>
+    api.get<{ days: CameraSDDay[] }>(`/cameras/${cameraId}/sdcard/days`),
+  /** Клипы за один день. */
+  clips: (cameraId: string, day: string) =>
+    api.get<{ day: string; clips: CameraSDClip[] }>(`/cameras/${cameraId}/sdcard/clips`, {
+      params: { day },
+    }),
+  /** Адрес клипа для тега <video>/ссылки: токен идёт в query. */
+  fileURL: (cameraId: string, day: string, name: string, jwt: string, download = false) => {
+    const q = new URLSearchParams({ day, name })
+    if (download) q.set('download', '1')
+    if (jwt) q.set('jwt', jwt)
+    return `/api/v1/cameras/${cameraId}/sdcard/file?${q.toString()}`
+  },
+}
+
+export const cameraFirmwareAPI = {
+  /** Проверить: что стоит и что можно поставить (ходит на камеру по SSH). */
+  status: (cameraId: string) =>
+    api.get<CameraFirmwareStatus>(`/cameras/${cameraId}/firmware`),
+  /** Запустить обновление. build — сборка OpenIPC, image — наш образ. */
+  update: (cameraId: string, data: { build?: string; image?: string }) =>
+    api.post<{ started: boolean }>(`/cameras/${cameraId}/firmware`, data),
+  /** Образы прошивок камер, лежащие на сервере. */
+  images: () => api.get<CameraFirmwareImage[]>('/firmware/cameras'),
+  /** Загрузить образ. Тело — файл, имя — заголовком (без multipart). */
+  upload: (file: File) =>
+    api.post<CameraFirmwareImage>('/firmware/cameras', file, {
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Firmware-Name': file.name,
+      },
+      timeout: 300000,
+    }),
+  remove: (name: string) => api.delete(`/firmware/cameras/${encodeURIComponent(name)}`),
+}
+
 // --- Пользователи и права ---
 
 /** Учётная запись сервера. */
@@ -4757,6 +4955,22 @@ export interface SecurityRule {
   source: 'detection' | 'acs' | 'external' | string
   object_classes: string[]
   match_types: string[]
+  // Условие по распознанному номеру: точные номера или шаблоны со «*»
+  // (А123ВС77, А123*, *147). Пусто — условие по номеру не задано.
+  plate_patterns: string[]
+  // Пауза по номеру (сек): один проезд даёт несколько чтений номера.
+  plate_cooldown_sec: number
+  // Выполнять правило в любом режиме охраны, включая «снято с охраны».
+  any_mode: boolean
+  // Камеры сценария: пусто — с любой камеры.
+  camera_ids: string[]
+  // Цвет объекта из детекции (white, black, grey, silver, …): пусто — любой.
+  colors: string[]
+  // Дни недели сценария, 0 = воскресенье … 6 = суббота. Пусто — все дни.
+  weekdays: number[]
+  // Окно суток «HH:MM»; пусто — круглосуточно.
+  time_from: string
+  time_to: string
   actions: {
     record?: { mode?: string; camera_ids?: string[]; pre_sec: number; post_sec: number }
     speak?: {
@@ -4770,6 +4984,20 @@ export interface SecurityRule {
     }
     notify?: { detail?: string }
     ptz?: { camera_id: string; preset: string }
+    // Открыть дверь СКУД: свой номер у ворот, пропуск по распознаванию.
+    open_door?: { controller_id: string; door_id: string }
+    // Исходящий HTTP-запрос (вызов сервиса Home Assistant и т.п.).
+    // Подстановки: {plate}, {camera}, {name}, {detail}, {time}, {time_iso}.
+    http?: {
+      url: string
+      method?: string
+      headers?: Record<string, string>
+      body?: string
+      timeout_sec?: number
+    }
+    // Действие в Home Assistant для выбранной сущности: включить реле
+    // ворот, нажать кнопку, открыть ворота. Адрес и токен — в настройках.
+    home_assistant?: { entity_id: string; action?: string }
   }
   cooldown_sec: number
   active: boolean
@@ -4781,6 +5009,28 @@ export const securityRulesAPI = {
   save: (id: string, rule: Omit<SecurityRule, 'id' | 'created_at'>) =>
     api.put<SecurityRule>(`/security/rules/${id}`, rule),
   remove: (id: string) => api.delete(`/security/rules/${id}`),
+}
+
+/** Сущность Home Assistant для выбора в сценарии. */
+export interface HomeAssistantEntity {
+  entity_id: string
+  name: string
+  state: string
+  domain: string
+}
+
+/** Связь с Home Assistant: адрес и долгосрочный токен. */
+export const homeAssistantAPI = {
+  get: () => api.get<{ url: string; has_token: boolean; configured: boolean }>(
+    '/settings/home-assistant'),
+  save: (url: string, token: string) =>
+    api.patch<{ url: string; has_token: boolean; configured: boolean }>(
+      '/settings/home-assistant', { url, token }),
+  test: (url: string, token: string) =>
+    api.post<{ ok: boolean; entities: number }>(
+      '/settings/home-assistant/test', { url, token }),
+  entities: () =>
+    api.get<{ entities: HomeAssistantEntity[] }>('/home-assistant/entities'),
 }
 
 export interface SecuritySchedule {

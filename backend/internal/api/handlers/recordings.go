@@ -428,7 +428,7 @@ func (h *RecordingHandler) List(w http.ResponseWriter, r *http.Request) {
 		r.file_path, r.file_size, COALESCE(r.resolution,'') AS resolution,
 		COALESCE(r.codec,'') AS codec, r.event_triggered, COALESCE(r.metadata,'{}') AS metadata,
 		COALESCE(r.trigger_type,'') AS trigger_type, COALESCE(r.trigger_detail,'') AS trigger_detail,
-		COALESCE(r.triggers, '[]') AS triggers
+		COALESCE(r.triggers, '[]') AS triggers, r.protected
 		FROM recordings r LEFT JOIN cameras c ON c.id = r.camera_id WHERE 1=1`
 	countQuery := `SELECT COUNT(*) FROM recordings WHERE 1=1`
 	args := []interface{}{}
@@ -524,7 +524,7 @@ func (h *RecordingHandler) List(w http.ResponseWriter, r *http.Request) {
 			&rec.ID, &rec.CameraID, &rec.CameraName, &rec.StartTime, &rec.EndTime,
 			&rec.Duration, &rec.FilePath, &rec.FileSize,
 			&rec.Resolution, &rec.Codec, &rec.EventTriggered, &rec.Metadata,
-			&rec.TriggerType, &rec.TriggerDetail, &triggers,
+			&rec.TriggerType, &rec.TriggerDetail, &triggers, &rec.Protected,
 		); err != nil {
 			continue
 		}
@@ -582,13 +582,13 @@ func (h *RecordingHandler) Get(w http.ResponseWriter, r *http.Request) {
 		r.file_path, r.file_size, COALESCE(r.resolution,'') AS resolution,
 		COALESCE(r.codec,'') AS codec, r.event_triggered, COALESCE(r.metadata,'{}') AS metadata,
 		COALESCE(r.trigger_type,'') AS trigger_type, COALESCE(r.trigger_detail,'') AS trigger_detail,
-		COALESCE(r.triggers, '[]') AS triggers
+		COALESCE(r.triggers, '[]') AS triggers, r.protected
 		FROM recordings r LEFT JOIN cameras c ON c.id = r.camera_id WHERE r.id = $1`, id.String(),
 	).Scan(
 		&rec.ID, &rec.CameraID, &rec.CameraName, &rec.StartTime, &rec.EndTime,
 		&rec.Duration, &rec.FilePath, &rec.FileSize,
 		&rec.Resolution, &rec.Codec, &rec.EventTriggered, &rec.Metadata,
-		&rec.TriggerType, &rec.TriggerDetail, &triggersJSON,
+		&rec.TriggerType, &rec.TriggerDetail, &triggersJSON, &rec.Protected,
 	)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording not found"})
@@ -625,8 +625,11 @@ func recordingResponse(rec domain.Recording, url string) map[string]any {
 		// Массив всех срабатываний: в ленте архива видно, что клип вызван,
 		// например, и человеком, и номером.
 		"triggers": rec.Triggers,
-		"metadata":        rec.Metadata,
-		"url":             url,
+		"metadata": rec.Metadata,
+		// Protected — запись защищена от удаления: интерфейс по этому
+		// признаку прячет кнопку удаления, очистка её не трогает.
+		"protected": rec.Protected,
+		"url":       url,
 	}
 }
 
@@ -638,11 +641,14 @@ func (h *RecordingHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Сначала забираем ключ объекта, чтобы удалить и файл, и запись.
+	// Признак защиты читаем здесь же: иначе пришлось бы делать второй
+	// запрос ради одной колонки.
 	var filePath string
 	var cameraID uuid.UUID
+	var protected bool
 	err = h.db.QueryRow(r.Context(),
-		`SELECT COALESCE(file_path, ''), camera_id FROM recordings WHERE id = $1`, id.String(),
-	).Scan(&filePath, &cameraID)
+		`SELECT COALESCE(file_path, ''), camera_id, protected FROM recordings WHERE id = $1`, id.String(),
+	).Scan(&filePath, &cameraID, &protected)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording not found"})
 		return
@@ -653,6 +659,13 @@ func (h *RecordingHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	// позволяло бы стереть записи камер, которых пользователь не видит.
 	if !h.guard.Allows(r, cameraID) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording not found"})
+		return
+	}
+
+	// Защищённую запись не удаляем: интерфейс должен отличить запрет от
+	// «уже нет», иначе покажет «удалено», ничего не удалив.
+	if protected {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "recording is protected"})
 		return
 	}
 
@@ -670,6 +683,52 @@ func (h *RecordingHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusNoContent, nil)
+}
+
+// SetProtected включает или снимает защиту записи от удаления.
+//
+// Тело запроса: {"protected": true|false}. Защищённую запись не трогает ни
+// очистка по сроку хранения и по месту на диске, ни ручное удаление.
+func (h *RecordingHandler) SetProtected(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+
+	// Указатель, а не bool: отсутствие поля в теле — ошибка запроса, а не
+	// «снять защиту».
+	var req struct {
+		Protected *bool `json:"protected"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Protected == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "protected: true|false is required"})
+		return
+	}
+
+	var cameraID uuid.UUID
+	err = h.db.QueryRow(r.Context(),
+		`SELECT camera_id FROM recordings WHERE id = $1`, id.String()).Scan(&cameraID)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording not found"})
+		return
+	}
+	if !h.guard.Allows(r, cameraID) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording not found"})
+		return
+	}
+
+	if _, err := h.db.Exec(r.Context(),
+		`UPDATE recordings SET protected = $2 WHERE id = $1`, id.String(), *req.Protected,
+	); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":        id,
+		"protected": *req.Protected,
+	})
 }
 
 // Используемый time для ответа stats

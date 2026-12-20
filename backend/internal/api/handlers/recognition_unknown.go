@@ -22,9 +22,11 @@ import (
 //
 // В бою это NATS-запрос к детектору (там модель InsightFace), в тестах —
 // подмена. Интерфейс, а не конкретный клиент: обработчику важно только
-// «дай вектор по картинке».
+// «дай вектор по картинке» — и заодно вырезанное лицо для эталона.
 type FaceEmbedder interface {
-	EmbedFace(ctx context.Context, jpeg []byte) ([]float32, error)
+	// EmbedFace возвращает вектор лица и JPEG с вырезанным лицом (эталон).
+	// Кроп может быть nil: старый детектор его не присылает.
+	EmbedFace(ctx context.Context, jpeg []byte) (vector []float32, crop []byte, err error)
 }
 
 // WithFaceEmbedder подключает досчёт векторов лиц.
@@ -148,10 +150,17 @@ func (h *RecognitionHandler) NameUnknownFace(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Эталонный снимок — тот же кадр, что видел оператор: по нему потом
-	// легко узнать человека в справочнике.
+	// Эталонный снимок — вырезанное лицо, а не кадр целиком: на кадре
+	// человек может занимать десятки пикселей. Кроп просим у детектора,
+	// а его отсутствие (старый детектор) — не повод не сохранить хоть что-то.
 	if data, err := h.readSnapshot(r.Context(), face.SnapshotPath); err == nil && len(data) > 0 {
-		if path, err := h.storage.SaveReferencePhoto(r.Context(), "faces", known.ID, data); err == nil {
+		photo := data
+		if h.faceEmbedder != nil {
+			if _, crop, cropErr := h.faceEmbedder.EmbedFace(r.Context(), data); cropErr == nil && len(crop) > 0 {
+				photo = crop
+			}
+		}
+		if path, err := h.storage.SaveReferencePhoto(r.Context(), "faces", known.ID, photo); err == nil {
 			_ = h.repo.UpdateFacePhoto(r.Context(), known.ID, path)
 			known.PhotoPath = path
 		}
@@ -412,7 +421,7 @@ func (h *RecognitionHandler) RecomputeFaceEmbedding(w http.ResponseWriter, r *ht
 		return
 	}
 
-	embedding, err := h.embedSnapshot(r.Context(), face.PhotoPath)
+	embedding, crop, err := h.embedSnapshot(r.Context(), face.PhotoPath)
 	if err != nil {
 		log.Warn().Err(err).Msg("лицо: не удалось посчитать биометрию")
 		writeJSON(w, http.StatusBadGateway, map[string]string{"error": "не удалось посчитать биометрию"})
@@ -429,6 +438,16 @@ func (h *RecognitionHandler) RecomputeFaceEmbedding(w http.ResponseWriter, r *ht
 	if err := h.repo.UpdateFace(r.Context(), id, update); err != nil {
 		writeRecognitionError(w, err)
 		return
+	}
+
+	// Заодно чиним эталонный снимок: если в справочнике лежал кадр целиком
+	// (так его сохранял старый код), заменяем его вырезанным лицом. Иначе
+	// «пересчитать» оставляло бы мелкое лицо на общем плане, и оператору
+	// всё равно было бы не понять, кого узнают.
+	if len(crop) > 0 {
+		if saveErr := h.saveReferencePhotoBytes(r.Context(), "faces", id, crop); saveErr != nil {
+			log.Warn().Err(saveErr).Msg("лицо: не удалось сохранить вырезанное лицо эталоном")
+		}
 	}
 
 	updated, err := h.repo.GetFace(r.Context(), id)
@@ -454,7 +473,7 @@ func (h *RecognitionHandler) faceForEvent(ctx context.Context, eventID uuid.UUID
 		return nil, errors.New("у события нет снимка — назвать лицо не по чему")
 	}
 
-	embedding, err := h.embedSnapshot(ctx, path)
+	embedding, _, err := h.embedSnapshot(ctx, path)
 	if err != nil {
 		return nil, err
 	}
@@ -503,7 +522,7 @@ func (h *RecognitionHandler) fillFaceEmbeddings(ctx context.Context, since time.
 		if deadline.Err() != nil {
 			break
 		}
-		embedding, err := h.embedSnapshot(deadline, item.SnapshotPath)
+		embedding, _, err := h.embedSnapshot(deadline, item.SnapshotPath)
 		if err != nil || len(embedding) == 0 {
 			continue
 		}
@@ -519,13 +538,15 @@ func (h *RecognitionHandler) fillFaceEmbeddings(ctx context.Context, since time.
 }
 
 // embedSnapshot читает снимок и просит у детектора вектор лица.
-func (h *RecognitionHandler) embedSnapshot(ctx context.Context, storedPath string) ([]float32, error) {
+//
+// Второе значение — вырезанное лицо (эталон), может быть nil.
+func (h *RecognitionHandler) embedSnapshot(ctx context.Context, storedPath string) ([]float32, []byte, error) {
 	data, err := h.readSnapshot(ctx, storedPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if len(data) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	return h.faceEmbedder.EmbedFace(ctx, data)
 }

@@ -187,7 +187,11 @@ type WatchEvent struct {
 	CameraName  string
 	ObjectClass string
 	Color       string
-	Kind        string
+	// VehicleColor — цвет машины от модели атрибутов (metadata.vehicle_color):
+	// общий Color из детекции у машины нередко пуст, а сценарий «белая
+	// машина с номером *217» опирается именно на него.
+	VehicleColor string
+	Kind         string
 	// TriggerType и TriggerDetail — главное срабатывание.
 	TriggerType   string
 	TriggerDetail string
@@ -929,6 +933,7 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 			})
 		}
 		color, _ := ev.Metadata["color"].(string)
+		vehicleColor, _ := ev.Metadata["vehicle_color"].(string)
 		plateText := ""
 		if ev.RecognizePlate != nil {
 			plateText = ev.RecognizePlate.Text
@@ -939,6 +944,7 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 			CameraName:     cameraName,
 			ObjectClass:    ev.ObjectClass,
 			Color:          color,
+			VehicleColor:   vehicleColor,
 			Kind:           string(trigger),
 			TriggerType:    string(trigger),
 			TriggerDetail:  detail,

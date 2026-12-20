@@ -4,6 +4,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/nvr/backend/internal/textsearch"
 )
 
 // archiveSearch — свободный запрос оператора, разобранный на понятные
@@ -259,6 +261,17 @@ func (s archiveSearch) where(alias string, nextArg int) (string, []any) {
 	)
 	args = append(args, pattern)
 	nextArg++
+
+	// Номер, набранный кириллицей («к136тк147»), в данных лежит латиницей
+	// (K136TK147): без него поиск не находил ничего.
+	if strings.ContainsAny(s.Query, "0123456789") {
+		if latin := textsearch.PlateLatin(s.Query); latin != "" {
+			anyParts = append(anyParts,
+				"COALESCE("+alias+"metadata->>'plate_text','') ILIKE $"+strconv.Itoa(nextArg))
+			args = append(args, "%"+latin+"%")
+			nextArg++
+		}
+	}
 
 	// Атрибуты машины: марка, модель, тип кузова, цвет, ракурс. Ищем
 	// каждым словом запроса отдельно («тойота камри» — это тойота И камри,

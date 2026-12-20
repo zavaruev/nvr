@@ -782,6 +782,35 @@ function RulesCard({ modes, zones, cameras, canManage }: {
       .catch(() => {})
   }, [])
 
+  // Контроллеры СКУД — для действия «открыть дверь»: свой номер подъехал
+  // к воротам — ворота открываются без оператора. Список грузим один раз
+  // при показе карточки; ошибка глотается, действие тогда просто не выбрать.
+  const [controllers, setControllers] = useState<ACSController[]>([])
+  const [doors, setDoors] = useState<{ id: string; name: string }[]>([])
+  // Текст заголовков HTTP-действия — отдельным состоянием: разбор
+  // «Имя: значение» происходит на каждое нажатие, и недописанная строка
+  // без двоеточия не должна выкидывать введённое из поля.
+  const [headersText, setHeadersText] = useState('')
+
+  useEffect(() => {
+    acsAPI.listControllers()
+      .then((res) => setControllers(res.data ?? []))
+      .catch(() => {})
+  }, [])
+
+  // Двери выбранного контроллера: у каждого вендора своя нумерация, и
+  // угадывать «1» или «2» нельзя.
+  const doorControllerID = draft?.actions.open_door?.controller_id || ''
+  useEffect(() => {
+    if (!doorControllerID) {
+      setDoors([])
+      return
+    }
+    acsAPI.listDoors(doorControllerID)
+      .then((res) => setDoors(res.data ?? []))
+      .catch(() => setDoors([]))
+  }, [doorControllerID])
+
   const load = useCallback(async () => {
     try {
       const res = await securityRulesAPI.list()
@@ -808,6 +837,14 @@ function RulesCard({ modes, zones, cameras, canManage }: {
         source: draft.source,
         object_classes: draft.object_classes,
         match_types: draft.match_types,
+        plate_patterns: draft.plate_patterns,
+        plate_cooldown_sec: draft.plate_cooldown_sec,
+        any_mode: draft.any_mode,
+        camera_ids: draft.camera_ids,
+        colors: draft.colors,
+        weekdays: draft.weekdays,
+        time_from: draft.time_from,
+        time_to: draft.time_to,
         actions: draft.actions,
         cooldown_sec: draft.cooldown_sec,
         active: draft.active,
@@ -836,9 +873,20 @@ function RulesCard({ modes, zones, cameras, canManage }: {
   const empty = (): SecurityRule => ({
     id: '', name: '', mode_codes: [], zone_ids: [], source: 'detection',
     object_classes: [], match_types: [],
+    plate_patterns: [], plate_cooldown_sec: 0, any_mode: false,
+    camera_ids: [], colors: [], weekdays: [], time_from: '', time_to: '',
     actions: { record: { pre_sec: 10, post_sec: 30 } },
     cooldown_sec: 60, active: true, created_at: '',
   })
+
+  // Открытие правила на правку: текст заголовков собираем из его объекта,
+  // потому что в форме он редактируется строкой, а не словарём.
+  const editRule = (rule: SecurityRule) => {
+    setDraft(rule)
+    setHeadersText(Object.entries(rule.actions.http?.headers || {})
+      .map(([k, v]) => `${k}: ${v}`)
+      .join('\n'))
+  }
 
   const toggle = (list: string[], v: string) =>
     list.includes(v) ? list.filter((x) => x !== v) : [...list, v]
@@ -848,7 +896,7 @@ function RulesCard({ modes, zones, cameras, canManage }: {
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
         <h4 style={{ fontSize: 14, fontWeight: 600 }}>{t('securityPage.rulesTitle')}</h4>
         {canManage && (
-          <button className="btn btn-outline btn-sm" onClick={() => setDraft(empty())}>
+          <button className="btn btn-outline btn-sm" onClick={() => { setDraft(empty()); setHeadersText('') }}>
             <Plus size={14} />
             {t('securityPage.ruleAdd')}
           </button>
@@ -899,11 +947,18 @@ function RulesCard({ modes, zones, cameras, canManage }: {
                     )}
                     {rule.actions.notify && <span>🔔 {t('securityPage.ruleActNotify')}</span>}
                     {rule.actions.ptz && <span>🎯 {rule.actions.ptz.preset}</span>}
+                    {rule.actions.open_door && <span>🔓 {t('securityPage.ruleActOpenDoor')}</span>}
+                    {rule.actions.http && <span>🌐 {rule.actions.http.url}</span>}
                   </div>
+                  {rule.plate_patterns.length > 0 && (
+                    <div style={{ fontSize: 12, marginTop: 4 }}>
+                      🚗 {rule.plate_patterns.join(', ')}
+                    </div>
+                  )}
                 </div>
                 {canManage && (
                   <div style={{ display: 'flex', gap: 6 }}>
-                    <button className="btn btn-outline btn-sm" onClick={() => setDraft(rule)}>
+                    <button className="btn btn-outline btn-sm" onClick={() => editRule(rule)}>
                       <Save size={13} />
                       {t('securityPage.edit')}
                     </button>
@@ -935,7 +990,42 @@ function RulesCard({ modes, zones, cameras, canManage }: {
             <input className="input" type="number" min={0} max={3600} style={{ width: 90 }}
               value={draft.cooldown_sec}
               onChange={(e) => setDraft({ ...draft, cooldown_sec: Number(e.target.value) })} />
+            <span style={{ color: 'var(--text-secondary)' }}>{t('securityPage.rulePlateCooldown')}</span>
+            <input className="input" type="number" min={0} max={3600} style={{ width: 90 }}
+              value={draft.plate_cooldown_sec}
+              onChange={(e) => setDraft({ ...draft, plate_cooldown_sec: Number(e.target.value) })} />
           </div>
+
+          {/* Условие по номеру: тот же список, что и для поиска в архиве,
+              — через запятую, с «*» в любой части номера. */}
+          {draft.source === 'detection' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                {t('securityPage.rulePlates')}
+              </div>
+              <input className="input" style={{ fontSize: 13 }}
+                placeholder={t('securityPage.rulePlatesPlaceholder')}
+                value={draft.plate_patterns.join(', ')}
+                onChange={(e) => setDraft({
+                  ...draft,
+                  plate_patterns: e.target.value
+                    .split(',')
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                })} />
+              <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                {t('securityPage.rulePlatesHint')}
+              </div>
+            </div>
+          )}
+
+          {/* Сценарий по номеру нужен и днём, когда объект снят с охраны:
+              открыть ворота своему — не реакция на тревогу. */}
+          <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13 }}>
+            <input type="checkbox" checked={draft.any_mode}
+              onChange={(e) => setDraft({ ...draft, any_mode: e.target.checked })} />
+            {t('securityPage.ruleAnyMode')}
+          </label>
 
           <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{t('securityPage.ruleModes')}</div>
           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -982,11 +1072,12 @@ function RulesCard({ modes, zones, cameras, canManage }: {
             <>
               <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>{t('securityPage.ruleClasses')}</div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                {['person', 'car', 'truck', 'dog', 'external'].map((c) => (
+                {['person', 'car', 'truck', 'dog', 'plate', 'external'].map((c) => (
                   <button key={c} style={{ fontSize: 12 }}
                     className={`btn btn-sm ${draft.object_classes.includes(c) ? 'btn-primary' : 'btn-outline'}`}
                     onClick={() => setDraft({ ...draft, object_classes: toggle(draft.object_classes, c) })}>
-                    {c === 'external' ? t('eventsPage.classExternal') : c}
+                    {c === 'external' ? t('eventsPage.classExternal')
+                      : c === 'plate' ? t('eventsPage.classPlate') : c}
                   </button>
                 ))}
               </div>
@@ -1192,6 +1283,132 @@ function RulesCard({ modes, zones, cameras, canManage }: {
                     ...draft,
                     actions: { ...draft.actions, ptz: { ...draft.actions.ptz!, preset: e.target.value } },
                   })} />
+              </div>
+            )}
+
+            {/* Открыть дверь СКУД: свой номер подъехал к воротам — ворота
+                открываются сами. Контроллер и дверь выбираются из списка,
+                чтобы номер двери не угадывать по памяти. */}
+            <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13 }}>
+              <input type="checkbox" checked={!!draft.actions.open_door}
+                onChange={(e) => setDraft({
+                  ...draft,
+                  actions: {
+                    ...draft.actions,
+                    open_door: e.target.checked
+                      ? { controller_id: controllers[0]?.id || '', door_id: '1' }
+                      : undefined,
+                  },
+                })} />
+              {t('securityPage.ruleActOpenDoor')}
+            </label>
+            {draft.actions.open_door && (
+              <div style={{ display: 'flex', gap: 8, paddingLeft: 24, flexWrap: 'wrap' }}>
+                <select className="input" style={{ maxWidth: 240 }}
+                  value={draft.actions.open_door.controller_id}
+                  onChange={(e) => setDraft({
+                    ...draft,
+                    actions: {
+                      ...draft.actions,
+                      open_door: { ...draft.actions.open_door!, controller_id: e.target.value, door_id: '' },
+                    },
+                  })}>
+                  <option value="">{t('securityPage.ruleDoorController')}</option>
+                  {controllers.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+                {doors.length > 0 ? (
+                  <select className="input" style={{ maxWidth: 240 }}
+                    value={draft.actions.open_door.door_id}
+                    onChange={(e) => setDraft({
+                      ...draft,
+                      actions: {
+                        ...draft.actions,
+                        open_door: { ...draft.actions.open_door!, door_id: e.target.value },
+                      },
+                    })}>
+                    <option value="">{t('securityPage.ruleDoor')}</option>
+                    {doors.map((d) => (
+                      <option key={d.id} value={d.id}>{d.name || d.id}</option>
+                    ))}
+                  </select>
+                ) : (
+                  <input className="input" style={{ maxWidth: 120 }}
+                    placeholder={t('securityPage.ruleDoorID')}
+                    value={draft.actions.open_door.door_id}
+                    onChange={(e) => setDraft({
+                      ...draft,
+                      actions: {
+                        ...draft.actions,
+                        open_door: { ...draft.actions.open_door!, door_id: e.target.value },
+                      },
+                    })} />
+                )}
+              </div>
+            )}
+
+            {/* HTTP-запрос: вызов сервиса Home Assistant, вебхук
+                самодельной автоматизации. Подстановки {plate}, {camera},
+                {name}, {detail}, {time}, {time_iso}. */}
+            <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13 }}>
+              <input type="checkbox" checked={!!draft.actions.http}
+                onChange={(e) => setDraft({
+                  ...draft,
+                  actions: {
+                    ...draft.actions,
+                    http: e.target.checked ? { url: '', method: 'POST', body: '' } : undefined,
+                  },
+                })} />
+              {t('securityPage.ruleActHTTP')}
+            </label>
+            {draft.actions.http && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingLeft: 24 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                  <select className="input" style={{ maxWidth: 110 }}
+                    value={draft.actions.http.method || 'POST'}
+                    onChange={(e) => setDraft({
+                      ...draft,
+                      actions: { ...draft.actions, http: { ...draft.actions.http!, method: e.target.value } },
+                    })}>
+                    {['POST', 'GET', 'PUT', 'PATCH'].map((m) => (
+                      <option key={m} value={m}>{m}</option>
+                    ))}
+                  </select>
+                  <input className="input" style={{ flex: 1, minWidth: 260 }}
+                    placeholder={t('securityPage.ruleHTTPUrl')}
+                    value={draft.actions.http.url}
+                    onChange={(e) => setDraft({
+                      ...draft,
+                      actions: { ...draft.actions, http: { ...draft.actions.http!, url: e.target.value } },
+                    })} />
+                </div>
+                <textarea className="input" rows={2} style={{ fontFamily: 'monospace', fontSize: 12 }}
+                  placeholder={t('securityPage.ruleHTTPBody')}
+                  value={draft.actions.http.body || ''}
+                  onChange={(e) => setDraft({
+                    ...draft,
+                    actions: { ...draft.actions, http: { ...draft.actions.http!, body: e.target.value } },
+                  })} />
+                {/* Заголовки — по строке «Имя: значение»: без Authorization
+                    сервис Home Assistant запрос не примет. */}
+                <textarea className="input" rows={2} style={{ fontFamily: 'monospace', fontSize: 12 }}
+                  placeholder={t('securityPage.ruleHTTPHeaders')}
+                  value={headersText}
+                  onChange={(e) => {
+                    setHeadersText(e.target.value)
+                    const headers: Record<string, string> = {}
+                    for (const line of e.target.value.split('\n')) {
+                      const i = line.indexOf(':')
+                      if (i <= 0) continue
+                      headers[line.slice(0, i).trim()] = line.slice(i + 1).trim()
+                    }
+                    setDraft({
+                      ...draft,
+                      actions: { ...draft.actions, http: { ...draft.actions.http!, headers } },
+                    })
+                  }} />
+                <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                  {t('securityPage.ruleHTTPHint')}
+                </div>
               </div>
             )}
           </div>

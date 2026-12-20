@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"github.com/nvr/backend/internal/domain"
 	natspkg "github.com/nvr/backend/internal/nats"
 	"github.com/nvr/backend/internal/notify"
+	"github.com/nvr/backend/internal/textsearch"
 	"github.com/rs/zerolog/log"
 )
 
@@ -38,6 +42,12 @@ type SecurityRuleEngine struct {
 	notifier interface {
 		Notify(ctx context.Context, ev notify.Event)
 	}
+	// openDoor — открыть дверь контроллера СКУД. Функция, а не сервис
+	// доступа: правила должны собираться в тестах без контроллеров.
+	openDoor func(ctx context.Context, controllerID uuid.UUID, doorID string) error
+	// haCall — вызвать действие Home Assistant для сущности. Адрес и токен
+	// знает служба Home Assistant, правила — только сущность.
+	haCall func(ctx context.Context, entityID, action string) error
 
 	mu       sync.RWMutex
 	rules    []domain.SecurityRule
@@ -45,6 +55,10 @@ type SecurityRuleEngine struct {
 	// cooldowns — время последнего срабатывания по ключу «правило|камера».
 	cooldownsMu sync.Mutex
 	cooldowns   map[string]time.Time
+	// plateCooldowns — то же по ключу «правило|номер»: один проезд даёт
+	// несколько чтений номера, и действовать на каждое нельзя (таблица
+	// отдельная, чтобы пауза по номеру не зависела от паузы по камере).
+	plateCooldowns map[string]time.Time
 	// grants — момент последнего законного открытия двери по ключу
 	// «контроллер|дверь». Нужен условию «дверь открыта без прохода»:
 	// собственную память, а не запрос в журнал, потому что контроллеры
@@ -67,12 +81,27 @@ const doorGrantWindow = 30 * time.Second
 // NewSecurityRuleEngine создаёт движок правил.
 func NewSecurityRuleEngine(db *pgxpool.Pool, security *SecurityService) *SecurityRuleEngine {
 	return &SecurityRuleEngine{
-		db:        db,
-		security:  security,
-		cooldowns: make(map[string]time.Time),
-		grants:    make(map[string]time.Time),
-		recent:    make(map[string]time.Time),
+		db:             db,
+		security:       security,
+		cooldowns:      make(map[string]time.Time),
+		plateCooldowns: make(map[string]time.Time),
+		grants:         make(map[string]time.Time),
+		recent:         make(map[string]time.Time),
 	}
+}
+
+// WithDoorOpener подключает открытие двери СКУД — действие правил по номеру
+// и по другим событиям.
+func (e *SecurityRuleEngine) WithDoorOpener(fn func(ctx context.Context, controllerID uuid.UUID, doorID string) error) *SecurityRuleEngine {
+	e.openDoor = fn
+	return e
+}
+
+// WithHomeAssistant подключает вызов действий Home Assistant (реле ворот,
+// кнопки, сценарии).
+func (e *SecurityRuleEngine) WithHomeAssistant(fn func(ctx context.Context, entityID, action string) error) *SecurityRuleEngine {
+	e.haCall = fn
+	return e
 }
 
 // WithActions подключает исполнителей действий.
@@ -115,7 +144,9 @@ func (e *SecurityRuleEngine) List(ctx context.Context) ([]domain.SecurityRule, e
 	}
 	rows, err := e.db.Query(ctx, `
 		SELECT id, name, mode_codes, zone_ids, source, object_classes,
-		       match_types, actions, cooldown_sec, active, created_at
+		       match_types, plate_patterns, plate_cooldown_sec, any_mode,
+		       camera_ids, colors, weekdays, time_from, time_to,
+		       actions, cooldown_sec, active, created_at
 		FROM security_rules ORDER BY active DESC, name`)
 	if err != nil {
 		return nil, err
@@ -127,7 +158,9 @@ func (e *SecurityRuleEngine) List(ctx context.Context) ([]domain.SecurityRule, e
 		var r domain.SecurityRule
 		var actionsRaw []byte
 		if err := rows.Scan(&r.ID, &r.Name, &r.ModeCodes, &r.ZoneIDs, &r.Source,
-			&r.ObjectClasses, &r.MatchTypes, &actionsRaw, &r.CooldownSec,
+			&r.ObjectClasses, &r.MatchTypes, &r.PlatePatterns, &r.PlateCooldownSec,
+			&r.AnyMode, &r.CameraIDs, &r.Colors, &r.Weekdays, &r.TimeFrom, &r.TimeTo,
+			&actionsRaw, &r.CooldownSec,
 			&r.Active, &r.CreatedAt); err != nil {
 			return nil, err
 		}
@@ -147,6 +180,18 @@ func (e *SecurityRuleEngine) List(ctx context.Context) ([]domain.SecurityRule, e
 		}
 		if r.MatchTypes == nil {
 			r.MatchTypes = []string{}
+		}
+		if r.PlatePatterns == nil {
+			r.PlatePatterns = []string{}
+		}
+		if r.CameraIDs == nil {
+			r.CameraIDs = []uuid.UUID{}
+		}
+		if r.Colors == nil {
+			r.Colors = []string{}
+		}
+		if r.Weekdays == nil {
+			r.Weekdays = []int{}
 		}
 		out = append(out, r)
 	}
@@ -181,6 +226,60 @@ func (e *SecurityRuleEngine) SaveRule(ctx context.Context, id uuid.UUID, rule do
 	if rule.MatchTypes == nil {
 		rule.MatchTypes = []string{}
 	}
+	// Номера и шаблоны приводим к одному виду сразу: OCR пишет латиницей,
+	// человек вводит кириллицей, и без приведения условие не совпало бы.
+	// Пустые после чистки элементы выбрасываем, чтобы «лишняя запятая» не
+	// превращалась в шаблон, который никогда не сработает.
+	patterns := make([]string, 0, len(rule.PlatePatterns))
+	for _, p := range rule.PlatePatterns {
+		if n := textsearch.PlateNorm(p); n != "" {
+			patterns = append(patterns, n)
+		}
+	}
+	rule.PlatePatterns = patterns
+	if rule.PlateCooldownSec < 0 {
+		rule.PlateCooldownSec = 0
+	}
+	// Цвета и дни недели — к одному виду: цвет детектор пишет строчными
+	// латинскими, а день недели вне диапазона 0–6 никогда не совпадёт с
+	// настоящим днём и молча отключил бы сценарий.
+	colors := make([]string, 0, len(rule.Colors))
+	for _, c := range rule.Colors {
+		if v := strings.ToLower(strings.TrimSpace(c)); v != "" {
+			colors = append(colors, v)
+		}
+	}
+	rule.Colors = colors
+	if rule.CameraIDs == nil {
+		rule.CameraIDs = []uuid.UUID{}
+	}
+	days := make([]int, 0, len(rule.Weekdays))
+	for _, d := range rule.Weekdays {
+		if d >= 0 && d <= 6 && !containsInt(days, d) {
+			days = append(days, d)
+		}
+	}
+	rule.Weekdays = days
+	if rule.TimeFrom != "" {
+		v, err := normalizeHHMM(strings.TrimSpace(rule.TimeFrom))
+		if err != nil {
+			return domain.SecurityRule{}, fmt.Errorf("начало окна: %w", err)
+		}
+		rule.TimeFrom = v
+	}
+	if rule.TimeTo != "" {
+		v, err := normalizeHHMM(strings.TrimSpace(rule.TimeTo))
+		if err != nil {
+			return domain.SecurityRule{}, fmt.Errorf("конец окна: %w", err)
+		}
+		rule.TimeTo = v
+	}
+	if (rule.TimeFrom == "") != (rule.TimeTo == "") {
+		return domain.SecurityRule{}, fmt.Errorf("окно времени задайте целиком: и начало, и конец")
+	}
+	if err := validateRuleActions(rule.Actions); err != nil {
+		return domain.SecurityRule{}, err
+	}
 
 	actions, err := json.Marshal(rule.Actions)
 	if err != nil {
@@ -191,12 +290,17 @@ func (e *SecurityRuleEngine) SaveRule(ctx context.Context, id uuid.UUID, rule do
 		err = e.db.QueryRow(ctx, `
 			INSERT INTO security_rules
 				(name, mode_codes, zone_ids, source, object_classes, match_types,
+				 plate_patterns, plate_cooldown_sec, any_mode,
+				 camera_ids, colors, weekdays, time_from, time_to,
 				 actions, cooldown_sec, active)
-			VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+			        $15::jsonb, $16, $17)
 			RETURNING id, created_at`,
 			rule.Name, rule.ModeCodes, rule.ZoneIDs, rule.Source,
-			rule.ObjectClasses, rule.MatchTypes, actions, rule.CooldownSec,
-			rule.Active).Scan(&rule.ID, &rule.CreatedAt)
+			rule.ObjectClasses, rule.MatchTypes, rule.PlatePatterns,
+			rule.PlateCooldownSec, rule.AnyMode,
+			rule.CameraIDs, rule.Colors, rule.Weekdays, rule.TimeFrom, rule.TimeTo,
+			actions, rule.CooldownSec, rule.Active).Scan(&rule.ID, &rule.CreatedAt)
 		if err != nil {
 			return domain.SecurityRule{}, err
 		}
@@ -204,12 +308,17 @@ func (e *SecurityRuleEngine) SaveRule(ctx context.Context, id uuid.UUID, rule do
 		_, err = e.db.Exec(ctx, `
 			UPDATE security_rules
 			SET name = $2, mode_codes = $3, zone_ids = $4, source = $5,
-			    object_classes = $6, match_types = $7, actions = $8::jsonb,
-			    cooldown_sec = $9, active = $10
+			    object_classes = $6, match_types = $7,
+			    plate_patterns = $8, plate_cooldown_sec = $9, any_mode = $10,
+			    camera_ids = $11, colors = $12, weekdays = $13,
+			    time_from = $14, time_to = $15,
+			    actions = $16::jsonb, cooldown_sec = $17, active = $18
 			WHERE id = $1`,
 			id, rule.Name, rule.ModeCodes, rule.ZoneIDs, rule.Source,
-			rule.ObjectClasses, rule.MatchTypes, actions, rule.CooldownSec,
-			rule.Active)
+			rule.ObjectClasses, rule.MatchTypes, rule.PlatePatterns,
+			rule.PlateCooldownSec, rule.AnyMode,
+			rule.CameraIDs, rule.Colors, rule.Weekdays, rule.TimeFrom, rule.TimeTo,
+			actions, rule.CooldownSec, rule.Active)
 		if err != nil {
 			return domain.SecurityRule{}, err
 		}
@@ -218,6 +327,52 @@ func (e *SecurityRuleEngine) SaveRule(ctx context.Context, id uuid.UUID, rule do
 
 	e.invalidate()
 	return rule, nil
+}
+
+// containsInt сообщает, есть ли значение в списке целых.
+func containsInt(items []int, v int) bool {
+	for _, item := range items {
+		if item == v {
+			return true
+		}
+	}
+	return false
+}
+
+// validateRuleActions проверяет действия правила до сохранения.
+//
+// Ловим здесь, а не на срабатывании: правило с пустым адресом вебхука или
+// дверью без контроллера выглядело бы рабочим, но не делало бы ничего —
+// а оператор узнал бы об этом в самый неподходящий момент.
+func validateRuleActions(act domain.SecurityActions) error {
+	if act.OpenDoor != nil {
+		if act.OpenDoor.ControllerID == uuid.Nil {
+			return fmt.Errorf("для открытия двери выберите контроллер СКУД")
+		}
+		if strings.TrimSpace(act.OpenDoor.DoorID) == "" {
+			return fmt.Errorf("для открытия двери укажите номер двери")
+		}
+	}
+	if act.HTTP != nil {
+		url := strings.TrimSpace(act.HTTP.URL)
+		if url == "" {
+			return fmt.Errorf("для HTTP-действия укажите адрес")
+		}
+		if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+			return fmt.Errorf("адрес HTTP-действия должен начинаться с http:// или https://")
+		}
+		switch strings.ToUpper(strings.TrimSpace(act.HTTP.Method)) {
+		case "", "GET", "POST", "PUT", "PATCH":
+		default:
+			return fmt.Errorf("метод HTTP-действия не поддерживается: %q", act.HTTP.Method)
+		}
+	}
+	if act.HomeAssistant != nil {
+		if _, _, err := homeAssistantServiceFor(act.HomeAssistant.EntityID, act.HomeAssistant.Action); err != nil {
+			return fmt.Errorf("Home Assistant: %w", err)
+		}
+	}
+	return nil
 }
 
 // DeleteRule удаляет правило.
@@ -254,6 +409,8 @@ func (e *SecurityRuleEngine) Observe(ctx context.Context, ev natspkg.WatchEvent)
 		TriggerDetail: ev.TriggerDetail,
 		MatchedName:   ev.MatchedName,
 		PlateText:     ev.PlateText,
+		Color:         ev.Color,
+		VehicleColor:  ev.VehicleColor,
 		Snapshot:      ev.Snapshot,
 		Time:          ev.Time,
 	})
@@ -312,8 +469,14 @@ type ruleEvent struct {
 	TriggerDetail string
 	MatchedName   string
 	PlateText     string
-	Snapshot      []byte
-	Time          time.Time
+	// Color — цвет объекта от детектора (metadata.color), VehicleColor —
+	// цвет машины от модели атрибутов (metadata.vehicle_color). Оба
+	// приходит разными движками, и «белая машина» может быть заполена
+	// любым из них.
+	Color        string
+	VehicleColor string
+	Snapshot     []byte
+	Time         time.Time
 	// ACS не nil только для события доступа: в нём тип события, карта и
 	// дверь, по которым считаются условия СКУД.
 	ACS *domain.ACSEvent
@@ -337,10 +500,14 @@ func (e *SecurityRuleEngine) observe(ctx context.Context, ev ruleEvent) {
 	// Снято с охраны — правило не срабатывает, если оно явно не просило
 	// обратного. Иначе «сняли охрану» означало бы только снятие заголовка,
 	// а запись и озвучка продолжались бы.
+	//
+	// Исключение — правила any_mode (и явно включённые в «снято»): открытие
+	// ворот по своему номеру — сценарий, а не реакция на тревогу, и должен
+	// работать в любом режиме.
 	if mode.Code == domain.SecurityModeDisarmed {
 		explicit := false
 		for _, r := range rules {
-			if containsStr(r.ModeCodes, domain.SecurityModeDisarmed) {
+			if r.AnyMode || containsStr(r.ModeCodes, domain.SecurityModeDisarmed) {
 				explicit = true
 				break
 			}
@@ -351,13 +518,21 @@ func (e *SecurityRuleEngine) observe(ctx context.Context, ev ruleEvent) {
 	}
 
 	for _, rule := range rules {
-		if !rule.Active || !ruleMatchesMode(rule, mode.Code) {
+		if !rule.Active {
+			continue
+		}
+		if !rule.AnyMode && !ruleMatchesMode(rule, mode.Code) {
 			continue
 		}
 		if !e.ruleMatchesEvent(rule, ev) {
 			continue
 		}
 		if !e.cooldownAllows(rule, ev.CameraID) {
+			continue
+		}
+		// Пауза по номеру: один проезд даёт несколько чтений, и открывать
+		// ворота или дёргать вебхук на каждое чтение нельзя.
+		if !e.plateCooldownAllows(rule, ev.PlateText) {
 			continue
 		}
 		// Один внешний сигнал создаёт событие на каждой камере источника.
@@ -367,6 +542,7 @@ func (e *SecurityRuleEngine) observe(ctx context.Context, ev ruleEvent) {
 			continue
 		}
 		e.markCooldown(rule, ev.CameraID)
+		e.markPlateCooldown(rule, ev.PlateText)
 		e.apply(ctx, rule, ev)
 		log.Info().Str("rule", rule.Name).Str("camera", ev.CameraName).
 			Str("mode", mode.Code).Msg("охрана: правило сработало")
@@ -487,6 +663,32 @@ func (e *SecurityRuleEngine) ruleMatchesEvent(rule domain.SecurityRule, ev ruleE
 		if len(rule.MatchTypes) > 0 && !containsStr(rule.MatchTypes, ev.MatchType) {
 			return false
 		}
+	}
+
+	// Условие по номеру. Пустой список — реакции на конкретные номера нет.
+	// Без текста номера (человек, машина без чтения) условие не выполнено:
+	// иначе правило «А123ВС77 → открыть ворота» срабатывало бы на любого.
+	if len(rule.PlatePatterns) > 0 && !plateMatchesAny(ev.PlateText, rule.PlatePatterns) {
+		return false
+	}
+
+	// Камеры сценария: пусто — любая. Сравнение по ID, а не по имени:
+	// камеру могут переименовать, а событие остаётся её.
+	if len(rule.CameraIDs) > 0 && (ev.CameraID == uuid.Nil || !containsUUID(rule.CameraIDs, ev.CameraID)) {
+		return false
+	}
+
+	// Цвет объекта: «белая машина» — это цвет из детекции (white), а не
+	// номер. Сравниваем без учёта регистра и с обоими полями: общий color
+	// пишет детектор, vehicle_color — модель атрибутов машины.
+	if len(rule.Colors) > 0 && !colorMatchesAny(ev.Color, ev.VehicleColor, rule.Colors) {
+		return false
+	}
+
+	// Окно времени и дни недели — по местному времени сервера: оператор
+	// задаёт «с 8 до 20 по будням» в том же часовом поясе, в котором живёт.
+	if !ruleTimeMatches(rule, ev.Time) {
+		return false
 	}
 
 	if len(rule.ZoneIDs) > 0 {
@@ -700,6 +902,52 @@ func (e *SecurityRuleEngine) apply(ctx context.Context, rule domain.SecurityRule
 		}
 	}
 
+	if act.OpenDoor != nil && act.OpenDoor.ControllerID != uuid.Nil && e.openDoor != nil {
+		controllerID, doorID := act.OpenDoor.ControllerID, act.OpenDoor.DoorID
+		// Отдельная горутина: контроллер отвечает по сети до нескольких
+		// секунд, а задерживать обработку остальных событий из-за открытия
+		// ворот нельзя — номер уже прочитан, и другие события идут следом.
+		go func() {
+			if err := e.openDoor(context.Background(), controllerID, doorID); err != nil {
+				log.Warn().Err(err).Str("rule", rule.Name).
+					Str("controller", controllerID.String()).Str("door", doorID).
+					Msg("охрана: не удалось открыть дверь")
+				return
+			}
+			log.Info().Str("rule", rule.Name).Str("controller", controllerID.String()).
+				Str("door", doorID).Str("plate", ev.PlateText).
+				Msg("охрана: дверь открыта по правилу")
+		}()
+	}
+
+	if act.HTTP != nil && strings.TrimSpace(act.HTTP.URL) != "" {
+		action := *act.HTTP
+		// В горутине: внешний сервер может не ответить, а событие охраны
+		// не должно этого ждать.
+		go func() {
+			if err := runHTTPAction(action, ev, rule.Name); err != nil {
+				log.Warn().Err(err).Str("rule", rule.Name).Str("url", action.URL).
+					Msg("охрана: HTTP-действие не выполнено")
+			}
+		}()
+	}
+
+	if act.HomeAssistant != nil && e.haCall != nil && strings.TrimSpace(act.HomeAssistant.EntityID) != "" {
+		entityID, haAction := act.HomeAssistant.EntityID, act.HomeAssistant.Action
+		// Тоже в горутине: Home Assistant может думать над командой
+		// несколько секунд, а событие уже прочитано и идёт дальше.
+		go func() {
+			if err := e.haCall(context.Background(), entityID, haAction); err != nil {
+				log.Warn().Err(err).Str("rule", rule.Name).Str("entity", entityID).
+					Msg("охрана: действие Home Assistant не выполнено")
+				return
+			}
+			log.Info().Str("rule", rule.Name).Str("entity", entityID).
+				Str("action", haAction).Str("plate", ev.PlateText).
+				Msg("охрана: действие Home Assistant выполнено")
+		}()
+	}
+
 	if act.Webhook != nil {
 		// Вебхуки уже отправляются подписчикам на каждое событие детекции;
 		// отдельное действие оставлено под будущие сценарии и сейчас только
@@ -725,4 +973,213 @@ func containsUUID(items []uuid.UUID, v uuid.UUID) bool {
 		}
 	}
 	return false
+}
+
+// plateMatchesAny сообщает, подходит ли распознанный номер хотя бы под один
+// шаблон правила.
+//
+// Сравнение идёт через textsearch.PlateMatch: номера нормализуются
+// (кириллица → латиница, регистр, разделители), «*» означает любое число
+// символов. Своя нормализация здесь не нужна — она уже есть для поиска.
+func plateMatchesAny(plate string, patterns []string) bool {
+	if strings.TrimSpace(plate) == "" {
+		return false
+	}
+	for _, p := range patterns {
+		if textsearch.PlateMatch(plate, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// colorMatchesAny сообщает, подходит ли цвет события под список цветов
+// сценария.
+//
+// В событии цвет приходит из двух мест: общий color (детектор цвета
+// объекта) и vehicle_color (модель атрибутов машины). Сценарий задаётся
+// словами вроде «white» — совпадение по любому из полей, без учёта
+// регистра и пробелов.
+func colorMatchesAny(color, vehicleColor string, want []string) bool {
+	have := []string{strings.ToLower(strings.TrimSpace(color)), strings.ToLower(strings.TrimSpace(vehicleColor))}
+	for _, w := range want {
+		need := strings.ToLower(strings.TrimSpace(w))
+		if need == "" {
+			continue
+		}
+		for _, h := range have {
+			if h != "" && h == need {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ruleTimeMatches проверяет дни недели и окно суток сценария.
+//
+// Окно через полночь (22:00 → 06:00) и день недели по дню начала — то же
+// правило, что у расписания охраны (scheduleActiveAt), и реализация общая:
+// иначе «с пятницы вечера до субботы утра» понималось бы в двух местах
+// по-разному.
+func ruleTimeMatches(rule domain.SecurityRule, at time.Time) bool {
+	if len(rule.Weekdays) == 0 && rule.TimeFrom == "" && rule.TimeTo == "" {
+		return true
+	}
+	local := at.In(time.Local)
+
+	days := rule.Weekdays
+	if len(days) == 0 {
+		// Дни не заданы — окно действует каждый день.
+		days = []int{0, 1, 2, 3, 4, 5, 6}
+	}
+	if rule.TimeFrom == "" || rule.TimeTo == "" {
+		// Заданы только дни — проверяем только день недели.
+		return weekdayIncluded(days, int(local.Weekday()))
+	}
+	return scheduleActiveAt(domain.SecuritySchedule{
+		Weekdays:  days,
+		StartTime: rule.TimeFrom,
+		EndTime:   rule.TimeTo,
+	}, local)
+}
+
+// plateCooldownAllows отвечает, можно ли снова действовать по этому номеру.
+//
+// Пауза отдельная, а не общая: один проезд даёт несколько чтений номера, и
+// без неё ворота открывались бы на каждое чтение, а вебхук уходил бы
+// пачкой. Ключ — правило и номер (нормализованный, чтобы «А123ВС77» и
+// «A123BC77» считались одним номером).
+func (e *SecurityRuleEngine) plateCooldownAllows(rule domain.SecurityRule, plate string) bool {
+	if rule.PlateCooldownSec <= 0 || strings.TrimSpace(plate) == "" {
+		return true
+	}
+	key := rule.ID.String() + "|" + textsearch.PlateNorm(plate)
+	e.cooldownsMu.Lock()
+	defer e.cooldownsMu.Unlock()
+	if last, ok := e.plateCooldowns[key]; ok &&
+		time.Since(last) < time.Duration(rule.PlateCooldownSec)*time.Second {
+		return false
+	}
+	return true
+}
+
+func (e *SecurityRuleEngine) markPlateCooldown(rule domain.SecurityRule, plate string) {
+	if rule.PlateCooldownSec <= 0 || strings.TrimSpace(plate) == "" {
+		return
+	}
+	key := rule.ID.String() + "|" + textsearch.PlateNorm(plate)
+	e.cooldownsMu.Lock()
+	e.plateCooldowns[key] = time.Now()
+	e.cooldownsMu.Unlock()
+}
+
+// actionPlaceholders — значения подстановок в текстах действий.
+//
+// Те же имена, что в озвучке, плюс {time_iso}: в теле вебхука для Home
+// Assistant обычно нужен полный момент события, а не только «ЧЧ:ММ».
+func actionPlaceholders(ev ruleEvent) map[string]string {
+	return map[string]string{
+		"camera":   ev.CameraName,
+		"object":   ev.ObjectClass,
+		"name":     ev.MatchedName,
+		"plate":    ev.PlateText,
+		"time":     ev.Time.Format("15:04"),
+		"time_iso": ev.Time.Format(time.RFC3339),
+		"detail":   ev.TriggerDetail,
+	}
+}
+
+// renderActionText подставляет значения события в шаблон вида «{plate}».
+//
+// Это не шаблонизатор и не форматирование Go: подстановка ищется как есть,
+// поэтому фигурные скобки в JSON-теле не ломаются, а строка без подстановок
+// возвращается как есть.
+func renderActionText(text string, values map[string]string) string {
+	if text == "" || !strings.ContainsRune(text, '{') {
+		return text
+	}
+	for k, v := range values {
+		text = strings.ReplaceAll(text, "{"+k+"}", v)
+	}
+	return text
+}
+
+// urlValues — подстановки для вставки в адрес запроса.
+//
+// Значения кодируются как параметры запроса: имя камеры («на гараже») и
+// номер, набранный кириллицей, — обычное дело, а неэкранированные
+// не-ASCII байты в URL превращаются в ответ 400 от чужого сервера.
+func urlValues(values map[string]string) map[string]string {
+	out := make(map[string]string, len(values))
+	for k, v := range values {
+		out[k] = url.QueryEscape(v)
+	}
+	return out
+}
+
+// runHTTPAction выполняет HTTP-действие правила.
+//
+// Свой клиент на каждый вызов: у правила свой таймаут, а общий транспорт
+// пришлось бы настраивать под самый строгий случай. Тело ответа читаем и
+// выбрасываем — важно, что запрос дошёл, а за тело пусть отвечает
+// получатель. Ошибка возвращается, чтобы движок записал её в журнал.
+func runHTTPAction(act domain.SecurityHTTPAction, ev ruleEvent, ruleName string) error {
+	method := strings.ToUpper(strings.TrimSpace(act.Method))
+	if method == "" {
+		method = http.MethodPost
+	}
+	values := actionPlaceholders(ev)
+	// В адрес подставляем закодированные значения: имя камеры и номер
+	// бывают кириллицей, а в URL допустимы только байты ASCII — иначе
+	// сервер отвечает 400 (так и случилось с «на гараже» в {camera}).
+	url := renderActionText(strings.TrimSpace(act.URL), urlValues(values))
+	body := renderActionText(act.Body, values)
+
+	var reader io.Reader
+	if body != "" && method != http.MethodGet {
+		reader = strings.NewReader(body)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(),
+		time.Duration(actionTimeoutSec(act))*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, url, reader)
+	if err != nil {
+		return err
+	}
+	// Content-Type по умолчанию — JSON: и Home Assistant, и почти все
+	// вебхуки ждут разбор тела как JSON.
+	if body != "" && method != http.MethodGet {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range act.Headers {
+		req.Header.Set(k, renderActionText(v, values))
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("внешний сервер ответил кодом %d", resp.StatusCode)
+	}
+	log.Info().Str("rule", ruleName).Str("method", method).Str("url", url).
+		Int("status", resp.StatusCode).Msg("охрана: HTTP-действие выполнено")
+	return nil
+}
+
+// actionTimeoutSec — таймаут HTTP-действия: по умолчанию 5 секунд.
+//
+// Событие охраны не должно зависать из-за недоступного внешнего сервера:
+// 5 секунд — это уже заметная задержка, а дольше ждать смысла нет, потому
+// что запрос уходит в своей горутине и результат никому не показывается.
+func actionTimeoutSec(act domain.SecurityHTTPAction) int {
+	if act.TimeoutSec <= 0 {
+		return 5
+	}
+	if act.TimeoutSec > 60 {
+		return 60
+	}
+	return act.TimeoutSec
 }

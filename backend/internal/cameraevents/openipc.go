@@ -117,15 +117,20 @@ type platesResponse struct {
 }
 
 type plateRead struct {
-	Seq         int     `json:"seq"`
-	Text        string  `json:"text"`
-	Conf        float64 `json:"conf"`
-	Vehicle     float64 `json:"vehicle"`
-	Unconfirmed bool    `json:"unconfirmed"`
-	AgreedReads []struct {
-		T    float64 `json:"t"`
-		Conf float64 `json:"conf"`
-	} `json:"agreedReads"`
+	Seq         int               `json:"seq"`
+	Text        string            `json:"text"`
+	Conf        float64           `json:"conf"`
+	Vehicle     float64           `json:"vehicle"`
+	Unconfirmed bool              `json:"unconfirmed"`
+	AgreedReads []plateAgreedRead `json:"agreedReads"`
+}
+
+// plateAgreedRead — одно чтение из списка, которым камера сама
+// подтверждает номер. Нам из него нужно только время (секунды эпохи):
+// по нему ставится время события.
+type plateAgreedRead struct {
+	T    float64 `json:"t"`
+	Conf float64 `json:"conf"`
 }
 
 // pollPlates забирает новые чтения номеров у камеры.
@@ -227,9 +232,17 @@ func newPlateEvents(resp *platesResponse, lastSeq int) ([]Event, int) {
 			conf /= 100
 		}
 
-		at := time.Now()
-		if n := len(r.AgreedReads); n > 0 && r.AgreedReads[n-1].T > 0 {
-			at = time.Unix(int64(r.AgreedReads[n-1].T), 0)
+		// Время чтения камера отдаёт сама (t последнего согласованного
+		// чтения), но ему верим только после проверки: однажды оттуда
+		// пришло значение, дающее 2223 год (см. cameraTimeOrNow).
+		now := time.Now()
+		var agreed float64
+		if n := len(r.AgreedReads); n > 0 {
+			agreed = r.AgreedReads[n-1].T
+		}
+		at := now
+		if agreed > 0 {
+			at = cameraTimeOrNow(time.Unix(int64(agreed), 0), now)
 		}
 
 		out = append(out, Event{

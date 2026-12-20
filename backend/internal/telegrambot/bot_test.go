@@ -54,13 +54,13 @@ func (f fakeStore) RecentEvents(context.Context, time.Time, int) ([]Event, error
 
 // SearchEventsIn в заглушке отдаёт тот же список: проверяем маршрутизацию,
 // а не фильтр по камере.
-func (f fakeStore) SearchEventsIn(context.Context, string, time.Time, int, uuid.UUID) ([]Event, error) {
+func (f fakeStore) SearchEventsIn(context.Context, string, time.Time, time.Time, int, uuid.UUID) ([]Event, error) {
 	return f.events, nil
 }
 
 // SearchEvents в заглушке ищет по тому же предзаданному списку: проверяем
 // маршрутизацию вопросов, а не SQL.
-func (f fakeStore) SearchEvents(context.Context, string, time.Time, int) ([]Event, error) {
+func (f fakeStore) SearchEvents(context.Context, string, time.Time, time.Time, int) ([]Event, error) {
 	return f.events, nil
 }
 

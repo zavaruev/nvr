@@ -91,10 +91,12 @@ func (h *RecognitionHandler) CreateFace(w http.ResponseWriter, r *http.Request) 
 
 	// Вектор считаем по загруженному снимку: без него лицо попадает
 	// в справочник, но в распознавании не участвует — оператор видит
-	// «без биометрии» и не понимает, почему.
+	// «без биометрии» и не понимает, почему. Заодно берём вырезанное
+	// лицо — его и сохраняем эталоном вместо присланного кадра.
 	embedding := req.Embedding
+	var faceCrop []byte
 	if len(embedding) == 0 {
-		embedding = h.embedPhotoBase64(r.Context(), req.PhotoBase64)
+		embedding, faceCrop = h.embedPhotoBase64(r.Context(), req.PhotoBase64)
 	}
 
 	if err := h.repo.CreateFace(r.Context(), face, embedding); err != nil {
@@ -104,7 +106,9 @@ func (h *RecognitionHandler) CreateFace(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Снимок сохраняем после создания записи: его путь привязан к ID лица.
-	if err := h.saveReferencePhoto(r, "faces", face.ID, req.PhotoBase64); err != nil {
+	// Если детектор вернул вырезанное лицо — эталоном станет оно, а не
+	// кадр целиком: на общем плане лица бывает 20–100 пикселей.
+	if err := h.saveReferencePhotoData(r, "faces", face.ID, req.PhotoBase64, faceCrop); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -133,10 +137,13 @@ func (h *RecognitionHandler) UpdateFace(w http.ResponseWriter, r *http.Request) 
 
 	// Новый снимок — новая биометрия: старый вектор описывает другое фото,
 	// и узнавать по нему человека нельзя. Считаем заранее, чтобы запись и
-	// вектор обновлялись одним запросом.
+	// вектор обновлялись одним запросом. Заодно берём вырезанное лицо —
+	// им и заменяем эталонный снимок.
+	var faceCrop []byte
 	if req.PhotoBase64 != nil && len(req.Embedding) == 0 {
-		if embedding := h.embedPhotoBase64(r.Context(), *req.PhotoBase64); len(embedding) > 0 {
+		if embedding, crop := h.embedPhotoBase64(r.Context(), *req.PhotoBase64); len(embedding) > 0 {
 			req.Embedding = embedding
+			faceCrop = crop
 		}
 	}
 	// Сопоставление берёт максимум по сэмплам, поэтому старые кадры победили
@@ -155,7 +162,7 @@ func (h *RecognitionHandler) UpdateFace(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if req.PhotoBase64 != nil {
-		if err := h.saveReferencePhoto(r, "faces", id, *req.PhotoBase64); err != nil {
+		if err := h.saveReferencePhotoData(r, "faces", id, *req.PhotoBase64, faceCrop); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
@@ -562,9 +569,10 @@ func (h *RecognitionHandler) Stats(w http.ResponseWriter, r *http.Request) {
 //
 // Пустой результат — не ошибка: снимок сохраняется в любом случае, а
 // биометрию оператор досчитает кнопкой («без биометрии» в карточке).
-func (h *RecognitionHandler) embedPhotoBase64(ctx context.Context, photoBase64 string) []float32 {
+// Второй результат — вырезанное лицо (эталон), nil, если детектор его не дал.
+func (h *RecognitionHandler) embedPhotoBase64(ctx context.Context, photoBase64 string) ([]float32, []byte) {
 	if h.faceEmbedder == nil || photoBase64 == "" {
-		return nil
+		return nil, nil
 	}
 	// Клиент может прислать data-URL — отделяем префикс.
 	if idx := strings.Index(photoBase64, ","); idx >= 0 && strings.HasPrefix(photoBase64, "data:") {
@@ -572,23 +580,35 @@ func (h *RecognitionHandler) embedPhotoBase64(ctx context.Context, photoBase64 s
 	}
 	data, err := base64.StdEncoding.DecodeString(photoBase64)
 	if err != nil || len(data) == 0 {
-		return nil
+		return nil, nil
 	}
-	embedding, err := h.faceEmbedder.EmbedFace(ctx, data)
+	embedding, crop, err := h.faceEmbedder.EmbedFace(ctx, data)
 	if err != nil {
 		log.Warn().Err(err).Msg("лицо: не удалось посчитать биометрию по снимку")
-		return nil
+		return nil, nil
 	}
-	return embedding
+	return embedding, crop
+}
+
+// saveReferencePhotoData сохраняет эталонный снимок: вырезанное лицо от
+// детектора, а если его нет (старый детектор или лицо не нашлось) —
+// присланный base64 целиком.
+//
+// Почему кроп, а не то, что прислал клиент: клиент присылает кадр — из
+// карточки события это общий план камеры, где лицо занимает 20–100 пикселей.
+// В справочнике же должен лежать портрет: по нему оператор видит, кого
+// назвал, и по нему же можно пересчитать вектор.
+func (h *RecognitionHandler) saveReferencePhotoData(r *http.Request, kind string, id uuid.UUID, photoBase64 string, crop []byte) error {
+	if len(crop) > 0 {
+		return h.saveReferencePhotoBytes(r.Context(), kind, id, crop)
+	}
+	return h.saveReferencePhoto(r, kind, id, photoBase64)
 }
 
 // saveReferencePhoto сохраняет эталонный снимок и привязывает его к записи.
 func (h *RecognitionHandler) saveReferencePhoto(r *http.Request, kind string, id uuid.UUID, photoBase64 string) error {
 	if photoBase64 == "" {
 		return nil
-	}
-	if h.storage == nil {
-		return errors.New("хранилище недоступно")
 	}
 
 	// Клиент может прислать data-URL целиком — отделяем префикс.
@@ -603,17 +623,27 @@ func (h *RecognitionHandler) saveReferencePhoto(r *http.Request, kind string, id
 	if len(data) > 8<<20 {
 		return errors.New("снимок слишком большой (максимум 8 МБ)")
 	}
+	return h.saveReferencePhotoBytes(r.Context(), kind, id, data)
+}
 
-	path, err := h.storage.SaveReferencePhoto(r.Context(), kind, id, data)
+// saveReferencePhotoBytes сохраняет готовые байты эталонного снимка.
+func (h *RecognitionHandler) saveReferencePhotoBytes(ctx context.Context, kind string, id uuid.UUID, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if h.storage == nil {
+		return errors.New("хранилище недоступно")
+	}
+	path, err := h.storage.SaveReferencePhoto(ctx, kind, id, data)
 	if err != nil {
 		return err
 	}
 
 	switch kind {
 	case "faces":
-		return h.repo.UpdateFacePhoto(r.Context(), id, path)
+		return h.repo.UpdateFacePhoto(ctx, id, path)
 	case "plates":
-		return h.repo.UpdatePlatePhoto(r.Context(), id, path)
+		return h.repo.UpdatePlatePhoto(ctx, id, path)
 	}
 	return nil
 }

@@ -182,31 +182,6 @@ func (s *StorageService) SaveReferencePhoto(ctx context.Context, kind string, id
 	}
 }
 
-// DeleteStoredFile удаляет файл по сохранённому пути.
-//
-// Нужен, когда удаляют сэмпл лица: строка в базе без файла безвредна, а файл
-// без строки копится на диске годами и в карточке уже не виден. Ошибка
-// возвращается, но вызывающий её только журналирует: удаление строки важнее.
-func (s *StorageService) DeleteStoredFile(ctx context.Context, storedPath string) error {
-	if storedPath == "" {
-		return nil
-	}
-	if strings.HasPrefix(storedPath, "local:") {
-		path := strings.TrimPrefix(storedPath, "local:")
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		return nil
-	}
-	if strings.HasPrefix(storedPath, "minio:") {
-		if s.videoRepo == nil {
-			return fmt.Errorf("minio недоступен")
-		}
-		return s.videoRepo.Delete(ctx, strings.TrimPrefix(storedPath, "minio:"))
-	}
-	return fmt.Errorf("неизвестный формат пути: %s", storedPath)
-}
-
 // ReadStoredFile отдаёт содержимое файла по сохранённому пути
 // (`minio:<key>` или `local:<abspath>`). Нужен для показа эталонных снимков
 // через бэкенд: presigned-ссылка MinIO привязана к Host и не работает извне.
@@ -243,6 +218,38 @@ func saveLocal(basePath, key string, data []byte) (string, error) {
 		return "", fmt.Errorf("write %q: %w", full, err)
 	}
 	return "local:" + full, nil
+}
+
+// DeleteStoredFile удаляет файл по сохранённому пути (`minio:<key>` или
+// `local:<abspath>`).
+//
+// Нужен ручному удалению события из журнала: без него файл снимка остаётся
+// в хранилище навсегда — очистка по сроку его уже не найдёт (строки в базе
+// больше нет). Ошибку возвращаем, а не глотаем: вызывающий сам решает,
+// считать ли её фатальной (метаданные к этому моменту уже удалены).
+// Тот же помощник удаляет файлы сэмплов лиц (face_integration): строка в
+// базе без файла безвредна, а файл без строки копится на диске годами.
+func (s *StorageService) DeleteStoredFile(ctx context.Context, storedPath string) error {
+	if storedPath == "" {
+		return nil
+	}
+	switch {
+	case strings.HasPrefix(storedPath, "minio:"):
+		if s == nil || s.videoRepo == nil {
+			return fmt.Errorf("minio недоступен")
+		}
+		return s.videoRepo.Delete(ctx, strings.TrimPrefix(storedPath, "minio:"))
+	case strings.HasPrefix(storedPath, "local:"):
+		p := strings.TrimPrefix(storedPath, "local:")
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		// Пустые каталоги камеры/даты тоже убираем, иначе они копятся
+		// после каждого удалённого кадра.
+		pruneEmptyDirs(filepath.Dir(p))
+		return nil
+	}
+	return fmt.Errorf("неизвестный путь хранилища: %s", storedPath)
 }
 
 // ReadLocalSnapshot читает файл из локального хранилища (для отдачи клиенту).

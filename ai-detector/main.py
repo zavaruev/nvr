@@ -860,14 +860,17 @@ async def main():
             nparr = np.frombuffer(raw, np.uint8).copy()
             img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
             if img is None:
-                return None
+                return None, b""
             probes = recognizer.detect(img)
             if not probes:
-                return None
+                return None, b""
             # Самое крупное лицо: на общем кадре мелкие — фон.
-            return max(probes, key=lambda p: p.bbox["w"] * p.bbox["h"])
+            probe = max(probes, key=lambda p: p.bbox["w"] * p.bbox["h"])
+            # Кроп с запасом — эталонный снимок в справочнике вместо
+            # кадра целиком: на кадре с камеры лица бывает 20–100 пикселей.
+            return probe, recognizer.crop_face(img, probe)
 
-        probe = await asyncio.get_running_loop().run_in_executor(None, work)
+        probe, crop = await asyncio.get_running_loop().run_in_executor(None, work)
         if probe is None:
             await msg.respond(json.dumps({"found": False}).encode())
             return
@@ -875,6 +878,9 @@ async def main():
             "found": True,
             "dim": len(probe.embedding),
             "vector": probe.embedding,
+            # JPEG лица с запасом в base64; пустая строка — не вырезалось
+            # (старый ответ без кропа тоже допустим — там поля нет).
+            "crop": base64.b64encode(crop).decode("ascii") if crop else "",
         }).encode())
 
     await nc.subscribe("ai.face.embed", cb=handle_face_embed)

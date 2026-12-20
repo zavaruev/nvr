@@ -1,6 +1,9 @@
 package cameraevents
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 // Чтение номера камерой: камера присылает готовый текст, серверу остаётся
 // записать событие. Формат взят из её веб-клиента (mj-plates.js): поля
@@ -99,6 +102,34 @@ func TestNewPlateEvents(t *testing.T) {
 	}
 	if ev.Metadata["read_seq"] != 11 {
 		t.Errorf("read_seq = %v", ev.Metadata["read_seq"])
+	}
+}
+
+// Время чтения приходит от камеры, но однажды в нём оказалось значение,
+// дающее 27.03.2223 (16.12.2026, «на гараже»). Такое событие уезжает в
+// конец журнала и шкалы архива. Время камеры берём, только если оно
+// правдоподобно; иначе ставим момент приёма.
+func TestNewPlateEventsCameraTime(t *testing.T) {
+	at := time.Now().Add(-2 * time.Minute).Truncate(time.Second)
+
+	good := []plateRead{{Seq: 1, Text: "А001АА77", AgreedReads: []plateAgreedRead{{T: float64(at.Unix())}}}}
+	events, _ := newPlateEvents(&platesResponse{Newest: 1, Reads: good}, 0)
+	if len(events) != 1 {
+		t.Fatalf("ожидалось одно событие, получено %d", len(events))
+	}
+	if got := time.Unix(int64(events[0].Timestamp), 0); !got.Equal(at) {
+		t.Errorf("время события = %v, ожидалось время камеры %v", got, at)
+	}
+
+	// То самое значение со стенда: 7991277596 секунд эпохи.
+	bad := []plateRead{{Seq: 2, Text: "Е267УМ147", AgreedReads: []plateAgreedRead{{T: 7991277596}}}}
+	events, _ = newPlateEvents(&platesResponse{Newest: 2, Reads: bad}, 1)
+	if len(events) != 1 {
+		t.Fatalf("ожидалось одно событие, получено %d", len(events))
+	}
+	ts := time.Unix(int64(events[0].Timestamp), 0)
+	if d := time.Since(ts); d > time.Minute || d < -time.Minute {
+		t.Errorf("неправдоподобное время камеры попало в событие: %v", ts)
 	}
 }
 

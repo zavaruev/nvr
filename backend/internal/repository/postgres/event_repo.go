@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nvr/backend/internal/domain"
+	"github.com/nvr/backend/internal/textsearch"
 	"github.com/rs/zerolog/log"
 )
 
@@ -79,8 +81,9 @@ func (r *EventRepo) List(ctx context.Context, cameraID *uuid.UUID, cameraIDs []u
 		argIdx++
 	}
 
-	// Поиск по распознанному номеру и по имени из справочника. Номер хранится
-	// в метаданных события (ключ plate_text), имя — в отдельной колонке.
+	// Поиск по распознанному номеру, по имени из справочника и по описанию
+	// кадра. Номер хранится в метаданных события (ключ plate_text), имя —
+	// в отдельной колонке, описание — в event_captions.
 	//
 	// Сравнение по шаблону «содержит»: оператор помнит фрагмент номера
 	// («147», «АА47»), а не строку целиком. На десятках тысяч записей это
@@ -89,18 +92,47 @@ func (r *EventRepo) List(ctx context.Context, cameraID *uuid.UUID, cameraIDs []u
 	// Класс объекта ищется тем же шаблоном: в архиве оператор пишет «машина»
 	// или «person», и это должно находить события, даже если точный фильтр
 	// по классу не задан.
+	//
+	// Описание кадра ищется полнотекстовым поиском (колонка ec.fts — это
+	// to_tsvector('russian', text)). ILIKE здесь не годится: человек пишет
+	// «красная машина», а в описании оно в другом падеже («Белый
+	// автомобиль, дом с башней, забор, снег»), и точное вхождение фразы
+	// не находило ничего. FTS приводит слова к основе и не зависит от падежа.
 	if search != "" {
 		pattern := "%" + search + "%"
-		where += " AND (object_class ILIKE $" + itoa(argIdx) +
-			" OR metadata->>'plate_text' ILIKE $" + itoa(argIdx) +
-			" OR COALESCE(matched_name, '') ILIKE $" + itoa(argIdx) + ")"
 		args = append(args, pattern)
+		ph := itoa(argIdx)
 		argIdx++
+		cond := " AND (object_class ILIKE $" + ph +
+			" OR metadata->>'plate_text' ILIKE $" + ph +
+			" OR COALESCE(matched_name, '') ILIKE $" + ph
+		// Запрос с цифрой — номер: к нему два особых правила.
+		//
+		// 1) Номер, набранный кириллицей («к136тк147»), в данных лежит
+		//    латиницей (K136TK147) — без второго варианта поиск не находил
+		//    ничего.
+		// 2) Описание кадра (FTS) для номера не ищем: цифры в подписи дали бы
+		//    случайные кадры («дом 136» и т. п.).
+		if strings.ContainsAny(search, "0123456789") {
+			if latin := textsearch.PlateLatin(search); latin != "" {
+				cond += " OR metadata->>'plate_text' ILIKE $" + itoa(argIdx)
+				args = append(args, "%"+latin+"%")
+				argIdx++
+			}
+		} else {
+			cond += " OR ec.fts @@ plainto_tsquery('russian', $" + ph + ")"
+		}
+		cond += ")"
+		where += cond
 	}
 
 	// Total count
+	//
+	// Соединение с event_captions нужно и здесь: условие поиска ссылается
+	// на ec.fts, а без JOIN подсчёт падал бы с «missing FROM-clause entry».
 	var total int64
-	countQuery := "SELECT COUNT(*) FROM detection_events " + where
+	countQuery := "SELECT COUNT(*) FROM detection_events e " +
+		"LEFT JOIN event_captions ec ON ec.event_id = e.id " + where
 	if err := r.db.QueryRow(ctx, countQuery, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
@@ -114,7 +146,7 @@ func (r *EventRepo) List(ctx context.Context, cameraID *uuid.UUID, cameraIDs []u
 		COALESCE(e.metadata,'{}'),
 		COALESCE(c.name, '') as camera_name,
 		COALESCE(e.match_type,'unknown'), e.matched_id, COALESCE(e.matched_name,''),
-		COALESCE(ec.text, ''), COALESCE(e.triggers, '[]')
+		COALESCE(ec.text, ''), COALESCE(e.triggers, '[]'), e.protected
 		FROM detection_events e
 		LEFT JOIN cameras c ON c.id = e.camera_id
 		LEFT JOIN event_captions ec ON ec.event_id = e.id ` + where +
@@ -134,7 +166,7 @@ func (r *EventRepo) List(ctx context.Context, cameraID *uuid.UUID, cameraIDs []u
 		if err := rows.Scan(&ev.ID, &ev.CameraID, &ev.Timestamp, &ev.ObjectClass,
 			&ev.EventKind, &ev.Confidence, &bbox, &ev.TrackID, &ev.SnapshotPath, &ev.ThumbnailPath,
 			&metadata, &ev.CameraName, &ev.MatchType, &ev.MatchedID, &ev.MatchedName,
-			&ev.Caption, &triggers); err != nil {
+			&ev.Caption, &triggers, &ev.Protected); err != nil {
 			// Ошибку не глотаем молча: без лога причина «пустого списка»
 			// при ненулевом total неочевидна.
 			log.Warn().Err(err).Msg("не удалось прочитать событие детекции")
@@ -182,7 +214,7 @@ func (r *EventRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Detectio
 		COALESCE(e.metadata,'{}'),
 		COALESCE(c.name, '') as camera_name,
 		COALESCE(e.match_type,'unknown'), e.matched_id, COALESCE(e.matched_name,''),
-		COALESCE(ec.text, ''), COALESCE(e.triggers, '[]')
+		COALESCE(ec.text, ''), COALESCE(e.triggers, '[]'), e.protected
 		FROM detection_events e
 		LEFT JOIN cameras c ON c.id = e.camera_id
 		LEFT JOIN event_captions ec ON ec.event_id = e.id
@@ -190,7 +222,7 @@ func (r *EventRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Detectio
 	`, id).Scan(&ev.ID, &ev.CameraID, &ev.Timestamp, &ev.ObjectClass,
 		&ev.EventKind, &ev.Confidence, &bbox, &ev.TrackID, &ev.SnapshotPath, &ev.ThumbnailPath,
 		&metadata, &ev.CameraName, &ev.MatchType, &ev.MatchedID, &ev.MatchedName,
-		&ev.Caption, &triggers)
+		&ev.Caption, &triggers, &ev.Protected)
 	if err != nil {
 		return nil, err
 	}
@@ -208,4 +240,30 @@ func (r *EventRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Detectio
 
 func itoa(i int) string {
 	return strconv.Itoa(i)
+}
+
+// SetProtected включает или снимает у события защиту от удаления.
+//
+// Отдельный метод, а не общий Update: у события меняется ровно один
+// признак, и затирать им остальные поля (их пишет детектор) нельзя.
+// false при ошибке «не найдено» нужен вызывающему, чтобы отличить
+// несуществующее событие от сбоя базы.
+func (r *EventRepo) SetProtected(ctx context.Context, id uuid.UUID, protected bool) (bool, error) {
+	tag, err := r.db.Exec(ctx,
+		`UPDATE detection_events SET protected = $2 WHERE id = $1`, id, protected)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// Delete удаляет событие. Подписи, лица, атрибуты и векторы уходят
+// каскадом внешних ключей, поэтому отдельно их удалять не нужно.
+// false — события не было (уже удалено кем-то другим).
+func (r *EventRepo) Delete(ctx context.Context, id uuid.UUID) (bool, error) {
+	tag, err := r.db.Exec(ctx, `DELETE FROM detection_events WHERE id = $1`, id)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }

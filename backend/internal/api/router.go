@@ -87,11 +87,25 @@ type RouterConfig struct {
 	// Отдельно от CameraSvc: тот работает с нашей базой, этот — с самим
 	// устройством. Разные предметы и разные причины отказа.
 	CameraAPISvc *service.CameraAPIService
-	FirmwareSvc  *service.FirmwareService
-	UserRepo     *postgres.UserRepo
-	JWTSecret    string
-	WGManager    *tunnel.WireGuardManager
-	DB           *pgxpool.Pool
+	// CameraFirmwareSvc — обновление прошивок камер OpenIPC и хранилище
+	// образов. Отдельно от FirmwareSvc: тот раздаёт образы контроллерам
+	// СКУД по своему протоколу, у камер штатный апдейтер sysupgrade.
+	CameraFirmwareSvc *service.CameraFirmwareService
+	// CameraBackupSvc — резервные копии настроек камер (перед обновлением
+	// прошивки копия обязательна: обновление может сбросить настройки).
+	CameraBackupSvc *service.CameraBackupService
+	// CameraSIPSvc — SIP на камерах OpenIPC: состояние и перевод на наш
+	// сервер одной кнопкой из карточки камеры.
+	CameraSIPSvc *service.CameraSIPService
+	// CameraSDSvc — SD-карта в самой камере: состояние, запись и клипы на
+	// карте. Отдельно от архива на сервере: другой носитель и другой
+	// владелец файлов.
+	CameraSDSvc *service.CameraSDService
+	FirmwareSvc *service.FirmwareService
+	UserRepo    *postgres.UserRepo
+	JWTSecret   string
+	WGManager   *tunnel.WireGuardManager
+	DB          *pgxpool.Pool
 	// Go2rtcAPI — адрес API медиасервера со схемой: через него бэкенд
 	// проксирует HLS-запросы браузера.
 	Go2rtcAPI string
@@ -215,6 +229,9 @@ type RouterConfig struct {
 	// PublicURL — адрес сервера, доступный устройствам. Он прописывается
 	// в трубках при автонастройке (см. ProvisionDevice).
 	PublicURL string
+	// FirmwareBaseURL — адрес сервера, по которому камеры скачивают
+	// загруженные нами образы прошивок (sysupgrade --url).
+	FirmwareBaseURL string
 	// AsteriskWSPort — порт SIP over WebSocket. Приложение получает его
 	// вместе со своим номером и паролем: другого способа подключиться к
 	// Asterisk у него нет.
@@ -323,6 +340,9 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	if cfg.CaptionStats != nil {
 		eventH.WithCaptions(cfg.CaptionStats)
 	}
+	if cfg.StorageSvc != nil {
+		eventH = eventH.WithStorage(cfg.StorageSvc)
+	}
 
 	// Подсистема доступа: владельцы карт, группы и двери.
 	// Отдельный обработчик, потому что это другая предметная область —
@@ -343,6 +363,27 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	switchH := handlers.NewSwitchHandler(cfg.SwitchSvc)
 	// Доступ к камерам по их собственным протоколам.
 	cameraAPIH := handlers.NewCameraAPIHandler(cfg.CameraAPISvc)
+	// Прошивки камер: адрес для скачивания образа камерой — из настройки,
+	// PUBLIC_URL или (если ничего не задано) из адреса запроса.
+	camFwBase := cfg.FirmwareBaseURL
+	if camFwBase == "" {
+		camFwBase = cfg.PublicURL
+	}
+	camFwH := handlers.NewCameraFirmwareHandler(cfg.CameraFirmwareSvc).WithBaseURL(camFwBase)
+	// Резервные копии настроек камер: снять, посмотреть, восстановить.
+	camBkH := handlers.NewCameraBackupHandler(cfg.CameraBackupSvc)
+	var camSipH *handlers.CameraSIPHandler
+	if cfg.CameraSIPSvc != nil {
+		camSipH = handlers.NewCameraSIPHandler(cfg.CameraSIPSvc)
+	}
+	// Карта памяти камеры: состояние карты, запись на неё и клипы на карте.
+	var camSDH *handlers.CameraSDHandler
+	if cfg.CameraSDSvc != nil {
+		camSDH = handlers.NewCameraSDHandler(cfg.CameraSDSvc)
+	}
+	if cfg.CameraBackupSvc != nil {
+		camFwH = camFwH.WithBackups(cfg.CameraBackupSvc)
+	}
 	// Домофония: абоненты, группы вызова и правила — отдельная подсистема.
 	// Настройщик устройств нужен и без репозитория: он ходит по сети
 	// к самим трубкам, а не в базу.
@@ -403,6 +444,9 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	recH = recH.WithGuard(accessGuard)
 	snapH = snapH.WithGuard(accessGuard)
 	archiveH = archiveH.WithGuard(accessGuard)
+	if camSDH != nil {
+		camSDH = camSDH.WithGuard(accessGuard)
+	}
 	// СКУД: контроллеры, двери и журнал проходов.
 	acsH = acsH.WithGuard(accessGuard)
 	acsAccessH = acsAccessH.WithGuard(accessGuard)
@@ -462,6 +506,10 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		postgres.NewRecognitionRepo(cfg.DB), cfg.VoiceEmbedder, cfg.VoiceSvc)
 
 	settingsRepo := postgres.NewDetectionSettingsRepo(cfg.DB)
+
+	// Home Assistant: адрес и долгосрочный токен для действий сценариев
+	// (реле ворот, кнопки) и список его сущностей для выбора.
+	homeAssistH := handlers.NewHomeAssistantHandler(service.NewHomeAssistantService(cfg.DB))
 
 	// Голосовое общение в Telegram: свои настройки (отвечать голосом,
 	// каким голосом, кому можно спрашивать) и проверка связи, проходящая
@@ -571,6 +619,12 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		w.Write([]byte(`{"status":"ok"}`))
 	}
 	r.Get("/health", healthOK)
+	// Образ прошивки камеры отдаётся без проверки входа: его скачивает сама
+	// камера штатным апдейтером, у которого нет наших токенов, а сам образ
+	// секретом не является.
+	if camFwH != nil {
+		r.Get("/firmware/cameras/{name}", camFwH.DownloadImage)
+	}
 
 	// API v1
 	r.Route("/api/v1", func(r chi.Router) {
@@ -649,6 +703,11 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		// Файл записи с локального диска: воспроизводится в теге <video>,
 		// который не передаёт заголовок Authorization — токен идёт в query.
 		r.Get("/recordings/file", recH.File)
+		// Клип с SD-карты камеры: тоже <video>, поэтому вне JWT-группы;
+		// токен и доступ к камере проверяет guard.
+		if camSDH != nil {
+			r.Get("/cameras/{id}/sdcard/file", camSDH.File)
+		}
 		// Фрагмент записи между двумя кадрами: отдаётся так же файлом,
 		// поэтому токен идёт в query, а не в заголовке.
 		r.Get("/recordings/clip", recH.Clip)
@@ -922,6 +981,13 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			r.Get("/settings/notifications", notifyH.Get)
 			r.Patch("/settings/notifications", notifyH.Update)
 			r.Post("/settings/notifications/test", notifyH.Test)
+			// Home Assistant: адрес и долгосрочный токен — под общим
+			// /settings (право settings.manage), список сущностей — отдельно:
+			// его читает форма сценария, а ей достаточно security.view.
+			r.Get("/settings/home-assistant", homeAssistH.Get)
+			r.Patch("/settings/home-assistant", homeAssistH.Update)
+			r.Post("/settings/home-assistant/test", homeAssistH.Test)
+			r.Get("/home-assistant/entities", homeAssistH.Entities)
 			r.Get("/settings/notifications/log", notifyH.Log)
 			r.Delete("/settings/notifications/log", notifyH.Cleanup)
 			// Устройства для push-уведомлений: приложение регистрирует
@@ -1083,10 +1149,16 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			// События
 			r.Get("/events", eventH.List)
 			r.Get("/events/{id}", eventH.Get)
+			// Защита от удаления и удаление события из журнала.
+			// Защищённое событие не трогает и очистка, и
+			// кнопка удаления (409).
+			r.Patch("/events/{id}", eventH.SetProtected)
+			r.Delete("/events/{id}", eventH.Delete)
 
 			// Записи
 			r.Get("/recordings", recH.List)
 			r.Get("/recordings/{id}", recH.Get)
+			r.Patch("/recordings/{id}", recH.SetProtected)
 			r.Delete("/recordings/{id}", recH.Delete)
 
 			// Календарь архива: дни с записями за месяц и раскладка
@@ -1311,6 +1383,35 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			// сети на минуту с лишним. Поэтому отдельным маршрутом, а не
 			// флагом в общем запросе.
 			r.Post("/cameras/{id}/device/reboot", cameraAPIH.Reboot)
+
+			// Прошивки камер: состояние установленн ой сборки, список доступных
+			// и запуск обновления штатным апдейтером камеры (sysupgrade).
+			r.Get("/cameras/{id}/firmware", camFwH.Status)
+			r.Post("/cameras/{id}/firmware", camFwH.Update)
+			// Резервные копии настроек камеры: снять, посмотреть, вернуть из
+			// копии и удалить.
+			r.Get("/cameras/{id}/backups", camBkH.List)
+			r.Post("/cameras/{id}/backups", camBkH.Create)
+			r.Post("/cameras/{id}/backups/{name}/restore", camBkH.Restore)
+			r.Delete("/cameras/{id}/backups/{name}", camBkH.Delete)
+			// SIP на камере: что прописано и перевод на наш сервер одной кнопкой.
+			if camSipH != nil {
+				r.Get("/cameras/{id}/sip", camSipH.Status)
+				r.Post("/cameras/{id}/sip/enable", camSipH.Enable)
+			}
+			// SD-карта камеры: состояние карты, запись на неё и клипы на
+			// карте.
+			if camSDH != nil {
+				r.Get("/cameras/{id}/sdcard", camSDH.Status)
+				r.Post("/cameras/{id}/sdcard/records", camSDH.SetRecords)
+				r.Get("/cameras/{id}/sdcard/days", camSDH.Days)
+				r.Get("/cameras/{id}/sdcard/clips", camSDH.Clips)
+			}
+			// Хранилище образов прошивок камер на нашем сервере: загрузка,
+			// список и удаление.
+			r.Get("/firmware/cameras", camFwH.ListImages)
+			r.Post("/firmware/cameras", camFwH.UploadImage)
+			r.Delete("/firmware/cameras/{name}", camFwH.DeleteImage)
 
 			// Прошивки контроллеров СКУД: образы на сервере и OTA-обновление.
 			r.Get("/acs/firmwares", fwH.ListFirmwares)

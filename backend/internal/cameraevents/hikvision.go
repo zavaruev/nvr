@@ -169,10 +169,11 @@ func parseHikvisionAlert(raw []byte) (Event, bool) {
 		return Event{}, false
 	}
 
-	t := time.Now()
-	if parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(alert.DateTime)); err == nil {
-		t = parsed
-	}
+	// dateTime — часы самой камеры; им верим, только если дата правдоподобна
+	// (см. cameraTimeOrNow). Пустое или непонятное время даёт нулевое
+	// значение, и функция подставит момент приёма.
+	parsed, _ := time.Parse(time.RFC3339, strings.TrimSpace(alert.DateTime))
+	t := cameraTimeOrNow(parsed, time.Now())
 
 	meta := map[string]any{
 		"event_type": eventType,

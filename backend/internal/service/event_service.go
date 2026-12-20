@@ -31,3 +31,14 @@ func (s *EventService) CrossingStats(ctx context.Context, cameraID uuid.UUID,
 	since time.Time) (forward, backward int, err error) {
 	return s.repo.CrossingStats(ctx, cameraID, since)
 }
+
+// SetProtected включает или снимает защиту события от удаления.
+// false — события с таким id нет.
+func (s *EventService) SetProtected(ctx context.Context, id uuid.UUID, protected bool) (bool, error) {
+	return s.repo.SetProtected(ctx, id, protected)
+}
+
+// Delete удаляет событие из журнала. false — события уже нет.
+func (s *EventService) Delete(ctx context.Context, id uuid.UUID) (bool, error) {
+	return s.repo.Delete(ctx, id)
+}

@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next'
 import {
   Play, Pause, Volume2, VolumeX, Maximize, Minimize, RotateCcw, RotateCw,
   SkipBack, SkipForward, Download, X, ChevronLeft, ChevronRight, Camera,
+  Lock, LockOpen, Trash2,
 } from 'lucide-react'
 import type { DetectionEvent } from '../api/client'
 import ArchiveDetectionOverlay from './ArchiveDetectionOverlay'
@@ -47,6 +48,16 @@ interface Props {
   onPrev?: () => void
   onNext?: () => void
   onDownload?: () => void
+  /**
+   * Защита записи от удаления. С защищённой записи очистка по сроку её не
+   * снимает, и удалить её кнопкой нельзя — корзина тогда неактивна.
+   */
+  onToggleProtect?: () => void
+  /** Удалить запись вместе с файлом. Подтверждение спрашивает страница. */
+  onDelete?: () => void
+  protected?: boolean
+  /** Идёт запрос по записи (защита/удаление) — кнопки неактивны. */
+  busy?: boolean
   /**
    * Основа имени файла для сохранённого кадра: камера и время записи.
    * Пусто — сохраним «cadr_<время>.jpg», это лучше, чем ничего.
@@ -151,6 +162,10 @@ export default function ArchivePlayer({
   onPrev,
   onNext,
   onDownload,
+  onToggleProtect,
+  onDelete,
+  protected: isProtected = false,
+  busy = false,
   fileNameBase,
   onSaveClip,
 }: Props) {
@@ -626,6 +641,30 @@ export default function ArchivePlayer({
           {onDownload && (
             <button className="btn btn-outline btn-sm" onClick={onDownload} title={t('recordingsPage.downloadHint')}>
               <Download size={13} />
+            </button>
+          )}
+          {onToggleProtect && (
+            <button
+              className="btn btn-outline btn-sm"
+              disabled={busy}
+              onClick={onToggleProtect}
+              title={isProtected
+                ? t('recordingsPage.unprotect')
+                : t('recordingsPage.protect')}
+            >
+              {isProtected ? <Lock size={13} /> : <LockOpen size={13} />}
+            </button>
+          )}
+          {onDelete && (
+            <button
+              className="btn btn-outline btn-sm"
+              disabled={busy || isProtected}
+              onClick={onDelete}
+              title={isProtected
+                ? t('recordingsPage.protectedHint')
+                : t('recordingsPage.delete')}
+            >
+              <Trash2 size={13} />
             </button>
           )}
           <button className="btn btn-outline btn-sm" onClick={onClose} title={t('recordingsPage.playerClose')}>

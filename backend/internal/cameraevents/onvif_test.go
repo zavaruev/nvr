@@ -1,12 +1,17 @@
 package cameraevents
 
 import (
+	"fmt"
 	"testing"
 	"time"
 )
 
 func TestParseONVIFNotificationsMotion(t *testing.T) {
-	raw := []byte(`<?xml version="1.0" encoding="UTF-8"?>
+	// Время берётся из сообщения, но только если оно правдоподобно (см.
+	// cameraTimeOrNow). Поэтому дата подставляется вчерашняя, а не вписана
+	// жёстко: иначе тест начал бы падать, когда «вчера» стало давно.
+	at := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second)
+	raw := []byte(fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <SOAP-ENV:Envelope xmlns:SOAP-ENV="http://www.w3.org/2003/05/soap-envelope"
  xmlns:tev="http://www.onvif.org/ver10/events/wsdl"
  xmlns:wsnt="http://docs.oasis-open.org/wsn/b-2"
@@ -16,7 +21,7 @@ func TestParseONVIFNotificationsMotion(t *testing.T) {
    <wsnt:NotificationMessage>
     <wsnt:Topic>tns1:VideoSource/MotionAlarm</wsnt:Topic>
     <wsnt:Message>
-     <tt:Message UtcTime="2026-11-02T14:00:00Z">
+     <tt:Message UtcTime="%s">
       <tt:Source><tt:SimpleItem Name="Source" Value="VideoSource_1"/></tt:Source>
       <tt:Data><tt:SimpleItem Name="State" Value="true"/></tt:Data>
      </tt:Message>
@@ -24,7 +29,7 @@ func TestParseONVIFNotificationsMotion(t *testing.T) {
    </wsnt:NotificationMessage>
   </tev:PullMessagesResponse>
  </SOAP-ENV:Body>
-</SOAP-ENV:Envelope>`)
+</SOAP-ENV:Envelope>`, at.Format(time.RFC3339)))
 
 	notifications, err := parseONVIFNotifications(raw)
 	if err != nil {
@@ -40,9 +45,37 @@ func TestParseONVIFNotificationsMotion(t *testing.T) {
 	if ev.ObjectClass != "motion" {
 		t.Fatalf("класс = %q, ожидался motion", ev.ObjectClass)
 	}
-	want := float64(time.Date(2026, 11, 2, 14, 0, 0, 0, time.UTC).Unix())
+	want := float64(at.Unix())
 	if ev.Timestamp != want {
 		t.Fatalf("время = %v, ожидалось %v", ev.Timestamp, want)
+	}
+}
+
+// Часы камеры могут прислать и невозможную дату: 16.12.2026 пришло чтение
+// номера с датой 2223 года, и событие уехало в конец шкалы архива. Такое
+// время заменяем моментом приёма, пока оно не попало в базу.
+func TestCameraTimeOrNow(t *testing.T) {
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+
+	if got := cameraTimeOrNow(time.Time{}, now); !got.Equal(now) {
+		t.Errorf("пустое время = %v, ожидалось %v", got, now)
+	}
+	if got := cameraTimeOrNow(now.Add(-2*time.Hour), now); !got.Equal(now.Add(-2 * time.Hour)) {
+		t.Errorf("недавнее время камеры подменено: %v", got)
+	}
+	if got := cameraTimeOrNow(now.Add(-8*24*time.Hour), now); !got.Equal(now) {
+		t.Errorf("слишком старое время не заменено: %v", got)
+	}
+	if got := cameraTimeOrNow(now.Add(3*time.Hour), now); !got.Equal(now) {
+		t.Errorf("время из будущего не заменено: %v", got)
+	}
+	// Ровно тот случай со стенда: 7991277596 секунд эпохи — 27.03.2223.
+	if got := cameraTimeOrNow(time.Unix(7991277596, 0), now); !got.Equal(now) {
+		t.Errorf("дата 2223 года не заменена: %v", got)
+	}
+	// Камера без NTP после сброса часов показывает 1970 год.
+	if got := cameraTimeOrNow(time.Unix(60, 0), now); !got.Equal(now) {
+		t.Errorf("дата 1970 года не заменена: %v", got)
 	}
 }
 

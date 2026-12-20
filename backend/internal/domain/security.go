@@ -147,8 +147,36 @@ type SecurityRule struct {
 	// ObjectClasses — классы объектов. Пусто — любые.
 	ObjectClasses []string `json:"object_classes"`
 	// MatchTypes — результат справочника: unknown, known, blocked.
-	MatchTypes []string        `json:"match_types"`
-	Actions    SecurityActions `json:"actions"`
+	MatchTypes []string `json:"match_types"`
+	// PlatePatterns — условие по распознанному номеру: точные номера или
+	// шаблоны со «*» (А123ВС77, А123*, *147). Пусто — условие по номеру не
+	// задано, правило срабатывает как раньше. Условие проверяется по
+	// тексту номера события (пластина или номер из справочника).
+	PlatePatterns []string `json:"plate_patterns"`
+	// PlateCooldownSec — пауза по номеру: один проезд даёт несколько
+	// чтений, и открывать ворота на каждое чтение нельзя. Ноль — пауза
+	// только общая (CooldownSec) на камеру.
+	PlateCooldownSec int `json:"plate_cooldown_sec"`
+	// AnyMode — выполнять правило в любом режиме охраны, включая «снято
+	// с охраны»: открытие ворот по своему номеру — сценарий, а не реакция
+	// на тревогу, и работает независимо от того, стоит ли объект на охране.
+	AnyMode bool `json:"any_mode"`
+	// CameraIDs — камеры сценария. Пусто — с любой камеры: сценарий «белая
+	// машина с номером *217» часто относится только к въезду, и события с
+	// других камер его трогать не должны.
+	CameraIDs []uuid.UUID `json:"camera_ids"`
+	// Colors — цвет объекта из детекции (white, black, grey, silver, …).
+	// Пусто — любой цвет. Сравнение без учёта регистра; у машины смотрится
+	// и общий color, и vehicle_color — они приходят от разных движков.
+	Colors []string `json:"colors"`
+	// Weekdays — дни недели, в которые сценарий работает; 0 = воскресенье …
+	// 6 = суббота. Пусто — все дни.
+	Weekdays []int `json:"weekdays"`
+	// TimeFrom / TimeTo — окно суток «HH:MM» (местное время сервера). Пусто —
+	// круглосуточно. Окно через полночь (22:00 → 06:00) — штатный случай.
+	TimeFrom string          `json:"time_from"`
+	TimeTo   string          `json:"time_to"`
+	Actions  SecurityActions `json:"actions"`
 	// CooldownSec — пауза по правилу на камеру.
 	CooldownSec int       `json:"cooldown_sec"`
 	Active      bool      `json:"active"`
@@ -166,6 +194,57 @@ type SecurityActions struct {
 	Notify  *SecurityNotifyAction  `json:"notify,omitempty"`
 	PTZ     *SecurityPTZAction     `json:"ptz,omitempty"`
 	Webhook *SecurityWebhookAction `json:"webhook,omitempty"`
+	// OpenDoor — открыть дверь СКУД. Работает и по номеру: свой номер
+	// подъехал к воротам — ворота открываются без участия оператора.
+	OpenDoor *SecurityOpenDoorAction `json:"open_door,omitempty"`
+	// HTTP — исходящий HTTP-запрос: так сценарий вызывает сервис Home
+	// Assistant, вебхук другого сервера или самодельную автоматизацию.
+	HTTP *SecurityHTTPAction `json:"http,omitempty"`
+	// HomeAssistant — действие в Home Assistant для сущности из списка:
+	// включить реле ворот, нажать кнопку, открыть ворота. Адрес и токен
+	// берутся из настроек сервера, в правиле хранится только сущность.
+	HomeAssistant *SecurityHomeAssistantAction `json:"home_assistant,omitempty"`
+}
+
+// SecurityHomeAssistantAction — вызов действия Home Assistant для сущности.
+type SecurityHomeAssistantAction struct {
+	// EntityID — сущность Home Assistant: switch.door_open_4, cover.vorota.
+	EntityID string `json:"entity_id"`
+	// Action — что сделать: turn_on | turn_off | toggle (реле, свет),
+	// open | close | stop (ворота), press (кнопка), run (сценарий).
+	Action string `json:"action,omitempty"`
+}
+
+// SecurityOpenDoorAction — открыть дверь контроллера СКУД.
+type SecurityOpenDoorAction struct {
+	// ControllerID — контроллер, дверь которого открывается.
+	ControllerID uuid.UUID `json:"controller_id"`
+	// DoorID — номер двери на контроллере (у Z5R, Beward и др. свой).
+	DoorID string `json:"door_id"`
+}
+
+// SecurityHTTPAction — исходящий HTTP-запрос по срабатыванию правила.
+//
+// Подстановки в URL, заголовках и теле: {plate} — распознанный номер,
+// {camera} — имя камеры, {name} — имя из справочника, {detail} — подробность
+// срабатывания, {time} — время события (ЧЧ:ММ), {time_iso} — полное время
+// ISO 8601. Такой запрос прямо вызывает сервис Home Assistant:
+//
+//	POST http://homeassistant.local:8123/api/services/switch/turn_on
+//	{"entity_id": "switch.gate"}
+type SecurityHTTPAction struct {
+	// URL — адрес запроса, http или https.
+	URL string `json:"url"`
+	// Method — GET, POST, PUT; по умолчанию POST (почти все вебхуки ждут
+	// тело, а у GET с телом проблемы).
+	Method string `json:"method,omitempty"`
+	// Headers — дополнительные заголовки (например, Authorization для HA).
+	Headers map[string]string `json:"headers,omitempty"`
+	// Body — тело запроса (для POST/PUT).
+	Body string `json:"body,omitempty"`
+	// TimeoutSec — сколько ждать ответа. По умолчанию 5 секунд: событие
+	// охраны не должно висеть из-за недоступного внешнего сервера.
+	TimeoutSec int `json:"timeout_sec,omitempty"`
 }
 
 // SecurityRecordAction — запись клипа.

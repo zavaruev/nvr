@@ -34,11 +34,18 @@ func (r *RetentionRepo) ArchiveBytes(ctx context.Context) (int64, error) {
 }
 
 // ExpiredRecordings возвращает завершённые записи старше cutoff.
+//
+// Защищённые записи не отдаём: оператор пометил их как нужные, и
+// очистка по сроку не должна их трогать. Условие стоит в SQL, а не
+// отбором в коде: очистка берёт записи порциями (и по месту на диске
+// делает несколько проходов), и «пропущенные» каждый раз занимали бы
+// место в порции, из-за чего очистка считала бы себя законченной.
 func (r *RetentionRepo) ExpiredRecordings(ctx context.Context, cutoff time.Time) ([]domain.ExpiredItem, error) {
 	const q = `
 		SELECT id::text, COALESCE(file_path, '')
 		FROM recordings
-		WHERE end_time < $1 AND file_path IS NOT NULL AND file_path <> ''`
+		WHERE end_time < $1 AND file_path IS NOT NULL AND file_path <> ''
+		  AND NOT protected`
 
 	rows, err := r.db.Query(ctx, q, cutoff)
 	if err != nil {
@@ -69,6 +76,7 @@ func (r *RetentionRepo) OldestRecordings(ctx context.Context, limit int) ([]doma
 		SELECT id::text, COALESCE(file_path, '')
 		FROM recordings
 		WHERE file_path IS NOT NULL AND file_path <> '' AND end_time IS NOT NULL
+		  AND NOT protected
 		ORDER BY end_time ASC
 		LIMIT $1`
 
@@ -90,11 +98,15 @@ func (r *RetentionRepo) OldestRecordings(ctx context.Context, limit int) ([]doma
 }
 
 // ExpiredEvents возвращает события со снимками старше cutoff.
+//
+// Защищённое событие очистка не трогает — ни снимок, ни саму запись: в
+// этом и смысл защиты.
 func (r *RetentionRepo) ExpiredEvents(ctx context.Context, cutoff time.Time) ([]domain.ExpiredItem, error) {
 	const q = `
 		SELECT id::text, COALESCE(snapshot_path, '')
 		FROM detection_events
-		WHERE timestamp < $1 AND snapshot_path IS NOT NULL AND snapshot_path <> ''`
+		WHERE timestamp < $1 AND snapshot_path IS NOT NULL AND snapshot_path <> ''
+		  AND NOT protected`
 
 	rows, err := r.db.Query(ctx, q, cutoff)
 	if err != nil {

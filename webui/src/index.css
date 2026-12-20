@@ -200,6 +200,10 @@ select optgroup {
    .btn-sm с отступами 14px по бокам не помещался в колонку 220px —
    кнопки вылезали за рамку карточки. */
 .btn-icon { padding: 6px 9px; flex: 0 0 auto; }
+/* Вкладки карточки камеры: их больше, чем помещается в одну строку,
+   поэтому они переносятся, а подпись в кнопке не должна рваться. */
+.camera-tabs { display: flex; flex-wrap: wrap; gap: 4px; row-gap: 6px; margin-bottom: 16px; }
+.camera-tabs .btn { flex: 0 0 auto; }
 
 /* Status badges */
 .badge {
