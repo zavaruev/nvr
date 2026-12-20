@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { X, Save, Loader2, PlugZap, CheckCircle2, XCircle } from 'lucide-react'
 import { camerasAPI, type Camera, type StreamProbeResult } from '../api/client'
+import { CAMERA_TIMEZONES } from '../utils/cameraTimezone'
 import { streamProbeText } from '../utils/streamProbe'
 
 interface Props {
@@ -22,6 +23,7 @@ export default function EditCameraModal({ camera, onClose, onSaved }: Props) {
     ip: camera.ip || '',
     mac: camera.mac || '',
     firmware: camera.firmware || '',
+    timezone: camera.timezone || '',
     main_stream: camera.main_stream || '',
     sub_stream: camera.sub_stream || '',
     rtsp_url: camera.rtsp_url || '',
@@ -41,12 +43,18 @@ export default function EditCameraModal({ camera, onClose, onSaved }: Props) {
   const [probe, setProbe] = useState<Record<string, StreamProbeResult | null>>({})
   const [probing, setProbing] = useState<string | null>(null)
 
+  // Пароль с сервера больше не приходит — показываем маску в placeholder,
+  // если у камеры уже сохранён пароль в settings или внутри RTSP-строки.
+  const hasSavedPassword =
+    Boolean(camera.settings?.has_password) ||
+    [camera.main_stream, camera.sub_stream, camera.rtsp_url].some((u) => u?.includes('*****'))
+
   /**
    * Проверяет поток перед сохранением.
    *
-   * Отправляем адрес БЕЗ встроенных кредов и логин/пароль отдельно:
-   * бэкенд соберёт ту же строку, что потом получит go2rtc, поэтому проверка
-   * отражает реальный результат, а не только факт доступности камеры.
+   * Отправляем адрес (при наличии — с ***** вместо сохранённого пароля)
+   * и camera_id: сервер восстановит скрытый пароль на своей стороне и
+   * проверит ровно то, что потом получит go2rtc.
    */
   const runProbe = async (kind: 'main' | 'sub') => {
     const url = kind === 'main' ? form.main_stream : form.sub_stream
@@ -62,6 +70,7 @@ export default function EditCameraModal({ camera, onClose, onSaved }: Props) {
         rtsp_url: url,
         username: form.username,
         password: form.password,
+        camera_id: camera.id,
       })
       setProbe(prev => ({ ...prev, [kind]: res.data }))
     } catch {
@@ -105,6 +114,7 @@ export default function EditCameraModal({ camera, onClose, onSaved }: Props) {
     if (form.ip !== (camera.ip || '')) payload.ip = form.ip
     if (form.mac !== (camera.mac || '')) payload.mac = form.mac
     if (form.firmware !== (camera.firmware || '')) payload.firmware = form.firmware
+    if (form.timezone !== (camera.timezone || '')) payload.timezone = form.timezone
     if (form.main_stream !== (camera.main_stream || '')) payload.main_stream = form.main_stream
     if (form.sub_stream !== (camera.sub_stream || '')) payload.sub_stream = form.sub_stream
     if (form.rtsp_url !== (camera.rtsp_url || '')) payload.rtsp_url = form.rtsp_url
@@ -208,6 +218,28 @@ export default function EditCameraModal({ camera, onClose, onSaved }: Props) {
             </Field>
           </div>
 
+          <Field label={t('editCameraModal.timezone')}>
+            <select
+              className="input"
+              style={{ marginBottom: 0 }}
+              value={form.timezone}
+              onChange={(e) => setForm(prev => ({ ...prev, timezone: e.target.value }))}
+            >
+              <option value="">{t('editCameraModal.timezoneDefault')}</option>
+              {form.timezone && !CAMERA_TIMEZONES.some((z) => z.value === form.timezone) && (
+                <option value={form.timezone}>{form.timezone}</option>
+              )}
+              {CAMERA_TIMEZONES.map((z) => (
+                <option key={z.value} value={z.value}>
+                  {z.offset} · {t(`cameraTimezones.${z.cityKey}`)} ({z.value})
+                </option>
+              ))}
+            </select>
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 4 }}>
+              {t('editCameraModal.timezoneHint')}
+            </div>
+          </Field>
+
           <h3 style={{ fontSize: 14, margin: '16px 0 8px' }}>{t('editCameraModal.streams')}</h3>
           <Field label={t('editCameraModal.mainStream')}>
             <input className="input" value={form.main_stream} onChange={setStream('main_stream')}
@@ -240,7 +272,14 @@ export default function EditCameraModal({ camera, onClose, onSaved }: Props) {
               <input className="input" value={form.username} onChange={set('username')} autoComplete="off" />
             </Field>
             <Field label={t('editCameraModal.password')}>
-              <input className="input" type="password" value={form.password} onChange={set('password')} autoComplete="new-password" />
+              <input
+                className="input"
+                type="password"
+                value={form.password}
+                onChange={set('password')}
+                placeholder={hasSavedPassword ? '*****' : ''}
+                autoComplete="new-password"
+              />
             </Field>
           </div>
 

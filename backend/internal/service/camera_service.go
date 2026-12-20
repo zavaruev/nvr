@@ -785,6 +785,15 @@ func (s *CameraService) Create(ctx context.Context, req domain.CreateCameraReque
 		cam.Settings["ptz"] = true
 		cam.PTZ = true
 	}
+	// Часовой пояс камеры нужен, когда камера находится в другом поясе
+	// или оператор открывает архив из другого часового пояса браузера.
+	if tz := strings.TrimSpace(req.Timezone); tz != "" {
+		if cam.Settings == nil {
+			cam.Settings = make(map[string]any)
+		}
+		cam.Settings[domain.CameraTimezoneKey] = tz
+		cam.Timezone = tz
+	}
 
 	if err := s.repo.Create(ctx, cam); err != nil {
 		return nil, err
@@ -1156,20 +1165,34 @@ func (s *CameraService) Update(ctx context.Context, id uuid.UUID, req domain.Upd
 	if err != nil {
 		return nil, err
 	}
+	// Запоминаем прежние адреса и пароль до обновления полей: если клиент
+	// прислал URL с маской ***** (например, поменяв только порт или путь),
+	// восстанавливаем прежний пароль, не затирая его звёздочками.
+	prevMain, prevSub, prevRTSP := cam.MainStream, cam.SubStream, cam.RTSPUrl
+	_, settingsPass := credentialsFromSettings(cam.Settings)
+	oldPass := ExtractCameraRTSPPassword(prevMain, prevRTSP, prevSub)
+	if oldPass == "" {
+		oldPass = settingsPass
+	}
+	newPass := ""
+	if req.Password != nil && *req.Password != "" && *req.Password != RTSPPasswordMask {
+		newPass = *req.Password
+	}
+
 	changed := false
 	if req.Name != nil {
 		cam.Name = *req.Name
 	}
-	if req.RTSPUrl != nil {
-		cam.RTSPUrl = *req.RTSPUrl
+	if updated := resolveUpdatedStreamURL(req.RTSPUrl, cam.RTSPUrl, prevRTSP, oldPass, newPass); updated != cam.RTSPUrl {
+		cam.RTSPUrl = updated
 		changed = true
 	}
-	if req.MainStream != nil {
-		cam.MainStream = *req.MainStream
+	if updated := resolveUpdatedStreamURL(req.MainStream, cam.MainStream, prevMain, oldPass, newPass); updated != cam.MainStream {
+		cam.MainStream = updated
 		changed = true
 	}
-	if req.SubStream != nil {
-		cam.SubStream = *req.SubStream
+	if updated := resolveUpdatedStreamURL(req.SubStream, cam.SubStream, prevSub, oldPass, newPass); updated != cam.SubStream {
+		cam.SubStream = updated
 		changed = true
 	}
 	if req.IP != nil {
@@ -1198,11 +1221,12 @@ func (s *CameraService) Update(ctx context.Context, id uuid.UUID, req domain.Upd
 		}
 		if req.Username != nil {
 			cam.Settings["username"] = *req.Username
+			changed = true
 		}
-		if req.Password != nil {
+		if req.Password != nil && *req.Password != RTSPPasswordMask {
 			cam.Settings["password"] = *req.Password
+			changed = true
 		}
-		changed = true
 	}
 	// Переключение поддержки PTZ
 	if req.PTZ != nil {
@@ -1223,6 +1247,23 @@ func (s *CameraService) Update(ctx context.Context, id uuid.UUID, req domain.Upd
 		}
 		cam.Settings[domain.CameraOSDKey] = osd
 		cam.OSD = osd
+	}
+	// Смена часового пояса влияет только на отображение шкалы и архива,
+	// перерегистрировать потоки go2rtc ради этого не требуется.
+	if req.Timezone != nil {
+		tz := strings.TrimSpace(*req.Timezone)
+		if tz == "" {
+			if cam.Settings != nil {
+				delete(cam.Settings, domain.CameraTimezoneKey)
+			}
+			cam.Timezone = ""
+		} else {
+			if cam.Settings == nil {
+				cam.Settings = make(map[string]any)
+			}
+			cam.Settings[domain.CameraTimezoneKey] = tz
+			cam.Timezone = tz
+		}
 	}
 
 	// Включение и выключение камеры. Сравниваем со текущим значением,
@@ -1344,6 +1385,23 @@ func (s *CameraService) Update(ctx context.Context, id uuid.UUID, req domain.Upd
 	}
 
 	return cam, nil
+}
+
+// resolveUpdatedStreamURL вычисляет итоговый RTSP-адрес при обновлении камеры:
+// при явной передаче URL снимает маску ***** (предпочитая новый пароль из поля
+// «Пароль», если он задан, иначе — прежний пароль), а если URL не передан, но
+// задан новый пароль, обновляет встроенный пароль в уже сохранённом адресе.
+func resolveUpdatedStreamURL(reqURL *string, currentURL, prevURL, oldPass, newPass string) string {
+	if reqURL != nil {
+		if newPass != "" {
+			return RestoreMaskedRTSPPassword(*reqURL, "", newPass)
+		}
+		return RestoreMaskedRTSPPassword(*reqURL, prevURL, oldPass)
+	}
+	if newPass != "" {
+		return ReplaceRTSPPassword(currentURL, newPass)
+	}
+	return currentURL
 }
 
 // stopCameraStreams снимает камеру с потоков: убирает пути из медиасервера

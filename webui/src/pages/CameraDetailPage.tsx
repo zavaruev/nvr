@@ -7,7 +7,7 @@ import { useAsync } from '../hooks/useApi'
 import { useToast } from '../context/ToastContext'
 import { usePermissions } from '../context/PermissionsContext'
 import { authToken, onHostToggleTalk } from '../host/hostBridge'
-import LivePlayer from '../components/LivePlayer'
+import UnifiedCameraPlayer from '../components/UnifiedCameraPlayer'
 import LiveOsd from '../components/LiveOsd'
 import EditCameraModal from '../components/EditCameraModal'
 import PTZPanel from '../components/PTZPanel'
@@ -472,62 +472,55 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
         {/* Плеер */}
         <div>
           <div className="card" style={{ padding: 0, overflow: 'hidden', marginBottom: 16 }}>
-            {isOnline ? (
-              <LivePlayer
-                key={activeStream}
-                // MSE — основной транспорт: задержка как у WebRTC, но
-                // соединение идёт по обычному WebSocket, без UDP.
-                mseUrl={
-                  activeStream === 'sub'
-                    ? (streamInfo?.sub_mse_url || streamInfo?.mse_url || '')
-                    : (streamInfo?.mse_url || '')
-                }
-                // WebRTC — запасной транспорт с наименьшей задержкой;
-                // плеер сам попробует его первым и откатится на MSE,
-                // если UDP закрыт.
-                //
-                // Адрес берём для выбранного потока: наложение детекций
-                // совпадает с картинкой только на доп. потоке, потому что
-                // именно его разбирает детектор.
-                webrtcUrl={
-                  activeStream === 'main'
-                    ? (streamInfo?.webrtc_url || '')
-                    // Если доп. потока у камеры нет, его URL пуст — плеер
-                    // молча остался бы на MSE. Берём основной.
-                    : (streamInfo?.sub_webrtc_url || streamInfo?.webrtc_url || '')
-                }
-                muted={true}
-                volume={0.7}
-                onTransport={setLiveTransport}
-              >
-                {/* Рамки детекций рисуем только на WebRTC. У HLS задержка
-                    несколько секунд, и рамка, взятая из последнего события,
-                    оказалась бы впереди объекта — лучше не показывать её
-                    вовсе, чем показывать не на своём месте. */}
-                {/* Рамки детекций. И MSE, и WebRTC дают задержку доли
-                    секунды, поэтому поправка на транспорт не нужна. */}
-                <DetectionOverlay
-                  cameraId={camera.id}
-                  enabled={isOnline
-                    && (camera.osd?.enabled ?? true)
-                    && (camera.osd?.show_boxes ?? true)}
-                  lagSeconds={0}
-                />
-                {/* Своё OSD: имя камеры и время сервера. Рисуется в
-                    браузере, поток не перекодируется. */}
-                <LiveOsd name={camera.name} osd={camera.osd} />
-              </LivePlayer>
-            ) : (
-              <div className="video-placeholder" style={{ position: 'relative' }}>
-                <div style={{ textAlign: 'center' }}>
-                  <WifiOff size={48} style={{ color: 'var(--danger)', marginBottom: 12, opacity: 0.5 }} />
-                  <p style={{ color: 'var(--text-secondary)' }}>{t('cameraPage.noSignal')}</p>
-                  <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 4 }}>
-                    {isOnline ? t('cameraPage.streamUnavailable') : t('cameraPage.offline')}
-                  </p>
+            <UnifiedCameraPlayer
+              camera={camera}
+              isOnline={isOnline}
+              // MSE — основной транспорт: задержка как у WebRTC, но
+              // соединение идёт по обычному WebSocket, без UDP.
+              mseUrl={
+                activeStream === 'sub'
+                  ? (streamInfo?.sub_mse_url || streamInfo?.mse_url || '')
+                  : (streamInfo?.mse_url || '')
+              }
+              // WebRTC — запасной транспорт с наименьшей задержкой;
+              // плеер сам попробует его первым и откатится на MSE,
+              // если UDP закрыт.
+              webrtcUrl={
+                activeStream === 'main'
+                  ? (streamInfo?.webrtc_url || '')
+                  : (streamInfo?.sub_webrtc_url || streamInfo?.webrtc_url || '')
+              }
+              muted={true}
+              volume={0.7}
+              onTransport={setLiveTransport}
+              liveChildren={
+                <>
+                  {/* Рамки детекций. И MSE, и WebRTC дают задержку доли
+                      секунды, поэтому поправка на транспорт не нужна. */}
+                  <DetectionOverlay
+                    cameraId={camera.id}
+                    enabled={isOnline
+                      && (camera.osd?.enabled ?? true)
+                      && (camera.osd?.show_boxes ?? true)}
+                    lagSeconds={0}
+                  />
+                  {/* Своё OSD: имя камеры и время камеры (или сервера). Рисуется в
+                      браузере, поток не перекодируется. */}
+                  <LiveOsd name={camera.name} osd={camera.osd} timezone={camera.timezone} />
+                </>
+              }
+              offlinePlaceholder={
+                <div className="video-placeholder" style={{ position: 'relative' }}>
+                  <div style={{ textAlign: 'center' }}>
+                    <WifiOff size={48} style={{ color: 'var(--danger)', marginBottom: 12, opacity: 0.5 }} />
+                    <p style={{ color: 'var(--text-secondary)' }}>{t('cameraPage.noSignal')}</p>
+                    <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginTop: 4 }}>
+                      {t('cameraPage.offline')}
+                    </p>
+                  </div>
                 </div>
-              </div>
-            )}
+              }
+            />
             {/* Переключатель потоков: main / sub */}
             {isOnline && (
               <div style={{ display: 'flex', gap: 8, padding: '8px 16px', background: 'rgba(0,0,0,0.03)', fontSize: 11, borderTop: '1px solid var(--border)', alignItems: 'center' }}>

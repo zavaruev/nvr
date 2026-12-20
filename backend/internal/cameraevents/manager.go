@@ -144,11 +144,10 @@ func (m *Manager) reconcile(ctx context.Context) {
 
 func signature(cam domain.Camera, s domain.CameraEventsSettings) string {
 	user, pass := credentials(cam.Settings)
-	// Учётные данные входят в подпись: после смены пароля источник должен
-	// переподключиться. Без этого он держал бы старое соединение до обрыва,
-	// а новый пароль применялся бы только после перезапуска сервера.
-	return fmt.Sprintf("%s|%s|%s|%s|%t|%t|%d|%.3f", cam.IP, user, pass, s.Source,
-		s.Motion, s.Objects, s.MinIntervalSec, s.MinConfidence)
+	// Учётные данные и HTTP-порт входят в подпись: после смены пароля или
+	// проброшенного порта источник должен переподключиться с новыми параметрами.
+	return fmt.Sprintf("%s|%s|%s|%s|%t|%t|%d|%.3f|%d", cam.IP, user, pass, s.Source,
+		s.Motion, s.Objects, s.MinIntervalSec, s.MinConfidence, s.Port)
 }
 
 func (m *Manager) startLocked(parent context.Context, cam domain.Camera, settings domain.CameraEventsSettings, sig string) {

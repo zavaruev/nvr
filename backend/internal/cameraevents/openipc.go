@@ -265,8 +265,11 @@ func (s *openIPCSource) fetchPlates(ctx context.Context, after int) (*platesResp
 	if after < 0 {
 		after = 0
 	}
-	url := fmt.Sprintf("http://%s/api/v1/plates?after=%d",
-		net.JoinHostPort(s.cam.IP, fmt.Sprintf("%d", s.port)), after)
+	addr := cameraHTTPDialAddr(s.cam, s.port)
+	if addr == "" {
+		return nil, fmt.Errorf("не задан IP-адрес камеры")
+	}
+	url := fmt.Sprintf("http://%s/api/v1/plates?after=%d", addr, after)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -301,7 +304,11 @@ func (s *openIPCSource) fetchPlates(ctx context.Context, after int) (*platesResp
 // текущий кадр основного потока. Ограничение по размеру — защита от
 // неожиданно огромного ответа: кадр 4K в JPEG весит около 400 КБ.
 func (s *openIPCSource) snapshot(ctx context.Context) ([]byte, error) {
-	url := fmt.Sprintf("http://%s/image.jpg", net.JoinHostPort(s.cam.IP, fmt.Sprintf("%d", s.port)))
+	addr := cameraHTTPDialAddr(s.cam, s.port)
+	if addr == "" {
+		return nil, fmt.Errorf("не задан IP-адрес камеры")
+	}
+	url := fmt.Sprintf("http://%s/image.jpg", addr)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -337,7 +344,10 @@ func (s *openIPCSource) snapshot(ctx context.Context) ([]byte, error) {
 // подключение по контексту и задать таймаут. Камера, выключенная в
 // сети, иначе держала бы горутину до системного таймаута.
 func (s *openIPCSource) dial(ctx context.Context) (*websocket.Conn, error) {
-	addr := net.JoinHostPort(s.cam.IP, fmt.Sprintf("%d", s.port))
+	addr := cameraHTTPDialAddr(s.cam, s.port)
+	if addr == "" {
+		return nil, fmt.Errorf("не задан IP-адрес камеры")
+	}
 	dialer := &net.Dialer{Timeout: 6 * time.Second}
 	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {

@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 import { camerasAPI, type Camera, type StreamInfo } from '../api/client'
 import LivePlayer from '../components/LivePlayer'
+import UnifiedCameraPlayer from '../components/UnifiedCameraPlayer'
 import LiveOsd from '../components/LiveOsd'
 import DetectionOverlay from '../components/DetectionOverlay'
 import { useToast } from '../context/ToastContext'
@@ -410,26 +411,32 @@ export default function GridPage() {  const toast = useToast()
               position: 'relative', flex: 1, background: '#000',
               borderRadius: 'var(--radius)', overflow: 'hidden', minHeight: 0,
             }}>
-              <LivePlayer
-                key={`exp-${expandedCamera.id}-${expMode}`}
+              <UnifiedCameraPlayer
+                key={`exp-${expandedCamera.id}`}
+                camera={expandedCamera}
+                isOnline={isOnline(expandedCamera)}
                 mseUrl={expMode === 'sub' ? streams[expandedCamera.id]?.sub_mse_url : streams[expandedCamera.id]?.mse_url}
                 webrtcUrl={expMode === 'sub' ? streams[expandedCamera.id]?.sub_webrtc_url : streams[expandedCamera.id]?.webrtc_url}
                 muted={false}
                 showControls
+                fillHeight
                 onTransport={setExpandedTransport}
-              >
-                {/* Рамки детекций: и MSE, и WebRTC дают задержку в доли
-                    секунды, поправка на транспорт не нужна. */}
-                <DetectionOverlay
-                  cameraId={expandedCamera.id}
-                  enabled={(expandedCamera.osd?.enabled ?? true)
-                    && (expandedCamera.osd?.show_boxes ?? true)}
-                  lagSeconds={0}
-                />
-                {/* При развороте имя камеры стоит плашкой сверху, поэтому
-                    OSD снизу показывает только время сервера и дату. */}
-                <LiveOsd position="bl" osd={expandedCamera.osd} showName={false} />
-              </LivePlayer>
+                liveChildren={
+                  <>
+                    {/* Рамки детекций: и MSE, и WebRTC дают задержку в доли
+                        секунды, поправка на транспорт не нужна. */}
+                    <DetectionOverlay
+                      cameraId={expandedCamera.id}
+                      enabled={(expandedCamera.osd?.enabled ?? true)
+                        && (expandedCamera.osd?.show_boxes ?? true)}
+                      lagSeconds={0}
+                    />
+                    {/* При развороте имя камеры стоит плашкой сверху, поэтому
+                        OSD снизу показывает только время камеры (или сервера) и дату. */}
+                    <LiveOsd position="bl" osd={expandedCamera.osd} timezone={expandedCamera.timezone} showName={false} />
+                  </>
+                }
+              />
               <div style={{
                 position: 'absolute', top: 8, left: 8, display: 'flex',
                 alignItems: 'center', gap: 8, zIndex: 10,
@@ -577,10 +584,10 @@ export default function GridPage() {  const toast = useToast()
                         muted
                         showControls={false}
                       >
-                        {/* Время сервера в углу ячейки. Имя камеры уже
+                        {/* Время камеры (или сервера) в углу ячейки. Имя камеры уже
                             показано полосой снизу, поэтому здесь только
                             метка времени — иначе она дублировалась бы. */}
-                        <LiveOsd compact osd={camera.osd} showName={false} />
+                        <LiveOsd compact osd={camera.osd} timezone={camera.timezone} showName={false} />
                       </LivePlayer>
                     ) : (
                       <div style={{

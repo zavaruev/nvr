@@ -3,6 +3,7 @@ package domain
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -11,6 +12,43 @@ import (
 // CameraOSDKey — ключ в cameras.settings, под которым лежит оформление
 // наложения на видео.
 const CameraOSDKey = "osd"
+
+// CameraTimezoneKey — ключ в cameras.settings с часовым поясом камеры (IANA).
+//
+// Хранится в settings, чтобы не менять схему БД; пустое значение означает
+// использование общего часового пояса сервера.
+const CameraTimezoneKey = "timezone"
+
+// ValidateCameraTimezone проверяет корректность имени часового пояса камеры.
+//
+// Пустая строка разрешена и сбрасывает настройку на пояс сервера. Значение
+// "Local" отклоняем: в браузере и SQL оно не переносимо и не даёт понять,
+// какой именно пояс подразумевался.
+func ValidateCameraTimezone(tz string) error {
+	tz = strings.TrimSpace(tz)
+	if tz == "" {
+		return nil
+	}
+	if strings.EqualFold(tz, "Local") {
+		return fmt.Errorf("имя 'Local' не поддерживается, укажите конкретный пояс (например Asia/Yekaterinburg)")
+	}
+	if _, err := time.LoadLocation(tz); err != nil {
+		return fmt.Errorf("неизвестный часовой пояс %q", tz)
+	}
+	return nil
+}
+
+// CameraTimezoneFromSettings извлекает настроенный часовой пояс камеры из settings.
+func CameraTimezoneFromSettings(settings map[string]any) string {
+	if settings == nil {
+		return ""
+	}
+	raw, ok := settings[CameraTimezoneKey].(string)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(raw)
+}
 
 // CameraOSD — что и где показывать поверх живого видео камеры.
 //
@@ -183,6 +221,11 @@ type Camera struct {
 	// OSD — наложение на видео этой камеры: что показывать и где.
 	// Отдаётся клиентам готовым, чтобы каждому не разбирать settings.
 	OSD CameraOSD `json:"osd"`
+	// Timezone — часовой пояс камеры (IANA, например Asia/Yekaterinburg).
+	// Нужен, когда камера стоит в другом регионе или оператор смотрит архив
+	// из другого пояса: шкала и время архива ориентируются на пояс камеры,
+	// а не на локальное время браузера. Пусто — используется пояс сервера.
+	Timezone string `json:"timezone,omitempty"`
 	// Stream — внешние RTSP-адреса. Только при `?streams=1`; nil означает
 	// «камере не назначен номер канала» либо ответ обычный.
 	Stream    *CameraStreamInfo `json:"stream,omitempty"`
@@ -1403,6 +1446,8 @@ type CreateCameraRequest struct {
 	PTZ      bool   `json:"ptz,omitempty"`
 	// ChannelNumber — номер канала для внешнего RTSP-доступа (канал 1 → cameras/0).
 	ChannelNumber *int `json:"channel_number,omitempty"`
+	// Timezone — часовой пояс камеры (IANA). Пусто = пояс сервера.
+	Timezone string `json:"timezone,omitempty"`
 }
 
 type UpdateCameraRequest struct {
@@ -1429,6 +1474,8 @@ type UpdateCameraRequest struct {
 	// OSD — оформление наложения на видео. Указатель: nil означает
 	// «не менять», иначе сохранение карточки сбрасывало бы настройку.
 	OSD *CameraOSD `json:"osd,omitempty"`
+	// Timezone — часовой пояс камеры (IANA). nil = не менять, "" = пояс сервера.
+	Timezone *string `json:"timezone,omitempty"`
 }
 
 // ScanRequest — запрос на сканирование подсети для поиска камер

@@ -134,6 +134,7 @@ function eventKind(ev: DetectionEvent): string {
   if (ev.object_class === 'plate') return 'plate'
   if (ev.object_class === 'face') return 'face'
   if (ev.metadata && Object.prototype.hasOwnProperty.call(ev.metadata, 'crossing')) return 'line'
+  if (ev.object_class === 'motion') return 'motion'
   return 'object'
 }
 
@@ -708,7 +709,7 @@ export default function ArchivePlayer({
                 padding: 0,
                 border: 'none',
                 borderRadius: 1,
-                background: '#ffd60a',
+                background: m.kind === 'motion' ? '#ff9f0a' : '#ffd60a',
                 cursor: 'pointer',
               }}
             />

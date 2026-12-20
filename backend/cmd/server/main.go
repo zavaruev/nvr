@@ -519,17 +519,28 @@ func main() {
 	// Обновление прошивок контроллеров СКУД по OTA.
 	firmwareSvc := service.NewFirmwareService(acsSvc)
 
+	// При старте подбираем закрытые и удаляем битые остатки прошлой архивации.
+	recordingMgr.FlushArchive(context.Background())
+
+	recCtx, cancelRec := context.WithCancel(context.Background())
+	recDone := make(chan struct{})
 	// Фоновый цикл записи: синхронизирует режимы и чистит буфер сегментов.
 	go func() {
+		defer close(recDone)
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
-			recordingMgr.Sync(context.Background())
-			// Непрерывная запись: запускаем/останавливаем ffmpeg и забираем
-			// готовые фрагменты в архив. Отдельно от Sync: там пребуфер
-			// событий, здесь — архив целиком.
-			recordingMgr.ArchiveContinuous(context.Background())
-			recorderSvc.PruneBuffer()
+		for {
+			select {
+			case <-recCtx.Done():
+				return
+			case <-ticker.C:
+				recordingMgr.Sync(recCtx)
+				// Непрерывная запись: запускаем/останавливаем ffmpeg и забираем
+				// готовые фрагменты в архив. Отдельно от Sync: там пребуфер
+				// событий, здесь — архив целиком.
+				recordingMgr.ArchiveContinuous(recCtx)
+				recorderSvc.PruneBuffer()
+			}
 		}
 	}()
 
@@ -1357,6 +1368,15 @@ func main() {
 
 	<-quit
 	log.Info().Msg("shutting down...")
+
+	// Останавливаем фоновый цикл и штатно завершаем ffmpeg (SIGINT), затем
+	// сохраняем закрытые текущие фрагменты до закрытия пула БД и HTTP.
+	// Рекордер останавливается раньше MQTT, пока шина ещё может принять
+	// публикации о завершении записи.
+	cancelRec()
+	<-recDone
+	recorderSvc.StopAll()
+	recordingMgr.FlushArchive(context.Background())
 
 	// MQTT-шина останавливается до сервера: она успевает опубликовать
 	// stopped в available, и Home Assistant не ждёт Will-сообщения.

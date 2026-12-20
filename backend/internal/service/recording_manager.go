@@ -277,6 +277,32 @@ func (m *RecordingManager) ArchiveContinuous(ctx context.Context) {
 	}
 }
 
+// FlushArchive отправляет в архив готовые файлы остановленных камер.
+//
+// Нужен при старте (добрать или отбраковать остатки прошлого запуска) и при
+// штатной остановке после StopAll, не запуская заново ffmpeg.
+func (m *RecordingManager) FlushArchive(ctx context.Context) {
+	if m.recorder == nil || m.recorder.ArchiveDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(m.recorder.ArchiveDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		camID, err := uuid.Parse(entry.Name())
+		if err != nil || m.recorder.IsArchiving(camID) {
+			continue
+		}
+		for _, chunk := range m.recorder.TakeAllArchiveChunks(camID) {
+			m.saveArchiveChunk(ctx, camID, chunk)
+		}
+	}
+}
+
 // saveArchiveChunk отправляет готовый фрагмент непрерывной записи в архив.
 func (m *RecordingManager) saveArchiveChunk(ctx context.Context, cameraID uuid.UUID, path string) {
 	key := cameraID.String()
@@ -285,6 +311,14 @@ func (m *RecordingManager) saveArchiveChunk(ctx context.Context, cameraID uuid.U
 	// Разрешение, кодек и длительность узнаём до сохранения: локальное
 	// хранилище переносит файл, и после этого читать его будет нечего.
 	resolution, codec, duration := ProbeVideo(path)
+	if codec == "" || duration <= 0 {
+		// Незакрытый или битый MP4 без moov-атома браузер не проиграет, а
+		// подстановка ChunkSec создала бы ложный участок на таймлайне.
+		log.Warn().Str("camera_id", key[:8]).Str("chunk", filepath.Base(path)).
+			Msg("повреждённый или незакрытый фрагмент непрерывной записи пропущен")
+		removeFile(path)
+		return
+	}
 
 	stored, size, err := m.recorder.SaveRecording(ctx, path)
 	if err != nil {
@@ -295,9 +329,6 @@ func (m *RecordingManager) saveArchiveChunk(ctx context.Context, cameraID uuid.U
 	// Для S3 файл остаётся на диске после выгрузки — убираем его сами.
 	removeFile(path)
 
-	if duration <= 0 {
-		duration = float64(m.recorder.ChunkSec)
-	}
 	if m.onSaved != nil {
 		m.onSaved(SavedClip{
 			CameraID:    cameraID,

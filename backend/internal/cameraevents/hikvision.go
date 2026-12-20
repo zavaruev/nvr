@@ -30,14 +30,16 @@ type hikvisionSource struct {
 	cam    domain.Camera
 	user   string
 	pass   string
+	port   int
 	client *http.Client
 }
 
-func newHikvisionSource(cam domain.Camera, user, pass string) *hikvisionSource {
+func newHikvisionSource(cam domain.Camera, user, pass string, port int) *hikvisionSource {
 	return &hikvisionSource{
 		cam:  cam,
 		user: user,
 		pass: pass,
+		port: port,
 		client: &http.Client{
 			// Таймаута на всё тело быть не должно: поток живёт часами.
 			// Ограничиваем только ожидание заголовков, чтобы недоступная
@@ -50,7 +52,11 @@ func newHikvisionSource(cam domain.Camera, user, pass string) *hikvisionSource {
 func (s *hikvisionSource) Name() string { return "hikvision" }
 
 func (s *hikvisionSource) Run(ctx context.Context, emit func(Event) error) error {
-	url := "http://" + s.cam.IP + "/ISAPI/Event/notification/alertStream"
+	hostPort := cameraHTTPHostPort(s.cam, s.port)
+	if hostPort == "" {
+		return fmt.Errorf("не задан IP-адрес камеры")
+	}
+	url := "http://" + hostPort + "/ISAPI/Event/notification/alertStream"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err

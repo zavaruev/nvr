@@ -178,6 +178,10 @@ func (h *CameraHandler) Create(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if err := domain.ValidateCameraTimezone(req.Timezone); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "timezone: " + err.Error()})
+		return
+	}
 
 	cam, err := h.svc.Create(r.Context(), req)
 	if err != nil {
@@ -206,6 +210,12 @@ func (h *CameraHandler) Update(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.Timezone != nil {
+		if err := domain.ValidateCameraTimezone(*req.Timezone); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "timezone: " + err.Error()})
+			return
+		}
+	}
 
 	cam, err := h.svc.Update(r.Context(), id, req)
 	if err != nil {
@@ -218,39 +228,184 @@ func (h *CameraHandler) Update(w http.ResponseWriter, r *http.Request) {
 
 // sanitizeCamera убирает из ответа учётные данные камеры.
 //
-// Поле settings хранит логин и пароль для RTSP, а отдавалось оно клиентам
-// целиком: любой, кто может открыть карточку камеры, получал пароль
-// устройства в JSON. Клиентам эти поля не нужны — адреса потоков выдаёт
-// сервер отдельно.
+// Поле settings хранит логин и пароль для RTSP, а пароли также часто
+// вписаны прямо в rtsp_url/main_stream/sub_stream (в виде user:pass@ или
+// параметра password=). После сохранения камеры маскируем их значением
+// *****, чтобы пароли не утекали в интерфейс и сетевые ответы.
 func sanitizeCamera(cam *domain.Camera) {
-	if cam == nil || cam.Settings == nil {
+	if cam == nil {
 		return
+	}
+	cam.RTSPUrl = service.MaskRTSPURL(cam.RTSPUrl)
+	cam.MainStream = service.MaskRTSPURL(cam.MainStream)
+	cam.SubStream = service.MaskRTSPURL(cam.SubStream)
+	if cam.Settings == nil {
+		return
+	}
+	if p, ok := cam.Settings["password"].(string); ok && p != "" {
+		cam.Settings["has_password"] = true
 	}
 	delete(cam.Settings, "username")
 	delete(cam.Settings, "password")
 }
 
-// ProbeStream проверяет RTSP-адрес до сохранения камеры.
+// ProbeStream проверяет RTSP-адрес до сохранения камеры или при редактировании.
 // POST /api/v1/cameras/probe-stream
 //
-// Тело: {rtsp_url, username, password}. Если в адресе нет кредов,
-// они подставляются из username/password — так оператор проверяет
-// ровно то, что попадёт в go2rtc.
+// Тело: {rtsp_url, username, password, camera_id}. Если передан camera_id
+// существующей камеры (или пришла маска ***** без camera_id — например, со
+// старой вкладки браузера), маска ***** восстанавливается из сохранённых
+// данных доступной пользователю камеры на сервере.
 func (h *CameraHandler) ProbeStream(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RTSPURL  string `json:"rtsp_url"`
 		Username string `json:"username"`
 		Password string `json:"password"`
+		CameraID string `json:"camera_id,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
 		return
 	}
 
-	url := service.EmbedCredentials(req.RTSPURL, req.Username, req.Password)
+	var matchedCam *domain.Camera
+	if req.CameraID != "" {
+		id, err := uuid.Parse(req.CameraID)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid camera_id"})
+			return
+		}
+		cam, err := h.svc.Get(r.Context(), id)
+		if err != nil || !h.allows(r, id) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "camera not found"})
+			return
+		}
+		matchedCam = cam
+	} else if strings.Contains(req.RTSPURL, service.RTSPPasswordMask) || req.Password == service.RTSPPasswordMask {
+		// Старый кэшированный JS-бандл или скопированная ссылка могут прийти без
+		// camera_id: подбираем доступную пользователю камеру по маске или host:port,
+		// чтобы буквальные звёздочки ***** не ушли в ffprobe и не вызвали 401.
+		matchedCam = h.findCameraForMaskedProbe(r, req.RTSPURL)
+	}
+
+	if matchedCam != nil {
+		req.RTSPURL, req.Username, req.Password = resolveProbeCredentials(matchedCam, req.RTSPURL, req.Username, req.Password)
+	}
+	if req.Password == service.RTSPPasswordMask {
+		// Если камера не найдена, не передаём буквальную маску как пароль.
+		req.Password = ""
+	}
+
+	probeURL := service.EmbedCredentials(req.RTSPURL, req.Username, req.Password)
 	// Всегда 200: неудача проверки — это результат, а не ошибка сервера,
 	// иначе фронтенд покажет тост вместо пояснения под полем.
-	writeJSON(w, http.StatusOK, h.svc.ProbeStream(url))
+	writeJSON(w, http.StatusOK, h.svc.ProbeStream(probeURL))
+}
+
+func (h *CameraHandler) findCameraForMaskedProbe(r *http.Request, rtspURL string) *domain.Camera {
+	cameras, err := h.svc.List(r.Context())
+	if err != nil {
+		return nil
+	}
+	visible := h.filter(r, cameras)
+	return matchCameraForMaskedProbe(visible, rtspURL)
+}
+
+func cameraHasSavedPassword(cam *domain.Camera) bool {
+	if cam == nil {
+		return false
+	}
+	if service.ExtractCameraRTSPPassword(cam.MainStream, cam.SubStream, cam.RTSPUrl) != "" {
+		return true
+	}
+	if cam.Settings != nil {
+		if p, ok := cam.Settings["password"].(string); ok && p != "" && p != service.RTSPPasswordMask {
+			return true
+		}
+	}
+	return false
+}
+
+// matchCameraForMaskedProbe ищет камеру по замаскированному URL сначала по
+// точному совпадению маски, а затем по host:port (на случай смены пути потока).
+func matchCameraForMaskedProbe(cameras []domain.Camera, rtspURL string) *domain.Camera {
+	trimmed := strings.TrimSpace(rtspURL)
+	if trimmed != "" {
+		for i := range cameras {
+			c := &cameras[i]
+			if !cameraHasSavedPassword(c) {
+				continue
+			}
+			if trimmed == service.MaskRTSPURL(strings.TrimSpace(c.MainStream)) ||
+				trimmed == service.MaskRTSPURL(strings.TrimSpace(c.SubStream)) ||
+				trimmed == service.MaskRTSPURL(strings.TrimSpace(c.RTSPUrl)) {
+				return c
+			}
+		}
+		for i := range cameras {
+			c := &cameras[i]
+			if !cameraHasSavedPassword(c) {
+				continue
+			}
+			if service.SameRTSPHostPort(trimmed, c.MainStream) ||
+				service.SameRTSPHostPort(trimmed, c.SubStream) ||
+				service.SameRTSPHostPort(trimmed, c.RTSPUrl) {
+				return c
+			}
+		}
+	}
+	return nil
+}
+
+// resolveProbeCredentials восстанавливает замаскированный пароль при проверке
+// потока уже сохранённой камеры, подбирая источник пароля по совпадению URL.
+func resolveProbeCredentials(cam *domain.Camera, rtspURL, username, password string) (string, string, string) {
+	rtspURL = strings.TrimSpace(rtspURL)
+	if cam == nil {
+		return rtspURL, username, password
+	}
+	var storedUser, storedPass string
+	if cam.Settings != nil {
+		if u, ok := cam.Settings["username"].(string); ok {
+			storedUser = u
+		}
+		if p, ok := cam.Settings["password"].(string); ok {
+			storedPass = p
+		}
+	}
+
+	fallbackPass := service.ExtractCameraRTSPPassword(cam.MainStream, cam.SubStream, cam.RTSPUrl)
+	if fallbackPass == "" {
+		fallbackPass = storedPass
+	}
+
+	if password != "" && password != service.RTSPPasswordMask {
+		// Оператор явно ввёл новый пароль в поле «Пароль»: подставляем именно
+		// его вместо маски ***** в URL, не возвращая старый пароль камеры.
+		rtspURL = service.RestoreMaskedRTSPPassword(rtspURL, "", password)
+	} else {
+		// Выбираем наиболее подходящий сохранённый URL (на случай разных паролей у main и sub).
+		matchedOld := cam.MainStream
+		switch rtspURL {
+		case service.MaskRTSPURL(strings.TrimSpace(cam.SubStream)):
+			matchedOld = cam.SubStream
+		case service.MaskRTSPURL(strings.TrimSpace(cam.RTSPUrl)):
+			matchedOld = cam.RTSPUrl
+		}
+		rtspURL = service.RestoreMaskedRTSPPassword(rtspURL, matchedOld, fallbackPass)
+	}
+
+	if username == "" && storedUser != "" {
+		username = storedUser
+	}
+	passFallback := storedPass
+	if passFallback == "" {
+		passFallback = fallbackPass
+	}
+	if (password == "" || password == service.RTSPPasswordMask) && passFallback != "" {
+		password = passFallback
+	}
+	return rtspURL, username, password
 }
 
 func (h *CameraHandler) Delete(w http.ResponseWriter, r *http.Request) {

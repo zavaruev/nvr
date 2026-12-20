@@ -26,23 +26,23 @@ func newSource(ctx context.Context, cam domain.Camera, settings domain.CameraEve
 
 	switch settings.Source {
 	case "openipc":
-		return newOpenIPCSource(cam, user, pass, 0), nil
+		return newOpenIPCSource(cam, user, pass, settings.Port), nil
 	case "hikvision":
-		return newHikvisionSource(cam, user, pass), nil
+		return newHikvisionSource(cam, user, pass, settings.Port), nil
 	case "onvif":
-		return newONVIFSource(cam, user, pass), nil
+		return newONVIFSource(cam, user, pass, settings.Port), nil
 	case "", "auto":
 	default:
 		return nil, fmt.Errorf("неизвестный источник событий: %s", settings.Source)
 	}
 
-	if isOpenIPC(ctx, cam, user, pass) {
-		return newOpenIPCSource(cam, user, pass, 0), nil
+	if isOpenIPC(ctx, cam, user, pass, settings.Port) {
+		return newOpenIPCSource(cam, user, pass, settings.Port), nil
 	}
-	if isHikvision(ctx, cam, user, pass) {
-		return newHikvisionSource(cam, user, pass), nil
+	if isHikvision(ctx, cam, user, pass, settings.Port) {
+		return newHikvisionSource(cam, user, pass, settings.Port), nil
 	}
-	src := newONVIFSource(cam, user, pass)
+	src := newONVIFSource(cam, user, pass, settings.Port)
 	if err := src.probe(ctx); err == nil {
 		return src, nil
 	} else {
@@ -55,9 +55,13 @@ func newSource(ctx context.Context, cam domain.Camera, settings domain.CameraEve
 // Признак — не просто ответ 200: веб-интерфейс OpenIPC отдаёт страницу на
 // любой путь, а конфигурацию — только настоящий Majestic. Поэтому читаем
 // JSON и ищем в нём разделы детекции.
-func isOpenIPC(ctx context.Context, cam domain.Camera, user, pass string) bool {
+func isOpenIPC(ctx context.Context, cam domain.Camera, user, pass string, port int) bool {
+	hostPort := cameraHTTPHostPort(cam, port)
+	if hostPort == "" {
+		return false
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"http://"+cam.IP+"/api/v1/config.json", nil)
+		"http://"+hostPort+"/api/v1/config.json", nil)
 	if err != nil {
 		return false
 	}
@@ -89,9 +93,13 @@ func isOpenIPC(ctx context.Context, cam domain.Camera, user, pass string) bool {
 
 // isHikvision проверяет ISAPI. Авторизация — HTTP Digest, как и у
 // остальных обращений к Hikvision в этом проекте.
-func isHikvision(ctx context.Context, cam domain.Camera, user, pass string) bool {
+func isHikvision(ctx context.Context, cam domain.Camera, user, pass string, port int) bool {
+	hostPort := cameraHTTPHostPort(cam, port)
+	if hostPort == "" {
+		return false
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		"http://"+cam.IP+"/ISAPI/System/deviceInfo", nil)
+		"http://"+hostPort+"/ISAPI/System/deviceInfo", nil)
 	if err != nil {
 		return false
 	}

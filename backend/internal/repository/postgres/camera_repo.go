@@ -70,6 +70,9 @@ func applySettings(c *domain.Camera) {
 	// значения по умолчанию — клиентам не нужно знать, сохраняли настройку
 	// когда-нибудь или нет.
 	c.OSD = domain.CameraOSDFromSettings(c.Settings)
+	// Переносим пояс в корень структуры, чтобы клиентам не разбирать settings
+	// вручную, а при отсутствии настройки оставалась пустая строка («пояс сервера»).
+	c.Timezone = domain.CameraTimezoneFromSettings(c.Settings)
 }
 
 func (r *CameraRepo) GetByID(ctx context.Context, id uuid.UUID) (*domain.Camera, error) {

@@ -208,6 +208,7 @@ const MARK_COLORS: Record<string, string> = {
   plate: '#0a84ff',
   face: '#bf5af2',
   line: '#ffd60a',
+  motion: '#ff9f0a',
   object: '#34c759',
 }
 
@@ -1448,6 +1449,7 @@ export default function RecordingsPage() {
             <option value="plate">{t('recordingsPage.detectPlate')}</option>
             <option value="face">{t('recordingsPage.detectFace')}</option>
             <option value="line">{t('recordingsPage.detectLine')}</option>
+            <option value="motion">{t('recordingsPage.detectMotion')}</option>
             <option value="object">{t('recordingsPage.detectObject')}</option>
             <option value="none">{t('recordingsPage.detectNone')}</option>
           </select>

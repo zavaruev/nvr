@@ -60,7 +60,14 @@ type CalendarResponse struct {
 //	year, month — месяц, который нужен календарю
 //	camera_id   — необязательно, ограничить одной камерой
 func (h *RecordingHandler) Calendar(w http.ResponseWriter, r *http.Request) {
-	now := time.Now()
+	cameraIDs, camerasOK := parseCameraFilter(r)
+	if !camerasOK {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid camera_id"})
+		return
+	}
+	zoneLoc, sqlZone, _ := h.resolveTimelineZone(r, cameraIDs)
+
+	now := time.Now().In(zoneLoc)
 
 	year, err := strconv.Atoi(r.URL.Query().Get("year"))
 	if err != nil || year < 2000 || year > 2100 {
@@ -74,16 +81,18 @@ func (h *RecordingHandler) Calendar(w http.ResponseWriter, r *http.Request) {
 		month = int(now.Month())
 	}
 
-	// Границы месяца в UTC. Записи хранятся в UTC, поэтому и границы
-	// берём в нём же — иначе дни на границе месяца сместились бы.
-	start := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, time.UTC)
-	end := start.AddDate(0, 1, 0)
+	// Границы месяца строим по выбранному поясу (камеры или сервера) и переводим
+	// в UTC для индекса по start_time: иначе первые часы месяца (00:00..04:59 +05)
+	// оставались бы в предыдущих UTC-сутках и не попадали бы в выборку.
+	startLocal := time.Date(year, time.Month(month), 1, 0, 0, 0, 0, zoneLoc)
+	start := startLocal.UTC()
+	end := startLocal.AddDate(0, 1, 0).UTC()
 
-	// Дата считается по часовому поясу сервера, а не UTC.
+	// Дата считается по часовому поясу камеры (или сервера), а не UTC.
 	//
 	// Запись, сделанная в 23:30 по местному времени, в UTC попадает на
 	// следующее число, и в календаре появилась бы не в тот день. Для
-	// оператора важно местное время: он ищет событие «вчера вечером».
+	// оператора важно местное время камеры: он ищет событие «вчера вечером».
 	query := `
 		SELECT
 			to_char(date_trunc('day', r.start_time AT TIME ZONE $3), 'YYYY-MM-DD') AS day,
@@ -95,15 +104,10 @@ func (h *RecordingHandler) Calendar(w http.ResponseWriter, r *http.Request) {
 		FROM recordings r
 		WHERE r.start_time >= $1 AND r.start_time < $2`
 
-	args := []any{start, end, localZoneName()}
+	args := []any{start, end, sqlZone}
 	// Третий параметр (часовой пояс) уже занят, следующие — по порядку.
 	argIdx := 4
 
-	cameraIDs, camerasOK := parseCameraFilter(r)
-	if !camerasOK {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid camera_id"})
-		return
-	}
 	if len(cameraIDs) > 0 {
 		query += ` AND r.camera_id = ANY($` + strconv.Itoa(argIdx) + `::uuid[])`
 		args = append(args, cameraIDs)
@@ -204,7 +208,7 @@ func (h *RecordingHandler) Calendar(w http.ResponseWriter, r *http.Request) {
 	// В основном запросе их считать нельзя: соединение записей с событиями
 	// размножило бы строки, и сумма длительности клипа посчиталась бы
 	// столько раз, сколько в нём событий.
-	eventsByDay, eventsErr := h.eventsByDay(r, start, end, cameraIDs, fromMinutes, toMinutes, classes, search)
+	eventsByDay, eventsErr := h.eventsByDay(r, start, end, cameraIDs, sqlZone, fromMinutes, toMinutes, classes, search)
 	if eventsErr != nil {
 		// Ошибка счётчика событий не должна убирать календарь: дни с
 		// записями всё равно нужны.
@@ -237,14 +241,14 @@ func (h *RecordingHandler) Calendar(w http.ResponseWriter, r *http.Request) {
 // eventsByDay считает события детекции по дням месяца с учётом фильтров.
 func (h *RecordingHandler) eventsByDay(
 	r *http.Request, start, end time.Time, cameraIDs []uuid.UUID,
-	fromMinutes, toMinutes int, classes []string, search archiveSearch,
+	zoneName string, fromMinutes, toMinutes int, classes []string, search archiveSearch,
 ) (map[string]int, error) {
 	query := `
 		SELECT to_char(date_trunc('day', e.timestamp AT TIME ZONE $3), 'YYYY-MM-DD') AS day,
 		       count(*)
 		FROM detection_events e
 		WHERE e.timestamp >= $1 AND e.timestamp < $2`
-	args := []any{start, end, localZoneName()}
+	args := []any{start, end, zoneName}
 	argIdx := 4
 
 	if len(cameraIDs) > 0 {
@@ -349,18 +353,104 @@ func clockText(minutes int) string {
 
 // detectionKindExpr возвращает SQL-выражение типа детекции.
 //
-// Тип события (plate, face, line, object) в базе не хранится: он выводится
-// из класса объекта и метаданных. Держим выражение в одном месте, чтобы
-// отметки на шкале, найденные записи и счётчики календаря считали одинаково.
-// alias — префикс колонок («e.» или пусто).
+// Тип события (plate, face, line, motion, object) в базе не хранится: он
+// выводится из класса объекта и метаданных. Держим выражение в одном месте,
+// чтобы отметки на шкале, найденные записи и счётчики календаря считали
+// одинаково, а события движения камеры (object_class = 'motion') не смешивались
+// с нейросетевыми детекциями объектов. alias — префикс колонок («e.» или пусто).
 func detectionKindExpr(alias string) string {
 	return `
 		CASE
 			WHEN ` + alias + `object_class = 'plate' THEN 'plate'
 			WHEN ` + alias + `object_class = 'face' THEN 'face'
 			WHEN ` + alias + `metadata ? 'crossing' THEN 'line'
+			WHEN ` + alias + `object_class = 'motion' THEN 'motion'
 			ELSE 'object'
 		END`
+}
+
+// parseBucketSeconds разбирает параметр bucket_sec (10..300 с, по умолчанию 60).
+// Мелкие корзины нужны при приближении шкалы в едином плеере, чтобы плотные
+// события движения не склеивались в одну широкую полосу, а ограничение сверху
+// и снизу защищает базу от слишком тяжёлой группировки.
+func parseBucketSeconds(r *http.Request) float64 {
+	raw := strings.TrimSpace(r.URL.Query().Get("bucket_sec"))
+	if raw == "" {
+		return 60
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 60
+	}
+	if v < 10 {
+		return 10
+	}
+	if v > 300 {
+		return 300
+	}
+	return float64(v)
+}
+
+// resolveTimelineZone определяет часовой пояс для расчёта суток архива.
+//
+// Приоритет:
+//  1. Явный параметр ?tz=... из запроса (удобно для переопределения и тестов).
+//  2. Настройка settings["timezone"] у камеры, если выбрана ровно одна камера.
+//  3. Общий часовой пояс сервера (localZone).
+//
+// Возвращает location для Go, имя зоны для SQL AT TIME ZONE и имя зоны для JSON
+// (для Go-зоны "Local" отдаём в JSON пустую строку, потому что браузерный Intl
+// такое имя не понимает и использует tz_offset_sec).
+func (h *RecordingHandler) resolveTimelineZone(
+	r *http.Request, cameraIDs []uuid.UUID,
+) (*time.Location, string, string) {
+	if rawTZ := strings.TrimSpace(r.URL.Query().Get("tz")); rawTZ != "" && !strings.EqualFold(rawTZ, "Local") {
+		if loc, err := time.LoadLocation(rawTZ); err == nil {
+			return loc, sqlZoneName(loc, rawTZ), jsonZoneName(loc)
+		}
+	}
+
+	if len(cameraIDs) == 1 && h.db != nil {
+		var camTZ string
+		err := h.db.QueryRow(r.Context(),
+			`SELECT COALESCE(settings->>'timezone', '') FROM cameras WHERE id = $1`,
+			cameraIDs[0],
+		).Scan(&camTZ)
+		camTZ = strings.TrimSpace(camTZ)
+		if err == nil && camTZ != "" && !strings.EqualFold(camTZ, "Local") {
+			if loc, loadErr := time.LoadLocation(camTZ); loadErr == nil {
+				return loc, sqlZoneName(loc, camTZ), jsonZoneName(loc)
+			}
+		}
+	}
+
+	loc := localZone()
+	return loc, localZoneName(), jsonZoneName(loc)
+}
+
+func sqlZoneName(loc *time.Location, fallback string) string {
+	name := ""
+	if loc != nil {
+		name = loc.String()
+	}
+	if name == "" {
+		name = strings.TrimSpace(fallback)
+	}
+	if name == "" || name == "UTC" || name == "Local" || name == "Etc/UTC" {
+		return "UTC"
+	}
+	return name
+}
+
+func jsonZoneName(loc *time.Location) string {
+	if loc == nil {
+		return ""
+	}
+	name := loc.String()
+	if name == "Local" {
+		return ""
+	}
+	return name
 }
 
 // DayTimeline отдаёт записи за конкретный день по времени.
@@ -374,8 +464,9 @@ func detectionKindExpr(alias string) string {
 //	date             — день, выбранный оператором (YYYY-MM-DD)
 //	camera_id        — одна камера
 //	cameras          — несколько камер через запятую
+//	tz               — необязательно, явный IANA-пояс для границ суток
 //	from_time,to_time — окно внутри суток (HH:MM); пусто — весь день
-//	detection_class  — типы детекций через запятую (plate,face,line,object)
+//	detection_class  — типы детекций через запятую (plate,face,line,motion,object)
 //	q                — свободный запрос для поиска по объектам («машина», «А123»)
 func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 	dateStr := r.URL.Query().Get("date")
@@ -384,17 +475,26 @@ func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Разбираем дату в местном поясе: интерфейс присылает день, который
-	// выбрал оператор, а не момент времени в UTC.
-	day, err := time.ParseInLocation("2006-01-02", dateStr, localZone())
+	// Камеры для фильтра разбираем до вычисления суток, чтобы для одной камеры
+	// сразу применить её собственный часовой пояс (если он задан в карточке).
+	cameraIDs, camerasOK := parseCameraFilter(r)
+	if !camerasOK {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid camera_id"})
+		return
+	}
+	zoneLoc, _, zoneJSON := h.resolveTimelineZone(r, cameraIDs)
+
+	// Разбираем дату в выбранном поясе камеры/сервера, а не в UTC или поясе браузера.
+	day, err := time.ParseInLocation("2006-01-02", dateStr, zoneLoc)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid date"})
 		return
 	}
 
-	// Середина дня → сутки от полуночи до полуночи по местному времени.
-	startLocal := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, localZone())
+	// Сутки от полуночи до полуночи в выбранном часовом поясе (камеры или сервера).
+	startLocal := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, zoneLoc)
 	endLocal := startLocal.AddDate(0, 0, 1)
+	_, tzOffsetSec := startLocal.Zone()
 
 	// Окно внутри суток: оператор ищет «с 8 до 12», а не весь день.
 	//
@@ -424,14 +524,6 @@ func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 	if !windowEnd.After(windowStart) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "empty time range"})
-		return
-	}
-
-	// Камеры для фильтра: одиночный camera_id (так ходит шкала по дорожкам)
-	// и список cameras — так ходит поиск по архиву.
-	cameraIDs, camerasOK := parseCameraFilter(r)
-	if !camerasOK {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid camera_id"})
 		return
 	}
 
@@ -505,17 +597,18 @@ func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		// Доли считаем от местной полуночи: на шкале сутки идут от 00:00
-		// по времени оператора.
+		// Доли считаем от полуночи в выбранном поясе (камеры или сервера):
+		// шкала должна соответствовать реальному времени камеры даже при
+		// открытии архива из браузера в другом часовом поясе.
 		//
 		// Клип обрезаем по выбранному окну: при фильтре «с 8 до 12»
 		// полоса не должна вылезать за подсвеченный участок шкалы, иначе
 		// непонятно, что именно попало в выборку.
-		clipStart := startTime.In(localZone())
+		clipStart := startTime.In(zoneLoc)
 		if clipStart.Before(windowStart) {
 			clipStart = windowStart
 		}
-		clipEnd := endTime.In(localZone())
+		clipEnd := endTime.In(zoneLoc)
 		if clipEnd.After(windowEnd) {
 			clipEnd = windowEnd
 		}
@@ -541,14 +634,14 @@ func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 			ID:            id,
 			CameraID:      cameraID,
 			CameraName:    cameraName,
-			StartTime:   startTime.In(localZone()).Format(time.RFC3339),
-			EndTime:     endTime.In(localZone()).Format(time.RFC3339),
+			StartTime:     startTime.In(zoneLoc).Format(time.RFC3339),
+			EndTime:       endTime.In(zoneLoc).Format(time.RFC3339),
 			TriggerType:   trigger,
 			TriggerDetail: triggerDetail,
 			Triggers:      triggers,
 			FilePath:      filePath,
-			StartRatio:  startRatio,
-			EndRatio:    endRatio,
+			StartRatio:    startRatio,
+			EndRatio:      endRatio,
 		})
 	}
 
@@ -567,7 +660,7 @@ func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 	// элементов. Корзина в минуту даёт на шкале отметку шириной 1/1440 суток,
 	// которая видна при увеличении.
 	marks := make([]map[string]any, 0, 128)
-	bucketSeconds := 60.0
+	bucketSeconds := parseBucketSeconds(r)
 	// Фильтр по типам: оператору часто нужны только номера или только лица,
 	// и подсветка по всем событиям сразу мешает.
 	classFilter := parseDetectionClasses(r)
@@ -616,7 +709,13 @@ func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 		markArgs = append(markArgs, searchArgs...)
 		markArgIdx += len(searchArgs)
 	}
-	markQuery += ` GROUP BY 1, 2, 3 ORDER BY 3 LIMIT 4000`
+	markLimit := 4000
+	if len(cameraIDs) == 1 && bucketSeconds < 60 {
+		// При bucket_sec=15 для одной камеры за сутки выходит до 5760 корзин,
+		// поэтому поднимаем лимит выше 4000, чтобы хвост дня не обрезался.
+		markLimit = 6000
+	}
+	markQuery += ` GROUP BY 1, 2, 3 ORDER BY 3 LIMIT ` + strconv.Itoa(markLimit)
 
 	markRows, markErr := h.db.Query(r.Context(), markQuery, markArgs...)
 	if markErr != nil {
@@ -643,6 +742,7 @@ func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 			marks = append(marks, map[string]any{
 				"camera_id":   cameraID,
 				"kind":        class,
+				"class":       class,
 				"count":       count,
 				"start_ratio": startRatio,
 				"end_ratio":   endRatio,
@@ -730,19 +830,24 @@ func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 				match.Count = matchCount
 				match.Kinds = kinds
 				match.ObjectClasses = classes
-				match.FirstTime = firstTS.In(localZone()).Format(time.RFC3339)
-				match.LastTime = lastTS.In(localZone()).Format(time.RFC3339)
+				match.FirstTime = firstTS.In(zoneLoc).Format(time.RFC3339)
+				match.LastTime = lastTS.In(zoneLoc).Format(time.RFC3339)
 				matches = append(matches, match)
 				totalMatches += matchCount
 			}
 		}
 	}
 
-	// Границы окна в долях суток: по ним шкала затемняет время, которое
-	// оператор исключил фильтром.
+	// Передаём timezone, tz_offset_sec и точные миллисекунды границ суток:
+	// клиент в другом часовом поясе рисует линейку и часы архива по ним,
+	// а не по локальному поясу браузера.
 	writeJSON(w, http.StatusOK, map[string]any{
-		"date":  dateStr,
-		"items": items,
+		"date":          dateStr,
+		"timezone":      zoneJSON,
+		"tz_offset_sec": tzOffsetSec,
+		"day_start_ms":  startLocal.UnixMilli(),
+		"day_end_ms":    endLocal.UnixMilli(),
+		"items":         items,
 		"window": map[string]any{
 			"from_ratio": windowStart.Sub(startLocal).Seconds() / daySeconds,
 			"to_ratio":   windowEnd.Sub(startLocal).Seconds() / daySeconds,

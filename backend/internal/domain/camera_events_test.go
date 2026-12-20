@@ -60,4 +60,29 @@ func TestValidateCameraEventsSettings(t *testing.T) {
 	if err := ValidateCameraEventsSettings(NormalizeCameraEventsSettings(CameraEventsSettings{Source: "openipc"})); err != nil {
 		t.Fatalf("openipc должен быть допустим: %v", err)
 	}
+	for _, badPort := range []int{-1, 65536, 70000} {
+		if err := ValidateCameraEventsSettings(NormalizeCameraEventsSettings(CameraEventsSettings{Port: badPort})); err == nil {
+			t.Fatalf("порт %d должен отклоняться проверкой", badPort)
+		}
+	}
+	if err := ValidateCameraEventsSettings(NormalizeCameraEventsSettings(CameraEventsSettings{Port: 11080})); err != nil {
+		t.Fatalf("порт 11080 должен быть допустим: %v", err)
+	}
+}
+
+func TestCameraEventsFromSettingsPort(t *testing.T) {
+	def := CameraEventsFromSettings(nil)
+	if def.Port != 0 {
+		t.Fatalf("порт по умолчанию = %d, ожидался 0", def.Port)
+	}
+
+	s := CameraEventsFromSettings(map[string]any{
+		CameraEventsKey: map[string]any{
+			"enabled": true,
+			"port":    float64(11080),
+		},
+	})
+	if s.Port != 11080 {
+		t.Fatalf("порт из настроек = %d, ожидался 11080", s.Port)
+	}
 }

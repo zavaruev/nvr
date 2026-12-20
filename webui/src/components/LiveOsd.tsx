@@ -16,6 +16,7 @@ import { formatServerClock, useServerClock } from '../hooks/useServerClock'
 export default function LiveOsd({
   name,
   osd,
+  timezone: cameraTimezone,
   compact = false,
   position = 'tl',
   showName,
@@ -24,6 +25,8 @@ export default function LiveOsd({
   name?: string
   /** Настройки наложения этой камеры (карточка камеры). */
   osd?: CameraOSD
+  /** Часовой пояс этой камеры (IANA). Пусто — пояс сервера. */
+  timezone?: string
   /** Мелкий вариант для ячейки сетки. */
   compact?: boolean
   /** Угол по умолчанию, если настройки у камеры ещё нет. */
@@ -31,7 +34,7 @@ export default function LiveOsd({
   /** Принудительно скрыть имя: в сетке оно есть отдельной полосой. */
   showName?: boolean
 }) {
-  const { now, timezone, offsetSeconds } = useServerClock()
+  const { now, timezone: serverTimezone, offsetSeconds } = useServerClock()
 
   // Значения по умолчанию повторяют прежний вид: имя, время, левый верхний
   // угол. Камера без сохранённой настройки выглядит как раньше.
@@ -51,7 +54,8 @@ export default function LiveOsd({
   const showNameFinal = showName !== false && cfg.show_name && Boolean(name)
   if (!showNameFinal && !cfg.show_time) return null
 
-  const time = formatServerClock(now, timezone, offsetSeconds, !compact)
+  const effectiveTimezone = cameraTimezone || serverTimezone
+  const time = formatServerClock(now, effectiveTimezone, offsetSeconds, !compact)
   const fontSize = cfg.size === 'small'
     ? (compact ? 9 : 11)
     : cfg.size === 'large'

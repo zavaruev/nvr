@@ -40,6 +40,10 @@ type CameraEventsSettings struct {
 	//
 	// 0 — не фильтровать (нужно для отладки на новой камере).
 	MinConfidence float64 `json:"min_confidence"`
+	// Port — HTTP/ONVIF-порт камеры (0 означает стандартный порт 80).
+	// Нужен для камер за NAT с пробросом портов, где в cam.IP записан
+	// проброшенный RTSP-порт, а веб-интерфейс и ONVIF висят на другом порту.
+	Port int `json:"port,omitempty"`
 }
 
 // CameraEventsKey — ключ в cameras.settings, под которым лежат настройки.
@@ -88,6 +92,9 @@ func ValidateCameraEventsSettings(s CameraEventsSettings) error {
 	}
 	if s.MinConfidence < 0 || s.MinConfidence > 1 {
 		return fmt.Errorf("порог уверенности должен быть от 0 до 1")
+	}
+	if s.Port < 0 || s.Port > 65535 {
+		return fmt.Errorf("порт должен быть от 0 до 65535")
 	}
 	return nil
 }
@@ -139,6 +146,12 @@ func CameraEventsFromSettings(settings map[string]any) CameraEventsSettings {
 			s.MinConfidence = c
 		case int:
 			s.MinConfidence = float64(c)
+		}
+		switch p := v["port"].(type) {
+		case float64:
+			s.Port = int(p)
+		case int:
+			s.Port = p
 		}
 	}
 	return NormalizeCameraEventsSettings(s)

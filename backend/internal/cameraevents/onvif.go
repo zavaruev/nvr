@@ -29,17 +29,19 @@ type onvifSource struct {
 	cam    domain.Camera
 	user   string
 	pass   string
+	port   int
 	client *http.Client
 	// eventsURL — адрес службы событий. Пусто до первого обнаружения:
 	// адрес спрашивается у устройства, а не составляется из IP.
 	eventsURL string
 }
 
-func newONVIFSource(cam domain.Camera, user, pass string) *onvifSource {
+func newONVIFSource(cam domain.Camera, user, pass string, port int) *onvifSource {
 	return &onvifSource{
 		cam:  cam,
 		user: user,
 		pass: pass,
+		port: port,
 		// Таймаут больше времени PullMessages: устройство держит запрос
 		// открытым до появления события или до истечения Timeout.
 		client: &http.Client{Timeout: 35 * time.Second},
@@ -120,8 +122,13 @@ func (s *onvifSource) discover(ctx context.Context) (string, error) {
 		return s.eventsURL, nil
 	}
 
+	target := cameraHTTPHostPort(s.cam, s.port)
+	if target == "" {
+		return "", fmt.Errorf("не задан IP-адрес камеры")
+	}
+
 	body := `<tds:GetCapabilities><tds:Category>All</tds:Category></tds:GetCapabilities>`
-	raw, err := s.call(ctx, "http://"+s.cam.IP+"/onvif/device_service", body)
+	raw, err := s.call(ctx, "http://"+target+"/onvif/device_service", body)
 	if err != nil {
 		return "", err
 	}
@@ -136,7 +143,7 @@ func (s *onvifSource) discover(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("камера не сообщила адрес службы событий ONVIF")
 	}
 
-	s.eventsURL = replaceHost(out.XAddr, s.cam.IP)
+	s.eventsURL = replaceHost(out.XAddr, target)
 	return s.eventsURL, nil
 }
 
@@ -177,7 +184,7 @@ func (s *onvifSource) subscribe(ctx context.Context, eventsURL string) (string, 
 		return "", time.Time{}, fmt.Errorf("ONVIF не вернул адрес подписки")
 	}
 
-	return replaceHost(out.Address, s.cam.IP), parseONVIFTime(out.Term), nil
+	return replaceHost(out.Address, cameraHTTPHostPort(s.cam, s.port)), parseONVIFTime(out.Term), nil
 }
 
 // pull забирает накопленные сообщения.
@@ -322,27 +329,40 @@ func onvifFault(raw []byte) string {
 	return strings.TrimSpace(fault.Reason)
 }
 
-// replaceHost заменяет хост в адресе, полученном от устройства.
+// replaceHost заменяет хост (и при явном пробросе — порт) в адресе от устройства.
 //
-// Камера сообщает адрес, записанный в её настройках. Для камеры за
-// туннелем это внутренний адрес, до которого сервер не дойдёт. Порт и
-// путь сохраняем: их устройство знает точнее.
-func replaceHost(raw, ip string) string {
+// Камера сообщает внутренний адрес из своей LAN-сети. Если в настройках задан
+// проброшенный HTTP/ONVIF-порт (targetHostPort вида host:port), заменяем также
+// и порт — иначе PullMessages пойдёт в недоступный снаружи внутренний порт.
+func replaceHost(raw, targetHostPort string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || ip == "" {
+	if err != nil || u.Host == "" || targetHostPort == "" {
 		return raw
 	}
+	targetHost := cameraHTTPHost(targetHostPort)
+	if targetHost == "" {
+		return raw
+	}
+	targetPort := ""
+	if _, p, err := net.SplitHostPort(strings.TrimSpace(targetHostPort)); err == nil && p != "" {
+		targetPort = p
+	}
+	if targetPort != "" {
+		u.Host = net.JoinHostPort(targetHost, targetPort)
+		return u.String()
+	}
+
 	host, _, err := net.SplitHostPort(u.Host)
 	if err != nil {
 		host = u.Host
 	}
-	if host == ip {
+	if host == targetHost {
 		return raw
 	}
 	if port := u.Port(); port != "" {
-		u.Host = net.JoinHostPort(ip, port)
+		u.Host = net.JoinHostPort(targetHost, port)
 	} else {
-		u.Host = ip
+		u.Host = targetHost
 	}
 	return u.String()
 }

@@ -137,6 +137,25 @@ export default function CameraNativeEventsPanel({ cameraId }: { cameraId: string
             {t('cameraEventsPanel.minConfidenceHint')}
           </span>
         </label>
+
+        <label style={{ display: 'flex', flexDirection: 'column', gap: 6, fontSize: 13 }}>
+          {t('cameraEventsPanel.port')}
+          <input
+            className="input"
+            type="number"
+            min={0}
+            max={65535}
+            value={form.port ?? 0}
+            onChange={(e) => {
+              const parsed = Math.trunc(Number(e.target.value))
+              const next = Number.isFinite(parsed) ? Math.min(65535, Math.max(0, parsed)) : 0
+              update('port', next)
+            }}
+          />
+          <span style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
+            {t('cameraEventsPanel.portHint')}
+          </span>
+        </label>
       </div>
 
       <div style={{ display: 'flex', gap: 18, marginBottom: 14 }}>

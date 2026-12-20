@@ -8,6 +8,7 @@ import { usePermissions } from '../context/PermissionsContext'
 import VendorBadge from '../components/VendorBadge'
 import { Plus, Trash2, RefreshCw, Eye, Radio, Wifi, WifiOff, Activity, AlertTriangle } from 'lucide-react'
 import { authToken } from '../host/hostBridge'
+import { CAMERA_TIMEZONES } from '../utils/cameraTimezone'
 
 // Цвет и подпись для уровня здоровья камеры. Один источник правды, чтобы
 // карточка и подсказка не расходились.
@@ -141,7 +142,7 @@ export default function CamerasPage() {
   const [showModal, setShowModal] = useState(false)
   const [form, setForm] = useState({
     name: '', rtsp_url: '', main_stream: '', sub_stream: '',
-    ip: '', mac: '', firmware: '', username: '', password: '', wg_ip: '',
+    ip: '', mac: '', firmware: '', username: '', password: '', wg_ip: '', timezone: '',
   })
   const [saving, setSaving] = useState(false)
   const [formError, setFormError] = useState('')
@@ -167,7 +168,7 @@ export default function CamerasPage() {
       setShowModal(false)
       setForm({
         name: '', rtsp_url: '', main_stream: '', sub_stream: '',
-        ip: '', mac: '', firmware: '', username: '', password: '', wg_ip: '',
+        ip: '', mac: '', firmware: '', username: '', password: '', wg_ip: '', timezone: '',
       })
       toast.success(t('camerasPage.added', { name: form.name }))
       refetch()
@@ -444,6 +445,18 @@ export default function CamerasPage() {
                   />
                 </div>
               </div>
+              <label>{t('camerasPage.fieldTimezone')}</label>
+              <select
+                value={form.timezone}
+                onChange={(e) => setForm({ ...form, timezone: e.target.value })}
+              >
+                <option value="">{t('camerasPage.timezoneDefault')}</option>
+                {CAMERA_TIMEZONES.map((z) => (
+                  <option key={z.value} value={z.value}>
+                    {z.offset} · {t(`cameraTimezones.${z.cityKey}`)} ({z.value})
+                  </option>
+                ))}
+              </select>
               {formError && <p style={{ color: 'var(--danger)', marginBottom: 12, fontSize: 13 }}>{formError}</p>}
               <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 16 }}>
                 <button type="button" className="btn btn-outline" onClick={() => setShowModal(false)}>

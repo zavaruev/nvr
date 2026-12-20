@@ -181,8 +181,8 @@ func (h *StreamHandler) GetStream(w http.ResponseWriter, r *http.Request) {
 		// Доп. поток регистрируется в go2rtc под именем <id>_sub.
 		SubMSE:    fmt.Sprintf("/mse/?src=%s_sub", streamPath),
 		SubWebRTC: fmt.Sprintf("/webrtc/%s_sub/whep", streamPath),
-		MainRTSP:  mainRTSP,
-		SubRTSP:   subRTSP,
+		MainRTSP:  service.MaskRTSPURL(mainRTSP),
+		SubRTSP:   service.MaskRTSPURL(subRTSP),
 		Snapshot:  snapshot,
 	}
 

@@ -1,6 +1,8 @@
 :root {
   --bg-primary: #0f0f13;
   --bg-secondary: #1a1a24;
+  /* Псевдоним для элементов с классом .input, где ранее ссылались на --bg-main. */
+  --bg-main: var(--bg-secondary);
   --bg-card: #222233;
   --bg-hover: #2a2a3d;
   --border: #333355;
@@ -60,6 +62,13 @@ input, select, textarea {
 }
 input:focus, select:focus, textarea:focus {
   border-color: var(--accent);
+}
+/* Без явного фона у option/optgroup Chromium рисует выпадающий список белым,
+   если у родительского select с классом .input перекрыт или прозрачен фон. */
+select option,
+select optgroup {
+  background-color: var(--bg-secondary);
+  color: var(--text-primary);
 }
 
 /* Layout */
@@ -306,13 +315,14 @@ tr:hover td { background: var(--bg-hover); }
 }
 /* Правила .modal input выше добавляют нижний отступ, а в нашей форме
    отступ задаёт обёртка Field — убираем дублирование. */
-.modal .modal-body input { margin-bottom: 0; }
+.modal .modal-body input,
+.modal .modal-body select { margin-bottom: 0; }
 
 /* Поле ввода */
 .input {
   width: 100%;
   padding: 8px 12px;
-  background: var(--bg-main);
+  background: var(--bg-secondary);
   border: 1px solid var(--border);
   border-radius: 6px;
   color: var(--text-primary);
@@ -377,6 +387,14 @@ tr:hover td { background: var(--bg-hover); }
   background: #000;
   border-radius: var(--radius);
   overflow: hidden;
+}
+
+/* В развёрнутой ячейке сетки единый плеер заполняет доступную высоту
+   контейнера над шкалой времени, не вылезая за экран на широких мониторах. */
+.video-player-wrapper.unified-live-fill {
+  height: 100%;
+  max-height: 100%;
+  aspect-ratio: auto;
 }
 
 .video-player {

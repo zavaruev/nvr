@@ -48,7 +48,7 @@ func TestBodySnippet(t *testing.T) {
 // с пропавшей сетью: на него менеджер отвечает редким повтором вместо
 // переподключения каждые две секунды.
 func TestErrEventsUnsupported(t *testing.T) {
-	src := newONVIFSource(domain.Camera{IP: "127.0.0.1"}, "", "")
+	src := newONVIFSource(domain.Camera{IP: "127.0.0.1"}, "", "", 0)
 	// Соединение с несуществующим адресом — не отказ устройства.
 	if _, _, err := src.subscribe(t.Context(), "http://127.0.0.1:1/onvif/event_service"); err == nil {
 		t.Fatal("ожидалась ошибка соединения")

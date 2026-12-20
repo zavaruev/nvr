@@ -70,6 +70,7 @@ type archiveStream struct {
 	dir      string
 	cmd      *exec.Cmd
 	cancel   context.CancelFunc
+	done     chan struct{}
 }
 
 // recStream — одна активная ffmpeg-запись камеры.
@@ -78,6 +79,7 @@ type recStream struct {
 	dir      string
 	cmd      *exec.Cmd
 	cancel   context.CancelFunc
+	done     chan struct{}
 	// Режим: always или event
 	mode string
 }
@@ -187,12 +189,27 @@ func (r *RecorderService) StartWriting(cameraID uuid.UUID, rtspURL, mode string)
 	}
 
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	// Отправляем SIGINT вместо SIGKILL, чтобы ffmpeg дописал служебные таблицы MP4.
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return cmd.Process.Signal(os.Interrupt)
+	}
+	cmd.WaitDelay = 4 * time.Second
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return fmt.Errorf("start ffmpeg: %w", err)
 	}
 
-	stream := &recStream{cameraID: cameraID, dir: dir, cmd: cmd, cancel: cancel, mode: mode}
+	stream := &recStream{
+		cameraID: cameraID,
+		dir:      dir,
+		cmd:      cmd,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+		mode:     mode,
+	}
 
 	r.mu.Lock()
 	r.streams[key] = stream
@@ -251,6 +268,7 @@ func StreamReadable(rtspURL string) bool {
 
 // watch ждёт завершения ffmpeg и освобождает ресурсы камеры.
 func (r *RecorderService) watch(ctx context.Context, s *recStream) {
+	defer close(s.done)
 	started := time.Now()
 	err := s.cmd.Wait()
 	key := s.cameraID.String()
@@ -391,12 +409,27 @@ func (r *RecorderService) StartArchive(cameraID uuid.UUID, rtspURL string, chunk
 	}
 
 	cmd := exec.CommandContext(ctx, "ffmpeg", args...)
+	// При остановке посылаем SIGINT: без этого ffmpeg убивается через SIGKILL
+	// и оставляет недописанный MP4 без moov-атома, который браузер не откроет.
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return cmd.Process.Signal(os.Interrupt)
+	}
+	cmd.WaitDelay = 4 * time.Second
 	if err := cmd.Start(); err != nil {
 		cancel()
 		return fmt.Errorf("start ffmpeg archive: %w", err)
 	}
 
-	stream := &archiveStream{cameraID: cameraID, dir: dir, cmd: cmd, cancel: cancel}
+	stream := &archiveStream{
+		cameraID: cameraID,
+		dir:      dir,
+		cmd:      cmd,
+		cancel:   cancel,
+		done:     make(chan struct{}),
+	}
 
 	r.mu.Lock()
 	r.archive[key] = stream
@@ -408,6 +441,7 @@ func (r *RecorderService) StartArchive(cameraID uuid.UUID, rtspURL string, chunk
 	// Прибираем за завершившимся ffmpeg: без этого камера считалась бы
 	// пишущей, и перезапуск после сбоя не произошёл бы.
 	go func() {
+		defer close(stream.done)
 		err := cmd.Wait()
 		if err != nil && ctx.Err() == nil {
 			log.Warn().Err(err).Str("camera_id", key[:8]).
@@ -421,6 +455,28 @@ func (r *RecorderService) StartArchive(cameraID uuid.UUID, rtspURL string, chunk
 	}()
 
 	return nil
+}
+
+// StopAll штатно останавливает все активные процессы записи и архивации и
+// дожидается их завершения (до WaitDelay), чтобы ffmpeg успел дописать moov.
+func (r *RecorderService) StopAll() {
+	r.mu.Lock()
+	waits := make([]<-chan struct{}, 0, len(r.archive)+len(r.streams))
+	for k, s := range r.archive {
+		s.cancel()
+		waits = append(waits, s.done)
+		delete(r.archive, k)
+	}
+	for k, s := range r.streams {
+		s.cancel()
+		waits = append(waits, s.done)
+		delete(r.streams, k)
+	}
+	r.mu.Unlock()
+
+	for _, ch := range waits {
+		<-ch
+	}
 }
 
 // StopArchive останавливает непрерывную запись камеры.
@@ -462,18 +518,24 @@ func (r *RecorderService) ArchiveStreams() []uuid.UUID {
 	return out
 }
 
-// TakeClosedChunks отдаёт готовые фрагменты непрерывной записи.
+// TakeClosedChunks отдаёт готовые фрагменты работающей непрерывной записи.
 //
-// Готовым считаем всё, кроме самого свежего файла: ffmpeg дописывает именно
-// его и закрывает предыдущий в момент перехода к следующему. Дополнительно
-// требуем, чтобы файл не менялся последние пять секунд: сразу после закрытия
-// ffmpeg ещё может дописывать служебные данные MP4.
-//
-// Свежесть mtime проверяем по одному правилу для всех файлов: попытка
-// «спасать» последний фрагмент по отдельному условию уже приводила к тому,
-// что живой файл забирали посреди записи — в архив уходили куски по 200 КБ
-// с пустым концом, а настоящая запись пропадала.
+// Пока ffmpeg активен, самым свежим файлом остаётся текущий открытый сегмент,
+// поэтому берём всё, кроме него, и ждём 5 с тишины по mtime.
 func (r *RecorderService) TakeClosedChunks(cameraID uuid.UUID) []string {
+	return r.listArchiveChunks(cameraID, false)
+}
+
+// TakeAllArchiveChunks собирает все оставшиеся фрагменты камеры, для которой
+// запись уже остановлена (использовать после StopAll или до запуска записи).
+func (r *RecorderService) TakeAllArchiveChunks(cameraID uuid.UUID) []string {
+	if r.IsArchiving(cameraID) {
+		return nil
+	}
+	return r.listArchiveChunks(cameraID, true)
+}
+
+func (r *RecorderService) listArchiveChunks(cameraID uuid.UUID, includeLatest bool) []string {
 	dir := filepath.Join(r.ArchiveDir, cameraID.String())
 
 	entries, err := os.ReadDir(dir)
@@ -500,15 +562,19 @@ func (r *RecorderService) TakeClosedChunks(cameraID uuid.UUID) []string {
 		}
 		list = append(list, chunk{name: entry.Name(), mod: info.ModTime(), size: info.Size()})
 	}
-	if len(list) < 2 {
+	if len(list) == 0 || (!includeLatest && len(list) < 2) {
 		return nil
 	}
 
 	sort.Slice(list, func(i, j int) bool { return list[i].name < list[j].name })
 
-	out := make([]string, 0, len(list)-1)
-	for _, c := range list[:len(list)-1] {
-		if time.Since(c.mod) < 5*time.Second {
+	limit := len(list)
+	if !includeLatest {
+		limit--
+	}
+	out := make([]string, 0, limit)
+	for _, c := range list[:limit] {
+		if !includeLatest && time.Since(c.mod) < 5*time.Second {
 			continue
 		}
 		// Совсем маленькие фрагменты — обрывок записи: ffmpeg не успел

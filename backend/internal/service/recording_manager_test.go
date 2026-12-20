@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -99,5 +101,32 @@ func TestPostUntilObjectLeavesFallback(t *testing.T) {
 	}
 	if time.Since(start) > 2*time.Second {
 		t.Fatal("нулевой постбуфер не должен ничего ждать")
+	}
+}
+
+// TestSaveArchiveChunkRejectsBrokenFile проверяет, что битый/незакрытый MP4
+// (без moov-атома, для которого ProbeVideo не видит кодек и длительность) не
+// сохраняется в архив с подставной длительностью, а удаляется с диска.
+func TestSaveArchiveChunkRejectsBrokenFile(t *testing.T) {
+	dir := t.TempDir()
+	brokenPath := filepath.Join(dir, "clip_20261215_145904.mp4")
+	if err := os.WriteFile(brokenPath, []byte("not-a-valid-mp4"), 0o644); err != nil {
+		t.Fatalf("write broken file: %v", err)
+	}
+
+	called := false
+	mgr := &RecordingManager{
+		recorder: NewRecorderService(dir, nil),
+		onSaved: func(SavedClip) {
+			called = true
+		},
+	}
+
+	mgr.saveArchiveChunk(context.Background(), uuid.New(), brokenPath)
+	if called {
+		t.Fatal("повреждённый файл без кодека/длительности не должен сохраняться в архив")
+	}
+	if _, err := os.Stat(brokenPath); !os.IsNotExist(err) {
+		t.Fatalf("повреждённый файл должен быть удалён с диска, stat err = %v", err)
 	}
 }
