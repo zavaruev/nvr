@@ -34,6 +34,12 @@ export default function EditCameraModal({ camera, onClose, onSaved }: Props) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [ptz, setPtz] = useState(!!camera.ptz)
+  // Перепаковка потока через ffmpeg: нужна камерам, чей H264 не идёт в
+  // браузер напрямую (V380: по RTSP читается, в WebRTC кадров нет).
+  const [repack, setRepack] = useState(!!camera.settings?.stream_repack)
+  // Способ управления поворотом: auto (ONVIF-шаг с переходом на
+  // непрерывное), continuous (сразу непрерывное — V380), off.
+  const [ptzMode, setPtzMode] = useState<string>((camera.settings?.ptz_mode as string) || 'auto')
   // Номер канала для внешнего RTSP-доступа. Пустая строка означает
   // «не публиковать»: камера останется доступна только внутри системы.
   const [channel, setChannel] = useState(
@@ -109,7 +115,7 @@ export default function EditCameraModal({ camera, onClose, onSaved }: Props) {
     // Отправляем только изменённые поля — бэкенд перерегистрирует потоки
     // в go2rtc, если поменялись адреса или креды.
     // Тип расширен числом: номер канала передаётся как число.
-    const payload: Record<string, string | number> = {}
+    const payload: Record<string, string | number | boolean> = {}
     if (form.name !== camera.name) payload.name = form.name
     if (form.ip !== (camera.ip || '')) payload.ip = form.ip
     if (form.mac !== (camera.mac || '')) payload.mac = form.mac
@@ -121,6 +127,10 @@ export default function EditCameraModal({ camera, onClose, onSaved }: Props) {
     if (form.wg_ip !== (camera.wg_ip || '')) payload.wg_ip = form.wg_ip
     // ptz — булево поле, тип payload расширяем через any при отправке.
     const ptzChanged = ptz !== !!camera.ptz
+    const repackChanged = repack !== !!camera.settings?.stream_repack
+    if (repackChanged) payload.stream_repack = repack
+    const ptzModeChanged = ptzMode !== ((camera.settings?.ptz_mode as string) || 'auto')
+    if (ptzModeChanged) payload.ptz_mode = ptzMode
 
     // Номер канала меняет внешний адрес потока. Пустое значение снимает
     // камеру с публикации (бэкенд трактует 0 как «убрать адрес»).
@@ -141,7 +151,7 @@ export default function EditCameraModal({ camera, onClose, onSaved }: Props) {
     if (form.username !== oldUser) payload.username = form.username
     if (form.password !== oldPass) payload.password = form.password
 
-    if (Object.keys(payload).length === 0 && !ptzChanged) {
+    if (Object.keys(payload).length === 0 && !ptzChanged && !repackChanged && !ptzModeChanged) {
       onClose()
       return
     }
@@ -294,6 +304,36 @@ export default function EditCameraModal({ camera, onClose, onSaved }: Props) {
               {t('editCameraModal.ptz')}
             </span>
           </label>
+
+          {ptz && (
+            <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, fontSize: 13 }}>
+              <span style={{ color: 'var(--text-secondary)' }}>{t('editCameraModal.ptzMode')}</span>
+              <select
+                value={ptzMode}
+                onChange={e => setPtzMode(e.target.value)}
+                style={{ fontSize: 12, padding: '3px 6px' }}
+              >
+                <option value="auto">{t('editCameraModal.ptzModeAuto')}</option>
+                <option value="continuous">{t('editCameraModal.ptzModeContinuous')}</option>
+                <option value="off">{t('editCameraModal.ptzModeOff')}</option>
+              </select>
+            </label>
+          )}
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={repack}
+              onChange={e => setRepack(e.target.checked)}
+              style={{ width: 'auto', marginBottom: 0 }}
+            />
+            <span style={{ fontSize: 13 }}>
+              {t('editCameraModal.streamRepack')}
+            </span>
+          </label>
+          <div style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 2 }}>
+            {t('editCameraModal.streamRepackHint')}
+          </div>
 
           {error && (
             <div style={{

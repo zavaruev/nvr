@@ -132,3 +132,18 @@ func TestPTZSetPresetToken(t *testing.T) {
 		t.Fatalf("token = %q, want 7", token)
 	}
 }
+
+// TestCandidatePorts — ONVIF ищется на типовых портах, а после первого
+// удачного ответа перебор прекращается: у V380 (macro-video) служба на
+// 8899, и без этого PTZ-управление молчало, считая камеру неповоротливой.
+func TestCandidatePorts(t *testing.T) {
+	c := NewPTZServiceClient()
+	ports := c.candidatePorts("192.168.1.181")
+	if len(ports) != 4 || ports[0] != 0 {
+		t.Fatalf("ожидались типовые порты (80 без порта, 8899, 8000, 8080), получено %v", ports)
+	}
+	c.rememberPort("192.168.1.181", 8899)
+	if got := c.candidatePorts("192.168.1.181"); len(got) != 1 || got[0] != 8899 {
+		t.Fatalf("после запоминания должен остаться один порт, получено %v", got)
+	}
+}

@@ -55,6 +55,13 @@ type CameraService struct {
 		sync.Mutex
 		seen map[string]bool
 	}
+	// paramsCache — кэш фактических параметров потоков (разрешение, fps),
+	// см. StreamParams. ffprobe отвечает 2–4 секунды на поток, а карточку
+	// камеры открывают часто.
+	paramsCache struct {
+		sync.Mutex
+		items map[string]streamParamsEntry
+	}
 }
 
 func NewCameraService(repo *postgres.CameraRepo, mediaAPI string) *CameraService {
@@ -277,6 +284,10 @@ func (s *CameraService) PTZGotoPresetFallback(ctx context.Context, id uuid.UUID,
 //
 // Основной способ точного наведения: команда завершается сама, поэтому
 // не требует таймера остановки и безопасна при падении бэкенда.
+// ptzModeKey — ключ в cameras.settings: как управлять поворотом.
+// auto (по умолчанию) — ONVIF-шаг с переходом на непрерывное, если
+// камера его не понимает; continuous — сразу непрерывное (V380);
+// off — не управлять.
 func (s *CameraService) PTZRelativeMove(ctx context.Context, id uuid.UUID, panDeg, tiltDeg, speed float64) error {
 	cam, err := s.repo.GetByID(ctx, id)
 	if err != nil {
@@ -294,6 +305,13 @@ func (s *CameraService) PTZRelativeMove(ctx context.Context, id uuid.UUID, panDe
 	}
 	speed = clampFloat(speed, 0.05, 1)
 
+	switch ptzMode(cam.Settings) {
+	case "off":
+		// Управление выключено владельцем: команду не отправляем.
+		return nil
+	case "continuous":
+		return s.ptz.ContinuousStep(ctx, cam.IP, username, password, panDeg, tiltDeg, speed)
+	}
 	return s.ptz.RelativeMove(ctx, cam.IP, username, password, panDeg, tiltDeg, speed)
 }
 
@@ -777,6 +795,13 @@ func (s *CameraService) Create(ctx context.Context, req domain.CreateCameraReque
 		cam.Settings["username"] = req.Username
 		cam.Settings["password"] = req.Password
 	}
+	// Способ управления поворотом (auto / continuous / off).
+	if req.PTZMode != "" {
+		if cam.Settings == nil {
+			cam.Settings = make(map[string]any)
+		}
+		cam.Settings[ptzModeKey] = req.PTZMode
+	}
 	// Признак поддержки PTZ храним в settings, чтобы не менять схему БД.
 	if req.PTZ {
 		if cam.Settings == nil {
@@ -857,10 +882,12 @@ func (s *CameraService) registerStreams(cam *domain.Camera, username, password s
 			}
 			s.warnedNoCreds.Unlock()
 		}
-		go s.addStreamPath(cam.ID.String(), embedded, true)
+		repack, _ := cam.Settings[streamRepackKey].(bool)
+		go s.addStreamPath(cam.ID.String(), embedded, true, repack)
 	}
 	if cam.SubStream != "" {
-		go s.addStreamPath(cam.ID.String()+"_sub", EmbedCredentials(cam.SubStream, username, password), false)
+		repack, _ := cam.Settings[streamRepackKey].(bool)
+		go s.addStreamPath(cam.ID.String()+"_sub", EmbedCredentials(cam.SubStream, username, password), false, repack)
 	}
 }
 
@@ -946,7 +973,26 @@ func EmbedCredentials(rtspURL, username, password string) string {
 // ошибки в другую сторону хуже — оператор не увидит кнопку «Говорить» на
 // исправной камере. Неподдерживаемая камера просто откажет при попытке
 // разговора, на просмотр видео это не влияет.
-func (s *CameraService) addStreamPath(pathName, rtspSource string, backchannel bool) {
+// streamRepackKey — ключ в cameras.settings: прогонять поток через ffmpeg.
+const streamRepackKey = "stream_repack"
+
+// ptzModeKey — ключ в cameras.settings: как управлять поворотом.
+const ptzModeKey = "ptz_mode"
+
+// ptzMode читает режим управления поворотом из настроек камеры.
+// Пустое значение — auto: ONVIF-шаг, а если камера его не понимает,
+// клиент сам переходит на непрерывное движение.
+func ptzMode(settings map[string]any) string {
+	if settings == nil {
+		return "auto"
+	}
+	if v, ok := settings[ptzModeKey].(string); ok && v != "" {
+		return v
+	}
+	return "auto"
+}
+
+func (s *CameraService) addStreamPath(pathName, rtspSource string, backchannel bool, repack bool) {
 	// Параметры передаём В СТРОКЕ ЗАПРОСА, а не в теле.
 	//
 	// Это ловушка go2rtc: при передаче name/src в теле приходит «200 OK»
@@ -957,6 +1003,20 @@ func (s *CameraService) addStreamPath(pathName, rtspSource string, backchannel b
 	// способом.
 	if t := s.srcTransport; t != "" && t != "tcp" {
 		rtspSource += "#transport=" + t
+	}
+
+	// Перепаковка через ffmpeg: go2rtc сам гонит H264 через ffmpeg и отдаёт
+	// нормальный RTP. Нужно камерам, чей поток в WebRTC не собирается в
+	// кадры (V380: по RTSP читается, в браузере кадров нет).
+	//
+	// Аудио тоже берём: у V380 в потоке есть PCMA (микрофон), и без
+	// `#audio=pcma` ffmpeg запускается с `-an` — звук пропадает, хотя
+	// камера его отдаёт. У камер без аудио эта настройка ничего не меняет.
+	// Обратный канал с таким источником не заводим: ffmpeg-обёртка его
+	// не несёт.
+	if repack {
+		s.putStreamPath(pathName, "ffmpeg:"+rtspSource+"#video=h264#audio=pcma")
+		return
 	}
 
 	srcs := []string{rtspSource}
@@ -1105,7 +1165,11 @@ func (s *CameraService) EnsureRoomAlias(ctx context.Context, room string, camera
 			Msg("go2rtc stream already points at the alias, nothing to do")
 		return nil
 	}
-	s.addStreamPath(room, src, false)
+	// Перепаковка (repack) не нужна: алиас указывает внутрь go2rtc на
+	// UUID-поток, а ffmpeg-обёртка настоящего потока камеры (для V380)
+	// уже висит на этом UUID-пути. Повторная перепаковка алиаса сломала бы
+	// и проверку источника ниже.
+	s.addStreamPath(room, src, false, false)
 	// putStreamPath в апстриме только пишет об ошибке в журнал. Для комнаты
 	// этого мало: включённая, но не зарегистрированная комната молчит, а
 	// оператор видит «включено». Поэтому перечитываем и требуем совпадения;
@@ -1228,6 +1292,13 @@ func (s *CameraService) Update(ctx context.Context, id uuid.UUID, req domain.Upd
 			changed = true
 		}
 	}
+	// Способ управления поворотом.
+	if req.PTZMode != nil {
+		if cam.Settings == nil {
+			cam.Settings = make(map[string]any)
+		}
+		cam.Settings[ptzModeKey] = *req.PTZMode
+	}
 	// Переключение поддержки PTZ
 	if req.PTZ != nil {
 		if cam.Settings == nil {
@@ -1235,6 +1306,15 @@ func (s *CameraService) Update(ctx context.Context, id uuid.UUID, req domain.Upd
 		}
 		cam.Settings["ptz"] = *req.PTZ
 		cam.PTZ = *req.PTZ
+	}
+
+	// Перепаковка потока через ffmpeg (для камер, чей H264 не идёт в браузер).
+	if req.StreamRepack != nil {
+		if cam.Settings == nil {
+			cam.Settings = make(map[string]any)
+		}
+		cam.Settings[streamRepackKey] = *req.StreamRepack
+		changed = true
 	}
 
 	// Оформление наложения на видео. Отдельный ключ в settings: настройка
@@ -1355,12 +1435,13 @@ func (s *CameraService) Update(ctx context.Context, id uuid.UUID, req domain.Upd
 			mainRTSP = cam.RTSPUrl
 		}
 		mainRTSP = EmbedCredentials(mainRTSP, username, password)
+		repack, _ := cam.Settings[streamRepackKey].(bool)
 		if mainRTSP != "" {
-			go s.addStreamPath(cam.ID.String(), mainRTSP, true)
+			go s.addStreamPath(cam.ID.String(), mainRTSP, true, repack)
 		}
 		if cam.SubStream != "" {
 			subRTSP := EmbedCredentials(cam.SubStream, username, password)
-			go s.addStreamPath(cam.ID.String()+"_sub", subRTSP, false)
+			go s.addStreamPath(cam.ID.String()+"_sub", subRTSP, false, repack)
 		}
 	}
 

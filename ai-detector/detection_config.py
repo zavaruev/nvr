@@ -572,7 +572,15 @@ class DetectionConfigStore:
         now = time.time()
         for known in list(seen):
             if known == text or similar_plate(known, text):
-                seen[known] = now
+                # Обновляем, только пока запись ещ┑ жива (в пределах паузы).
+                # Без этого получалась вечная блокировка: первое событие
+                # создавало запись, а следующее появление того же номера
+                # через час сначала обновляло её меткой «сейчас», и проверка
+                # plate_reported_recently считала номер только что
+                # сообщённым — событий по этому номеру больше не было до
+                # перезапуска детектора.
+                if now - seen[known] < cfg.cooldown_sec:
+                    seen[known] = now
                 return
 
     def _prune_plate_state(self, now: float):

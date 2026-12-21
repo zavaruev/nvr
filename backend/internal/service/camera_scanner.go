@@ -272,7 +272,11 @@ func (s *CameraScanner) Scan(ctx context.Context, req domain.ScanRequest) (*doma
 			ipStr := ip.String()
 			hit := passive.get(ipStr)
 
-			cam := s.probeCamera(camCtx, ipStr, req.Username, req.Password)
+			onvifHint := ""
+			if hit != nil {
+				onvifHint = hit.ONVIFURL
+			}
+			cam := s.probeCamera(camCtx, ipStr, req.Username, req.Password, onvifHint)
 			if cam == nil && hit != nil {
 				// Устройство назвалось само, но на протокольные запросы не
 				// ответило: закрыт HTTP, другие учётные данные или это вовсе
@@ -829,7 +833,12 @@ func withRTSPCredentials(rawURL, username, password string) string {
 }
 
 // probeCamera пробует все доступные протоколы с перебором учётных данных.
-func (s *CameraScanner) probeCamera(ctx context.Context, ip, userHint, passHint string) *domain.DiscoveredCamera {
+// probeCamera опрашивает один адрес всеми известными способами.
+//
+// onvifHint — адрес службы ONVIF, если устройство само назвало его в
+// WS-Discovery. Нужен потому, что часть камер держит ONVIF на своём
+// порту (V380 — 8899), и по стандартным 80/8000/8080 её не найти.
+func (s *CameraScanner) probeCamera(ctx context.Context, ip, userHint, passHint, onvifHint string) *domain.DiscoveredCamera {
 	// --- Быстрая проверка: открыт ли RTSP-порт 554 ---
 	//
 	// Это главный признак камеры. Без порта 554 или 80 устройство —
@@ -928,7 +937,7 @@ func (s *CameraScanner) probeCamera(ctx context.Context, ip, userHint, passHint 
 		// требует сформировать digest-заголовок, а ответ — большой SOAP-документ.
 		// Зато он единственный, кто умеет опознать камеру неизвестного
 		// производителя, и обычно возвращает готовые RTSP-адреса потоков.
-		if cam := s.probeONVIF(ctx, ip, cred.Username, cred.Password); cam != nil {
+		if cam := s.probeONVIF(ctx, ip, cred.Username, cred.Password, onvifHint); cam != nil {
 			return cam
 		}
 
@@ -1160,11 +1169,25 @@ func (s *CameraScanner) onvifEnvelope(username, password string) string {
 // Возвращает заполненную запись, если устройство ответило и подтвердило,
 // что понимает ONVIF. Производитель берётся из ответа: камера называет
 // себя в поле Manufacturer.
-func (s *CameraScanner) probeONVIF(ctx context.Context, ip, username, password string) *domain.DiscoveredCamera {
-	// ONVIF-порт по умолчанию — 80; многие прошивки слушают ещё и 8000/8080.
-	ports := []int{80, 8000, 8080}
+// onvifPorts — где пробуем ONVIF, если устройство не назвало свой адрес
+// само (это делается через WS-Discovery). 80 — стандарт; 8000 и 8080
+// встречаются у Hikvision/Dahua; 8899 — у V380 (macro-video), проверено
+// на 192.168.1.181: служба живёт на этом порту, а 80 там закрыт вовсе.
+var onvifPorts = []int{80, 8000, 8080, 8899}
 
+func (s *CameraScanner) probeONVIF(ctx context.Context, ip, username, password, hintURL string) *domain.DiscoveredCamera {
 	body := s.onvifEnvelope(username, password)
+
+	// Адрес из WS-Discovery пробуем первым: если устройство само его
+	// назвало, гадать про порт не нужно. Так находится ONVIF у V380 —
+	// он живёт на 8899, которого нет в типовом списке.
+	if hintURL != "" {
+		if cam := s.probeONVIFAt(ctx, ip, username, password, body, hintURL); cam != nil {
+			return cam
+		}
+	}
+
+	ports := onvifPorts
 
 	for _, port := range ports {
 		if !s.checkTCPFast(ip, port) {
@@ -1181,54 +1204,93 @@ func (s *CameraScanner) probeONVIF(ctx context.Context, ip, username, password s
 		}
 
 		for _, url := range urls {
-			resp, ok := s.postSOAP(ctx, url, body, username, password)
-			if !ok {
-				continue
+			if cam := s.probeONVIFAt(ctx, ip, username, password, body, url); cam != nil {
+				return cam
 			}
-
-			info, ok := parseDeviceInformation(resp)
-			if !ok {
-				continue
-			}
-
-			vendor, how := s.resolveVendor(ctx, ip, info)
-
-			log.Info().
-				Str("ip", ip).
-				Str("manufacturer", info.Manufacturer).
-				Str("model", info.Model).
-				Str("vendor", vendor).
-				Str("how", how).
-				Msg("камера опознана через ONVIF")
-
-			cam := &domain.DiscoveredCamera{
-				IP:         ip,
-				Vendor:     vendor,
-				VendorName: VendorName(vendor),
-				HowFound:   how,
-				Model:      strings.TrimSpace(info.Model),
-				Firmware:   strings.TrimSpace(info.FirmwareVersion),
-				Online:     true,
-				MAC:        s.getMAC(ip),
-				Username:   username,
-				Password:   password,
-			}
-
-			// Пути потоков подбираем с проверкой разрешения.
-			//
-			// Раньше здесь стояли типовые шаблоны по вендору, и для
-			// незнакомой камеры это давало `/stream=0`. Оказалось, что
-			// часть прошивок отвечает на любой путь, отдавая младший
-			// поток: адрес «работает», а камера показывает 640x480
-			// вместо 4K. Проверка разрешения отличает настоящий
-			// основной поток от подменённого (192.168.1.254).
-			cam.MainStream, cam.SubStream = s.resolveStreamPaths(ctx, ip, username, password, vendor)
-
-			return cam
 		}
 	}
 
 	return nil
+}
+
+// probeONVIFAt пробует один конкретный адрес службы ONVIF.
+//
+// Вынесено отдельно, чтобы тем же путём шла подсказка из WS-Discovery:
+// устройство само называет свой адрес, и порт у него может быть любым
+// (V380 — 8899).
+func (s *CameraScanner) probeONVIFAt(ctx context.Context, ip, username, password string,
+	body string, url string,
+) *domain.DiscoveredCamera {
+	resp, ok := s.postSOAP(ctx, url, body, username, password)
+	if !ok {
+		return nil
+	}
+
+	info, ok := parseDeviceInformation(resp)
+	if !ok {
+		return nil
+	}
+
+	vendor, how := s.resolveVendor(ctx, ip, info)
+
+	log.Info().
+		Str("ip", ip).
+		Str("manufacturer", info.Manufacturer).
+		Str("model", info.Model).
+		Str("vendor", vendor).
+		Str("how", how).
+		Str("url", url).
+		Msg("камера опознана через ONVIF")
+
+	cam := &domain.DiscoveredCamera{
+		IP:         ip,
+		Vendor:     vendor,
+		VendorName: VendorName(vendor),
+		HowFound:   how,
+		Model:      strings.TrimSpace(info.Model),
+		Firmware:   strings.TrimSpace(info.FirmwareVersion),
+		Online:     true,
+		MAC:        s.getMAC(ip),
+		Username:   username,
+		Password:   password,
+	}
+
+	// Пути потоков подбираем с проверкой разрешения.
+	//
+	// Раньше здесь стояли типовые шаблоны по вендору, и для
+	// незнакомой камеры это давало `/stream=0`. Оказалось, что
+	// часть прошивок отвечает на любой путь, отдавая младший
+	// поток: адрес «работает», а камера показывает 640x480
+	// вместо 4K. Проверка разрешения отличает настоящий
+	// основной поток от подменённого (192.168.1.254).
+	cam.MainStream, cam.SubStream = s.resolveStreamPaths(ctx, ip, username, password, vendor)
+	cam.PTZ = s.onvifHasPTZ(ctx, url, username, password)
+
+	return cam
+}
+
+// onvifHasPTZ проверяет, есть ли у камеры служба поворота.
+//
+// Нужно интерфейсу: при добавлении поворотной камеры оператор выбирает
+// способ управления (шаг ONVIF, непрерывное движение или не управлять),
+// и предлагать этот выбор имеет смысл только тем, у кого поворот есть.
+func (s *CameraScanner) onvifHasPTZ(ctx context.Context, deviceURL, username, password string) bool {
+	// Нужен полноценный SOAP-конверт: на голое тело запроса камера отвечает
+	// ошибкой, и PTZ-камера выглядела бы неповоротной.
+	body := `<?xml version="1.0" encoding="UTF-8"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+  <s:Body>
+    <GetServices xmlns="http://www.onvif.org/ver10/device/wsdl">
+      <IncludeCapability>false</IncludeCapability>
+    </GetServices>
+  </s:Body>
+</s:Envelope>`
+	resp, ok := s.postSOAPFor(ctx, deviceURL, body, username, password, "GetServicesResponse")
+	if !ok {
+		log.Debug().Str("url", deviceURL).Msg("onvif: GetServices не ответил")
+		return false
+	}
+	return strings.Contains(resp, "ptz_service") || strings.Contains(resp, "ver20/ptz")
 }
 
 // resolveVendor определяет производителя по данным ONVIF и подбирает
@@ -1385,6 +1447,13 @@ func (s *CameraScanner) fetchAuthHeader(ctx context.Context, ip string) string {
 // При 401 повторяет запрос с Basic-авторизацией: часть прошивок понимает
 // ONVIF только в этом режиме, а WS-Security игнорирует.
 func (s *CameraScanner) postSOAP(ctx context.Context, url, body, username, password string) (string, bool) {
+	return s.postSOAPFor(ctx, url, body, username, password, "GetDeviceInformationResponse")
+}
+
+// postSOAPFor отправляет SOAP-запрос и проверяет, что в ответе есть
+// ожидаемый элемент: так чужой HTTP-ответ (страница ошибки, чужой сервис)
+// не принимается за ONVIF-ответ.
+func (s *CameraScanner) postSOAPFor(ctx context.Context, url, body, username, password, marker string) (string, bool) {
 	send := func(withAuth bool) (*http.Response, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url,
 			strings.NewReader(body))
@@ -1426,8 +1495,7 @@ func (s *CameraScanner) postSOAP(ctx context.Context, url, body, username, passw
 	}
 	text := string(data)
 
-	// Признак ONVIF-ответа — пространство имён ver10/device.
-	if !strings.Contains(text, "GetDeviceInformationResponse") {
+	if !strings.Contains(text, marker) {
 		return "", false
 	}
 	return text, true
@@ -1978,7 +2046,7 @@ func (s *CameraScanner) httpGetXML(ctx context.Context, url, username, password 
 
 // ProbeSingle проверяет одну конкретную камеру по IP.
 func (s *CameraScanner) ProbeSingle(ctx context.Context, ip, username, password string) (*domain.DiscoveredCamera, error) {
-	cam := s.probeCamera(ctx, ip, username, password)
+	cam := s.probeCamera(ctx, ip, username, password, "")
 	if cam == nil {
 		return nil, fmt.Errorf("no camera found at %s", ip)
 	}

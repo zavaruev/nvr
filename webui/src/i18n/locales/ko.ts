@@ -725,6 +725,7 @@ export default {
     subStream: '보조 스트림 (sub)',
     lStatus: '상태',
     lPurpose: '용도',
+    lStreamParams: '해상도 및 FPS',
     purposeSub: '카메라 그리드 + AI 감지',
     available: '사용 가능',
     unavailable: '사용할 수 없음',
@@ -3404,6 +3405,9 @@ export default {
     username: '로그인',
     password: '비밀번호',
     ptz: 'PTZ 카메라 — 제어판 표시',
+    streamRepack: 'ffmpeg으로 스트림 재패킹',
+    streamRepackHint:
+      '브라우저에서 영상이 재생되지 않을 때 사용합니다(카메라는 스트림을 보내지만 프레임이 조립되지 않는 경우, 예: V380). CPU를 더 씁니다.',
     cancel: '취소',
     saving: '저장 중...',
     save: '저장',

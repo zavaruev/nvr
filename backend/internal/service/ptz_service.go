@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -26,6 +27,15 @@ type PTZServiceClient struct {
 
 	mu      sync.Mutex
 	devices map[string]*ptzDevice // ip -> найденные токены
+	// continuous — камеры, которые не понимают RelativeMove (V380 отвечает
+	// InvalidPosition) и которым шаг подаётся через ContinuousMove с
+	// таймером остановки.
+	continuous map[string]bool
+	// ports — на каком порту у камеры ONVIF. У большинства 80, но часть
+	// прошивок выносит службу отдельно: у V380 (macro-video, проверено на
+	// 192.168.1.181) это 8899, и без порта ни GetProfiles, ни GetStatus
+	// не отвечают. Запоминаем порт после первого удачного запроса.
+	ports map[string]int
 	// soap — выбранная версия SOAP на камеру. Часть устройств (например,
 	// Vivotek SD9364) принимает только 1.1 и отвечает на 1.2 ошибкой
 	// пространства имён. Версию запоминаем, чтобы не платить лишним
@@ -59,9 +69,11 @@ type PTZStatus struct {
 
 func NewPTZServiceClient() *PTZServiceClient {
 	return &PTZServiceClient{
-		client:  &http.Client{Timeout: 8 * time.Second},
-		devices: make(map[string]*ptzDevice),
-		soap:    make(map[string]soapVersion),
+		client:     &http.Client{Timeout: 8 * time.Second},
+		devices:    make(map[string]*ptzDevice),
+		ports:      make(map[string]int),
+		continuous: make(map[string]bool),
+		soap:       make(map[string]soapVersion),
 	}
 }
 
@@ -124,39 +136,76 @@ func (p *PTZServiceClient) callVersion(ctx context.Context, ip, username, passwo
 		contentType = "text/xml; charset=utf-8"
 	}
 
-	url := fmt.Sprintf("http://%s/onvif/%s", ip, service)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url,
-		bytes.NewReader([]byte(fmt.Sprintf(envelope, body))))
-	if err != nil {
-		return nil, err
-	}
-	req.SetBasicAuth(username, password)
-	req.Header.Set("Content-Type", contentType)
-	if v == soap11 {
-		// В SOAP 1.1 действие передаётся отдельным заголовком.
-		req.Header.Set("SOAPAction", fmt.Sprintf(`"%s"`, action))
-	}
+	var lastErr error
+	for _, port := range p.candidatePorts(ip) {
+		url := fmt.Sprintf("http://%s/onvif/%s", ip, service)
+		if port != 0 && port != 80 {
+			url = fmt.Sprintf("http://%s:%d/onvif/%s", ip, port, service)
+		}
 
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url,
+			bytes.NewReader([]byte(fmt.Sprintf(envelope, body))))
+		if err != nil {
+			return nil, err
+		}
+		req.SetBasicAuth(username, password)
+		req.Header.Set("Content-Type", contentType)
+		if v == soap11 {
+			// В SOAP 1.1 действие передаётся отдельным заголовком.
+			req.Header.Set("SOAPAction", fmt.Sprintf(`"%s"`, action))
+		}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
-	if err != nil {
-		return nil, err
+		resp, err := p.client.Do(req)
+		if err != nil {
+			// Порт закрыт или не отвечает — пробуем следующий.
+			lastErr = err
+			continue
+		}
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		p.rememberPort(ip, port)
+		if resp.StatusCode != http.StatusOK {
+			// Тело нужно вызывающему: по нему видно, ошибка это версии SOAP
+			// или настоящий отказ камеры.
+			return data, fmt.Errorf("onvif returned status %d", resp.StatusCode)
+		}
+		// ONVIF сообщает об ошибке внутри тела с кодом 200.
+		if bytes.Contains(data, []byte("Fault")) {
+			return data, fmt.Errorf("onvif fault: %s", extractFaultReason(data))
+		}
+		return data, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		// Тело нужно вызывающему: по нему видно, ошибка это версии SOAP
-		// или настоящий отказ камеры.
-		return data, fmt.Errorf("onvif returned status %d", resp.StatusCode)
+	if lastErr == nil {
+		lastErr = fmt.Errorf("onvif: no reachable port for %s", ip)
 	}
-	// ONVIF сообщает об ошибке внутри тела с кодом 200.
-	if bytes.Contains(data, []byte("Fault")) {
-		return data, fmt.Errorf("onvif fault: %s", extractFaultReason(data))
+	return nil, lastErr
+}
+
+// candidatePorts — какие порты перебирать для ONVIF.
+//
+// Запомненный порт — единственный: камера уже показала, где у неё служба,
+// и перебирать заново при каждом запросе незачем. Пока порт не известен,
+// идём по типовым: 80 (без порта в адресе), 8899 (V380/macro-video),
+// 8000 и 8080 (Hikvision/Dahua).
+func (p *PTZServiceClient) candidatePorts(ip string) []int {
+	p.mu.Lock()
+	saved, ok := p.ports[ip]
+	p.mu.Unlock()
+	if ok {
+		return []int{saved}
 	}
-	return data, nil
+	return []int{0, 8899, 8000, 8080}
+}
+
+// rememberPort запоминает рабочий порт ONVIF для камеры.
+func (p *PTZServiceClient) rememberPort(ip string, port int) {
+	p.mu.Lock()
+	p.ports[ip] = port
+	p.mu.Unlock()
 }
 
 // soapVersion возвращает запомненную версию SOAP для камеры.
@@ -344,6 +393,11 @@ func (p *PTZServiceClient) RelativeMove(ctx context.Context, ip, username, passw
 		speed = 0.5
 	}
 
+	// Камера уже показала, что относительный шаг не понимает.
+	if p.usesContinuous(ip) {
+		return p.moveContinuous(ctx, ip, username, password, panDeg, tiltDeg, speed)
+	}
+
 	body := fmt.Sprintf(
 		`<RelativeMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">
 		   <ProfileToken>%s</ProfileToken>
@@ -356,9 +410,90 @@ func (p *PTZServiceClient) RelativeMove(ctx context.Context, ip, username, passw
 		 </RelativeMove>`,
 		dev.MediaProfileToken, panDeg, tiltDeg, speed, speed)
 
-	_, err = p.call(ctx, ip, username, password, "ptz_service",
+	data, err := p.call(ctx, ip, username, password, "ptz_service",
 		"http://www.onvif.org/ver20/ptz/wsdl/RelativeMove", body)
+	if err == nil {
+		return nil
+	}
+	// Камера не принимает относительный шаг: V380 отвечает InvalidPosition
+	// на любое пространство. Запоминаем это и дальше подаём шаг через
+	// ContinuousMove — иначе пульт и слежение молчат, хотя камера ездит.
+	if isInvalidPosition(data) || isInvalidPosition([]byte(err.Error())) {
+		log.Info().Str("ip", ip).
+			Msg("ptz: камера не понимает RelativeMove — перехожу на ContinuousMove")
+		p.setContinuous(ip, true)
+		return p.moveContinuous(ctx, ip, username, password, panDeg, tiltDeg, speed)
+	}
 	return err
+}
+
+// isInvalidPosition — ONVIF-ошибка «недопустимая позиция/аргумент».
+func isInvalidPosition(data []byte) bool {
+	return bytes.Contains(data, []byte("InvalidPosition")) ||
+		bytes.Contains(data, []byte("InvalidArgVal"))
+}
+
+func (p *PTZServiceClient) usesContinuous(ip string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.continuous[ip]
+}
+
+func (p *PTZServiceClient) setContinuous(ip string, v bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.continuous[ip] = v
+}
+
+// ContinuousStep — принудительный шаг через непрерывное движение.
+//
+// Нужен камерам, про которые владелец заранее знает, что относительный шаг
+// они не понимают (режим continuous в карточке), — без первого неудачного
+// запроса и переключения.
+func (p *PTZServiceClient) ContinuousStep(ctx context.Context, ip, username, password string,
+	panDeg, tiltDeg, speed float64,
+) error {
+	panDeg = clampPTZ(panDeg, -180, 180)
+	tiltDeg = clampPTZ(tiltDeg, -90, 90)
+	speed = clampPTZ(speed, 0.05, 1)
+	if speed == 0 {
+		speed = 0.5
+	}
+	p.setContinuous(ip, true)
+	return p.moveContinuous(ctx, ip, username, password, panDeg, tiltDeg, speed)
+}
+
+// moveContinuous переводит шаг в градусах в непрерывное движение с
+// таймером остановки.
+//
+// Скорость в ONVIF — доля от максимальной, и её градусы зависят от модели.
+// Для V380 замерено: при скорости 0.3 камера проходит около 30°/с, то есть
+// примерно 100°/с на единицу скорости. Точность здесь не критична: трекер
+// всё равно поправляет положение по кадру каждый такт.
+func (p *PTZServiceClient) moveContinuous(ctx context.Context, ip, username, password string,
+	panDeg, tiltDeg, speed float64,
+) error {
+	degPerSec := 100.0 * speed
+	deg := math.Max(math.Abs(panDeg), math.Abs(tiltDeg))
+	if deg <= 0 || degPerSec <= 0 {
+		return nil
+	}
+	dur := time.Duration(deg / degPerSec * float64(time.Second))
+	if dur < 60*time.Millisecond {
+		dur = 60 * time.Millisecond
+	}
+	if dur > 3*time.Second {
+		dur = 3 * time.Second
+	}
+	panV := 0.0
+	if panDeg != 0 {
+		panV = math.Copysign(speed, panDeg)
+	}
+	tiltV := 0.0
+	if tiltDeg != 0 {
+		tiltV = math.Copysign(speed, tiltDeg)
+	}
+	return p.Move(ctx, ip, username, password, panV, tiltV, 0, dur)
 }
 
 // RelativeZoom смещает зум на долю generic-пространства (0..1).

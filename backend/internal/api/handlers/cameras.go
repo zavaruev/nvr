@@ -249,6 +249,33 @@ func sanitizeCamera(cam *domain.Camera) {
 	delete(cam.Settings, "password")
 }
 
+// StreamParams отдаёт фактические параметры потоков камеры: разрешение,
+// кодек и частоту кадров.
+// GET /api/v1/cameras/{id}/stream-params
+//
+// Значения измеряются по самому потоку, а не берутся из настроек камеры:
+// в настройках они могут быть пустыми (Majestic: fps=0 — «как у сенсора»)
+// или вообще недоступными (Hikvision, Vivotek, Beward мы настраивать не
+// умеем), а оператору нужно видеть то, что реально уходит в архив.
+func (h *CameraHandler) StreamParams(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+	if !h.allows(r, id) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "camera not found"})
+		return
+	}
+
+	res, err := h.svc.StreamParams(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "camera not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 // ProbeStream проверяет RTSP-адрес до сохранения камеры или при редактировании.
 // POST /api/v1/cameras/probe-stream
 //

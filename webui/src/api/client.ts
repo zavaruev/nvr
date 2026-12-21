@@ -605,6 +605,8 @@ export interface DiscoveredCamera {
   vendor?: string
   /** Название производителя для показа: «Hikvision», «Vivotek». */
   vendor_name?: string
+  /** У камеры есть ONVIF-служба поворота (ptz_service). */
+  ptz?: boolean
   /**
    * На чём основан вывод о производителе: «по ONVIF», «по MAC-адресу»,
    * «по заголовкам HTTP». Нужно для спорных случаев: оператор видит,
@@ -1444,6 +1446,28 @@ export interface StreamInfo {
   snapshot_url: string
 }
 
+/**
+ * Параметры одного потока камеры, измеренные сервером по самому потоку
+ * (ffprobe через go2rtc). Это факт о том, что идёт в архив, а не значение
+ * из настроек камеры: в настройках оно может быть пустым («как у сенсора»).
+ */
+export interface StreamQuality {
+  ok: boolean
+  codec?: string
+  width?: number
+  height?: number
+  fps?: number
+  /** Частота кадра посчитана по кадрам: камера не объявляет её в SDP. */
+  fps_measured?: boolean
+  /** Код причины, по которой параметры не получены (timeout, no_video...). */
+  detail?: string
+}
+
+export interface StreamParams {
+  main: StreamQuality
+  sub: StreamQuality
+}
+
 export interface StreamProbeResult {
   ok: boolean
   // Код результата. Сервер отдаёт код, а не фразу: одинаковый результат
@@ -1917,11 +1941,20 @@ export const camerasAPI = {
   list: () => api.get<Camera[]>('/cameras'),
   get: (id: string) => api.get<Camera>(`/cameras/${id}`),
   getStream: (id: string) => api.get<StreamInfo>(`/cameras/${id}/stream`),
+  // Фактические параметры потоков (разрешение, кодек, fps). Сервер измеряет
+  // их ffprobe и кэширует на 10 минут, поэтому первый запрос идёт 2–6 с.
+  streamParams: (id: string) => api.get<StreamParams>(`/cameras/${id}/stream-params`),
   getSnapshot: (id: string) => api.get<{ message: string }>(`/cameras/${id}/snapshot`),
   create: (data: {
     name: string; rtsp_url?: string; main_stream?: string; sub_stream?: string;
     ip?: string; mac?: string; firmware?: string; vendor?: string;
     username?: string; password?: string;
+    // ptz — у камеры есть поворот (ONVIF-служба PTZ).
+    ptz?: boolean;
+    // ptz_mode — как ей управлять: auto (шаг, при отказе — непрерывное),
+    // continuous (только непрерывное — для V380), off (не управлять).
+    ptz_mode?: string;
+    wg_ip?: string;
     channel_number?: number;
     timezone?: string;
   }) => api.post<Camera>('/cameras', data),

@@ -89,6 +89,12 @@ class EnginesSettings:
     plates_device: str = "auto"
     plate_region: str = "ru"
     plate_interval: float = 0.5
+    # Сколько кадров зоны подряд должен продержаться один и тот же номер,
+    # прежде чем он станет событием. При 2 одиночное срабатывание на текстуре
+    # (доска, забор) событием не становится, а быстро проехавшая машина может
+    # не успеть подтвердиться — поэтому значение вынесено на страницу
+    # «Детекция».
+    plates_confirm_frames: int = 2
     # Чем читать номер: «ocr3» или имя модели fast-plate-ocr (cct/vit).
     # Пусто — значение установки (PLATE_OCR_ENGINE).
     plate_ocr_engine: str = ""
@@ -129,6 +135,8 @@ def _from_env() -> EnginesSettings:
         plate_ocr_engine=os.getenv("PLATE_OCR_ENGINE", ""),
         plate_detector_model=os.getenv("PLATE_DETECTOR_MODEL", ""),
         plate_interval=float(os.getenv("PLATE_OCR_INTERVAL", DEFAULTS["plates"]["interval"])),
+        plates_confirm_frames=int(os.getenv(
+            "PLATE_CONFIRM_FRAMES", DEFAULTS["plates"]["confirm_frames"])),
         audio_enabled=_env_flag("ENABLE_AUDIO_DETECTION", True),
         source="переменные окружения",
     )
@@ -216,6 +224,14 @@ def apply_settings(base: EnginesSettings, data: dict) -> EnginesSettings:
     settings.plates_device = str(plates.get("device") or settings.plates_device)
     settings.plate_region = str(plates.get("region") or settings.plate_region)
     settings.plate_interval = float(plates.get("interval", settings.plate_interval))
+    # confirm_frames раньше не читался вовсе: значение со страницы «Детекция»
+    # сохранялось в базу, но конвейер номеров его не видел и жил на
+    # PLATE_CONFIRM_FRAMES (2), какие бы числа оператор ни ставил.
+    if plates.get("confirm_frames") is not None:
+        try:
+            settings.plates_confirm_frames = int(plates["confirm_frames"])
+        except (TypeError, ValueError):
+            pass
     # Выбор модели: пустая строка означает «как задано при установке», а не
     # «выключить» — иначе сохранение страницы с незаполненным полем ломало бы
     # распознавание номеров.

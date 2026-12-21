@@ -9,6 +9,7 @@ from detection_config import (
     DetectionConfig, DetectionConfigStore, similar_plate,
     RECOGNITION_CLASSES, missing_track_objects, PLATE_BURST_SEC,
 )
+import time
 
 failures = []
 
@@ -270,6 +271,32 @@ check("номера: другая машина (два отличия) — но�
 check("номера: полный текст после усечённого — не второе событие",
       plate_store.plate_reported_recently("cam7", "A123BC77", plate_cfg) is False
       and plate_store.plate_reported_recently("cam7", "A123BC777", plate_cfg) is True)
+
+# --- Повторный проезд того же номера ---
+#
+# На стенде 21.12.2026 номер K136TK147 дал событие один раз, а следующие
+# проезды той же машины событий не давали: отметка «номер виден» обновляла
+# запись, даже если она уже устарела по паузе, и проверка повторов считала
+# номер только что сообщённым. Проверяем оба края: пока номер в кадре —
+# запись не устаревает; после паузы — новый проезд становится событием.
+repeat_store = DetectionConfigStore("")
+check("номера: первый проезд — событие",
+      repeat_store.plate_reported_recently("cam9", "E217HT14", plate_cfg) is False)
+# Спустя минуту: машина уехала, память о проезде устарела.
+repeat_store._plate_reported["cam9"]["E217HT14"] -= 60
+repeat_store._plate_last_text["cam9"] = ("E217HT14", time.time() - 60)
+repeat_store.mark_plate_seen("cam9", "E217HT14", plate_cfg)
+check("номера: после паузы тот же номер — снова событие",
+      repeat_store.plate_reported_recently("cam9", "E217HT14", plate_cfg) is False)
+
+in_sight_store = DetectionConfigStore("")
+check("номера (в кадре): первое событие",
+      in_sight_store.plate_reported_recently("camA", "E217HT14", plate_cfg) is False)
+in_sight_store._plate_reported["camA"]["E217HT14"] -= 20  # 20 из 30 с паузы
+in_sight_store._plate_last_text["camA"] = ("E217HT14", time.time() - 20)
+in_sight_store.mark_plate_seen("camA", "E217HT14", plate_cfg)
+check("номера (в кадре): пока номер видно, запись не устаревает",
+      in_sight_store.plate_reported_recently("camA", "E217HT14", plate_cfg) is True)
 
 # --- Серия кадров одного проезда ---
 #

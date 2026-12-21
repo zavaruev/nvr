@@ -124,6 +124,10 @@ export default function ScannerPage() {
     }
   }
 
+  // Способ управления поворотом, выбранный оператором для каждой камеры.
+  // Показываем выбор только PTZ-камерам: остальным он ни к чему.
+  const [ptzModes, setPtzModes] = useState<Record<string, string>>({})
+
   const handleAdd = async (cam: DiscoveredCamera) => {
     // Домофон — не камера: открываем форму заведения абонента SIP,
     // а не создаём камеру без потока.
@@ -154,6 +158,8 @@ export default function ScannerPage() {
         vendor: cam.vendor,
         username,
         password,
+        ptz: !!cam.ptz,
+        ptz_mode: cam.ptz ? (ptzModes[cam.ip] || 'auto') : undefined,
       })
       setAdded((s) => new Set(s).add(cam.ip))
       toast.success(t('scannerPage.added', { ip: cam.ip }))
@@ -402,6 +408,31 @@ export default function ScannerPage() {
                           <span className="badge badge-online" title={t('scannerPage.alreadyAdded')}>
                             <Check size={14} />
                             {t('scannerPage.addedBadge')}
+                          </span>
+                        ) : cam.ptz ? (
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <select
+                              value={ptzModes[cam.ip] || 'auto'}
+                              onChange={(e) => setPtzModes((s) => ({ ...s, [cam.ip]: e.target.value }))}
+                              title={t('scannerPage.ptzMode')}
+                              style={{ fontSize: 12, padding: '3px 6px' }}
+                            >
+                              <option value="auto">{t('scannerPage.ptzModeAuto')}</option>
+                              <option value="continuous">{t('scannerPage.ptzModeContinuous')}</option>
+                              <option value="off">{t('scannerPage.ptzModeOff')}</option>
+                            </select>
+                            <button
+                              className="btn btn-primary btn-sm"
+                              onClick={() => handleAdd(cam)}
+                              disabled={adding.has(cam.ip)}
+                            >
+                              {adding.has(cam.ip) ? (
+                                <Loader2 size={14} style={{ animation: 'spin 0.8s linear infinite' }} />
+                              ) : (
+                                <Plus size={14} />
+                              )}
+                              {t('scannerPage.add')}
+                            </button>
                           </span>
                         ) : (
                           <button

@@ -908,6 +908,7 @@ export default {
     subStream: 'Доп. поток (sub)',
     lStatus: 'Статус',
     lPurpose: 'Назначение',
+    lStreamParams: 'Разрешение и FPS',
     purposeSub: 'Сетка камер + AI-детекция',
     available: 'доступен',
     unavailable: 'недоступен',
@@ -4076,6 +4077,9 @@ export default {
     username: 'Логин',
     password: 'Пароль',
     ptz: 'Поворотная камера (PTZ) — показывать пульт управления',
+    streamRepack: 'Перепаковывать поток через ffmpeg',
+    streamRepackHint:
+      'Нужно, если видео не идёт в браузере: камера отдаёт поток, но кадры не собираются (так у V380). Стоит процессорного времени.',
     cancel: 'Отмена',
     saving: 'Сохранение...',
     save: 'Сохранить',

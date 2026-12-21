@@ -134,6 +134,19 @@ class TestApplySettings(unittest.TestCase):
         s = apply_settings(self.base(), raw)
         self.assertEqual(s.objects_device, "gpu")
 
+    def test_confirm_frames_from_settings(self):
+        # Подтверждение по кадрам раньше не читалось из базы: страница
+        # «Детекция» сохраняла число, а конвейер номеров жил на
+        # PLATE_CONFIRM_FRAMES, и быстро проехавшая машина не успевала
+        # подтвердиться, если оператор ставил 1.
+        s = apply_settings(self.base(), {"plates": {"confirm_frames": 1}})
+        self.assertEqual(s.plates_confirm_frames, 1)
+
+    def test_confirm_frames_bad_value_keeps_default(self):
+        # Мусор в поле не должен ронять запуск: остаётся значение по умолчанию.
+        s = apply_settings(self.base(), {"plates": {"confirm_frames": "abc"}})
+        self.assertEqual(s.plates_confirm_frames, self.base().plates_confirm_frames)
+
 
 if __name__ == "__main__":
     unittest.main()

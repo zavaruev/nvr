@@ -364,3 +364,18 @@ func TestClassifyVendorPage(t *testing.T) {
 		})
 	}
 }
+
+// TestONVIFPortsIncludeV380 проверяет, что в списке портов есть 8899:
+// у камер V380 (macro-video) ONVIF живёт на нём, а 80 закрыт, и без этого
+// порта камера опознавалась только как «неизвестная» по RTSP.
+func TestONVIFPortsIncludeV380(t *testing.T) {
+	found := false
+	for _, p := range onvifPorts {
+		if p == 8899 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("в списке портов ONVIF нет 8899: %v", onvifPorts)
+	}
+}

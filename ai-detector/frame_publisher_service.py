@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -223,6 +224,30 @@ SNAPSHOT_PATHS = (
 )
 
 
+# Какой адрес снимка сработал у камеры: ip -> путь.
+#
+# Порядок путей в SNAPSHOT_PATHS общий, а у Hikvision рабочий адрес
+# последний: без этой памяти каждый снимок тратил бы два лишних запроса с
+# 404, а снимок нужен через секунду после события.
+_SNAPSHOT_PATH_CACHE: dict[str, str] = {}
+
+
+def _digest_opener(user: str, password: str, host: str):
+    """Открыватель urllib с Digest-авторизацией.
+
+    Часть прошивок (Hikvision 192.168.1.55) на Basic отвечает 401 и просит
+    Digest. Проверено на живом оборудовании 21.12.2026: на тот же адрес
+    `/ISAPI/Streaming/channels/101/picture` с Digest приходит 200 и 227 КБ
+    JPEG, а с Basic — 401.
+    """
+    manager = urllib.request.HTTPPasswordMgrWithDefaultRealm()
+    manager.add_password(None, f"http://{host}", user, password)
+    return urllib.request.build_opener(
+        urllib.request.HTTPDigestAuthHandler(manager),
+        urllib.request.HTTPBasicAuthHandler(manager),
+    )
+
+
 def http_snapshot(cam: dict, timeout: float = 3.0) -> bytes | None:
     """Снимок одним HTTP-запросом к камере.
 
@@ -238,22 +263,42 @@ def http_snapshot(cam: dict, timeout: float = 3.0) -> bytes | None:
     ip = str(cam.get("ip") or "").strip()
     if not ip:
         return None
-    auth = base64.b64encode(
-        f'{cam.get("username", "")}:{cam.get("password", "")}'.encode()).decode()
+    user = str(cam.get("username") or "")
+    password = str(cam.get("password") or "")
+    auth = base64.b64encode(f"{user}:{password}".encode()).decode()
+    digest_opener = None
+    cached = _SNAPSHOT_PATH_CACHE.get(ip)
+    paths = [cached] + [p for p in SNAPSHOT_PATHS if p != cached] if cached \
+        else list(SNAPSHOT_PATHS)
 
-    for path in SNAPSHOT_PATHS:
+    for path in paths:
+        url = f"http://{ip}{path}"
         try:
-            req = urllib.request.Request(
-                f"http://{ip}{path}",
-                headers={"Authorization": "Basic " + auth},
-            )
+            req = urllib.request.Request(url, headers={"Authorization": "Basic " + auth})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status != 200:
                     continue
                 data = resp.read(8 << 20)
+        except urllib.error.HTTPError as e:
+            if e.code != 401:
+                continue
+            # Камера просит Digest-авторизацию: повторяем запрос через
+            # открыватель, который умеет её вести (без этого Hikvision .55
+            # оставался без быстрого снимка вообще).
+            try:
+                if digest_opener is None:
+                    digest_opener = _digest_opener(user, password, ip)
+                with digest_opener.open(url, timeout=timeout) as resp:
+                    if resp.status != 200:
+                        continue
+                    data = resp.read(8 << 20)
+            except Exception:
+                continue
         except Exception:
             continue
         if data[:2] == b"\xff\xd8":
+            # Запоминаем рабочий адрес, чтобы следующий снимок начать с него.
+            _SNAPSHOT_PATH_CACHE[ip] = path
             return data
     return None
 

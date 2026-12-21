@@ -839,6 +839,10 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 
 			// Стримы
 			r.Get("/cameras/{id}/stream", streamH.GetStream)
+			// Фактические параметры потоков (разрешение, кодек, fps) для
+			// карточки камеры: измеряются ffprobe через go2rtc и кэшируются
+			// на десять минут.
+			r.Get("/cameras/{id}/stream-params", cameraH.StreamParams)
 			// Параметры потока для нативного клиента: адрес медиасервера и пути
 			// потоков. Права проверяются общим правилом для GET по камере
 			// (cameras.view), поэтому клиенту не нужно собирать адрес из

@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import CameraAssistant from '../components/CameraAssistant'
 import { useParams, useNavigate } from 'react-router-dom'
-import { camerasAPI, logsAPI, majesticAPI, eventsAPI, detectionAPI, detectionEnginesAPI, type Camera, type DetectionEvent, type StreamInfo, type NTPStatus, type CameraSIPStatus, type LogRemoteState, type MajesticWatchState } from '../api/client'
+import { camerasAPI, logsAPI, majesticAPI, eventsAPI, detectionAPI, detectionEnginesAPI, type Camera, type DetectionEvent, type StreamInfo, type StreamQuality, type StreamParams, type NTPStatus, type CameraSIPStatus, type LogRemoteState, type MajesticWatchState } from '../api/client'
 import { useAsync } from '../hooks/useApi'
 import { useToast } from '../context/ToastContext'
 import { usePermissions } from '../context/PermissionsContext'
@@ -74,6 +74,10 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
     })
   }, [])
   const [streamInfo, setStreamInfo] = useState<StreamInfo | null>(null)
+  // Фактические параметры потоков (разрешение, fps, кодек). Приходят
+  // отдельным запросом: сервер измеряет их ffprobe, это занимает секунды,
+  // и остальная карточка ждать этого не должна.
+  const [streamParams, setStreamParams] = useState<StreamParams | null>(null)
   const [showEdit, setShowEdit] = useState(false)
   // Какой поток показываем в плеере: основной или дополнительный.
   const [activeStream, setActiveStream] = useState<'main' | 'sub'>('main')
@@ -178,6 +182,15 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
       .catch(() => {})
   }
 
+  // Параметры потоков грузим отдельно и не блокируем карточку: сервер
+  // измеряет их ffprobe (2–6 с на первый запрос, дальше из кэша).
+  const loadStreamParams = () => {
+    if (!id) return
+    camerasAPI.streamParams(id)
+      .then(res => setStreamParams(res.data))
+      .catch(() => setStreamParams(null))
+  }
+
   // Состояние времени камеры. Ошибку тут глушим сознательно: камера может
   // быть недоступна, а карточка при этом должна открыться — остальное
   // в ней полезно и без сведений о времени.
@@ -224,6 +237,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
 
   useEffect(() => {
     loadStream()
+    loadStreamParams()
     if (!isOpenIPC) return
     loadNTP()
     loadSIP()
@@ -233,9 +247,25 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
 
   const events: DetectionEvent[] = eventsData?.events || []
 
+  // Фактические параметры потока одной строкой: разрешение · частота кадра ·
+  // кодек. «—» означает, что замер ещё не пришёл или не удался.
+  const qualityText = (q?: StreamQuality): string => {
+    if (!q || !q.ok) return '—'
+    const parts: string[] = []
+    if (q.width && q.height) parts.push(`${q.width}×${q.height}`)
+    if (q.fps) {
+      // Целые значения без запятой: «25 к/с» читается лучше, чем «25.0 к/с».
+      const v = q.fps % 1 === 0 ? q.fps.toFixed(0) : q.fps.toFixed(1)
+      parts.push(t('deviceCard.fps', { value: v }))
+    }
+    if (q.codec) parts.push(q.codec)
+    return parts.length ? parts.join(' · ') : '—'
+  }
+
   const handleRefresh = async () => {
     await Promise.all([refetch(), refetchEvents()])
     loadStream()
+    loadStreamParams()
     if (isOpenIPC) {
       loadNTP()
       loadSIP()
@@ -690,6 +720,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
                   <InfoRow label="RTSP" value={streamInfo?.main_rtsp_url || camera.main_stream || camera.rtsp_url || '—'} mono />
                   <InfoRow label="MSE" value={streamInfo?.mse_url || '—'} mono />
                   <InfoRow label="WebRTC" value={streamInfo?.webrtc_url || '—'} mono />
+                  <InfoRow label={t('cameraPage.lStreamParams')} value={qualityText(streamParams?.main)} />
                   <InfoRow label={t('cameraPage.lStatus')} value={streamInfo?.mse_url ? t('cameraPage.available') : t('cameraPage.unavailable')} />
                 </div>
 
@@ -697,6 +728,7 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
                 <div className="info-grid" style={{ marginBottom: 16 }}>
                   <InfoRow label="RTSP" value={streamInfo?.sub_rtsp_url || camera.sub_stream || '—'} mono />
                   <InfoRow label="MSE" value={streamInfo?.sub_mse_url || '—'} mono />
+                  <InfoRow label={t('cameraPage.lStreamParams')} value={qualityText(streamParams?.sub)} />
                   <InfoRow label={t('cameraPage.lPurpose')} value={t('cameraPage.purposeSub')} />
                   <InfoRow label={t('cameraPage.lStatus')} value={streamInfo?.sub_mse_url ? t('cameraPage.available') : t('cameraPage.unavailable')} />
                 </div>

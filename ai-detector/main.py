@@ -69,6 +69,7 @@ from voice_embedding import VoiceEmbedder, decode_audio, voice_registry_enabled
 from embeddings import crop_with_padding
 from attributes import dominant_color, dominant_colors_by_parts
 from snapshot_verify import keeps_object, to_fraction
+import snapshot_best
 # Классы событий от движков распознавания лежат в detection_config: этот
 # модуль импортируют и детектор, и тесты без загрузки тяжёлых моделей.
 from detection_config import RECOGNITION_CLASSES
@@ -613,6 +614,11 @@ async def main():
         enable_plates = engines.plates_enabled
         plate_region = engines.plate_region
         enable_audio = engines.audio_enabled
+        # Сколько кадров подряд номер должен продержаться до события.
+        # Настройка со страницы «Детекция» раньше до конвейера не доходила
+        # (разбирался только interval), и оператор мог ставить любое число —
+        # работало всегда значение PLATE_CONFIRM_FRAMES.
+        plate_confirm.confirm_frames = max(1, engines.plates_confirm_frames)
 
     # Объекты — основа остальных движков: лицо ищется у человека, номер —
     # у машины, и без детекции объектов эти движки работать не могут.
@@ -761,6 +767,16 @@ async def main():
     snapshot_from_publisher = os.getenv("SNAPSHOT_FROM_PUBLISHER", "1").strip().lower() \
         not in ("0", "false", "no", "off")
     snapshot_timeout = float(os.getenv("SNAPSHOT_TIMEOUT", "6"))
+    # Сколько снимков основного потока брать на одно событие и из них выбирать
+    # самый резкий. Снимок делается через ~секунду после кадра детекции, и
+    # движущийся объект на нём часто смазан: замер по записи 21.12.2026 показал,
+    # что резкость области машины между соседними кадрами отличается в 2–5 раз
+    # (60–4600 по дисперсии лапласиана). Несколько HTTP-снимков подряд на
+    # OpenIPC занимают 0,05–0,2 с каждый, поэтому выбор почти бесплатен.
+    snapshot_shots = max(1, int(os.getenv("SNAPSHOT_SHOTS", "3")))
+    # Бюджет времени на выбор, сек. У части камер HTTP-снимок занимает до
+    # секунды: лучше один кадр вовремя, чем три и опоздание событию.
+    snapshot_best_budget = float(os.getenv("SNAPSHOT_BEST_BUDGET", "1.2"))
     # Проверять ли снимок события на наличие объекта. Умолчание — проверять:
     # без этого в события попадали кадры, где объект уже ушёл. Флаг нужен,
     # чтобы отключить лишний инференс на слабом процессоре без правки кода.
@@ -1282,6 +1298,71 @@ async def main():
             return None
         finally:
             snapshot_waiters.pop(req_id, None)
+
+    async def request_snapshots(camera_id: str) -> list[str]:
+        """Несколько снимков основного потока подряд (base64 JPEG).
+
+        Зачем не один. Снимок берётся не в тот же миг, когда был кадр детекции,
+        а через ~секунду (пакетная детекция, запрос к камере), и машина за это
+        время успевает смазаться. Соседний кадр через 0.1–0.2 с часто резче
+        предыдущего, поэтому берём несколько и потом выбираем лучший.
+        """
+        shots: list[str] = []
+        started = time.monotonic()
+        for i in range(snapshot_shots):
+            budget_left = snapshot_best_budget - (time.monotonic() - started)
+            if i > 0 and budget_left <= 0.2:
+                break
+            # Первый снимок ждём сколько даёт общий таймаут: именно он раньше
+            # всех доходит до события. Последующие — только пока есть бюджет.
+            wait = snapshot_timeout if i == 0 else max(0.3, min(snapshot_timeout, budget_left))
+            shot = await request_snapshot(camera_id, wait)
+            if not shot:
+                # Публикатор не ответил или кадра нет: следующие попытки ничего
+                # не изменят, а только задержат публикацию события.
+                break
+            shots.append(shot)
+        return shots
+
+    async def choose_snapshot(camera_id: str, shots: list[str],
+                              expected: list[dict]) -> str | None:
+        """Самый резкий снимок среди тех, где объект ещё в кадре.
+
+        Проверка идёт по КАЖДОМУ кадру серии, а не по одному: снимок делается
+        через ~секунду после кадра детекции, и на части серии машина уже
+        уехала. Раньше (с одним снимком) провал проверки сразу означал откат на
+        кадр субпотока 704×576 — из-за этого 16% снимков за неделю были из
+        субпотока. С серией достаточно, чтобы объект был хотя бы на одном
+        кадре, и из таких выбирается самый чёткий.
+        """
+        started = time.monotonic()
+        total = len(shots)
+        if snapshot_verify and detector is not None and expected:
+            left: list[str] = []
+            for shot in shots:
+                try:
+                    raw = base64.b64decode(shot)
+                    keep = await asyncio.to_thread(
+                        detector.snapshot_has_object, raw, expected)
+                except Exception:
+                    # Сбой проверки не повод терять снимок.
+                    keep = True
+                if keep:
+                    left.append(shot)
+            shots = left
+        if not shots:
+            return None
+        region = snapshot_best.largest_region(expected)
+        # Оценка резкости — декодирование JPEG в отдельном потоке: 4K-кадр
+        # разбирается десятки миллисекунд, и в общем цикле кадров это
+        # заметная задержка.
+        best = await asyncio.to_thread(snapshot_best.pick_sharpest, shots, region)
+        if best:
+            score = await asyncio.to_thread(snapshot_best.sharpness, best, region)
+            logger.debug(
+                f"[{camera_id[:8]}] снимок: кадров {total}, с объектом {len(shots)}, "
+                f"резкость {score:.0f}, всего {(time.monotonic() - started) * 1000:.0f} мс")
+        return best
 
     async def refine_vehicle_attrs(camera_id: str, probes: list, plate_rec) -> None:
         """Досчитывает марку машины по соседним кадрам, если с одного не вышло.
@@ -1961,49 +2042,33 @@ async def main():
                 # приходит из субпотока, а его 704×576 для снимка события
                 # мало. Не дождались — берём кадр детекции: событие важнее
                 # качества снимка.
+                #
+                # Берём сразу несколько снимков подряд: объект движется, и на
+                # одном кадре он смазан, а на соседнем через 0.1–0.2 с — чёток.
+                # Из серии выбирается самый резкий среди тех кадров, где объект
+                # ещё в кадре (см. choose_snapshot). Проверка «объект на
+                # снимке» по каждому кадру серии сокращает откат на субпоток:
+                # раньше снимок был один, и если объект успевал уйти, событие
+                # оставалось с кадром детекции 704×576.
+                expected = expected_on_snapshot()
                 async with snapshot_jobs:
-                    snapshot_b64 = await request_snapshot(camera_id)
-                if snapshot_b64:
-                    snapshot_source = "full"
-
-                # Снимок приходит через секунды после кадра детекции, и
-                # объект за это время успевает уйти. Проверяем, что он ещё
-                # на снимке. Раньше провал проверки означал подмену на кадр
-                # детекции из субпотока (704 px) — именно из-за этого часть
-                # снимков была «сильно порезанной». Объект мог просто
-                # сдвинуться за время запроса: полный кадр всё равно
-                # полезнее, поэтому оставляем его и только пишем в лог.
-                if (snapshot_b64 and snapshot_verify and detector is not None
-                        and img is not None):
-                    expected = expected_on_snapshot()
-                    if expected:
-                        try:
-                            raw = base64.b64decode(snapshot_b64)
-                            keep = await asyncio.to_thread(
-                                detector.snapshot_has_object, raw, expected)
-                        except Exception:
-                            # Сбой проверки не повод терять снимок.
-                            keep = True
-                        if not keep:
-                            # Объекта на полном кадре нет. Это значит, что
-                            # между кадром детекции и запросом снимка прошло
-                            # больше времени, чем объект стоит в кадре, либо
-                            # камера отдала снимок от другого момента. Раньше
-                            # такой снимок оставляли — и в интерфейсе
-                            # появлялись события «машина», где машины нет:
-                            # модель описывала пустой двор. Поэтому берём кадр
-                            # детекции: объект на нём есть по определению, он
-                            # же и распознан. Кадр мельче (субпоток), но
-                            # событие без объекта бесполезно вовсе.
-                            jpeg = detector.encode_jpeg(img)
-                            if jpeg:
-                                snapshot_b64 = base64.b64encode(jpeg).decode("ascii")
-                                snapshot_source = "detection"
-                                logger.info(
-                                    f"[{camera_id[:8]}] объекта нет на полном "
-                                    f"кадре — беру кадр детекции")
-                            else:
-                                snapshot_source = "full"
+                    shots = await request_snapshots(camera_id)
+                snapshot_b64 = None
+                if shots:
+                    snapshot_b64 = await choose_snapshot(camera_id, shots, expected)
+                    if snapshot_b64:
+                        snapshot_source = "full"
+                    elif snapshot_verify and expected and detector is not None:
+                        # Объект не нашёлся ни на одном кадре серии. Это значит,
+                        # что между кадром детекции и запросом снимка прошло
+                        # больше времени, чем объект стоит в кадре, либо камера
+                        # отдала снимок от другого момента. Оставлять такой
+                        # снимок нельзя — в интерфейсе появлялись события
+                        # «машина», где машины нет, — поэтому берём кадр
+                        # детекции: объект на нём есть по определению.
+                        logger.info(
+                            f"[{camera_id[:8]}] объекта нет на полном кадре — "
+                            f"беру кадр детекции")
 
                 if snapshot_b64 is None and detector is not None and img is not None:
                     # Полный кадр не пришёл (камера не ответила, таймаут):
@@ -2013,9 +2078,10 @@ async def main():
                     if jpeg:
                         snapshot_b64 = base64.b64encode(jpeg).decode("ascii")
                         snapshot_source = "detection"
-                        logger.info(
-                            f"[{camera_id[:8]}] снимок основного потока не "
-                            f"получен — беру кадр детекции")
+                        if not shots:
+                            logger.info(
+                                f"[{camera_id[:8]}] снимок основного потока не "
+                                f"получен — беру кадр детекции")
 
             # Живые рамки кадра — своим каналом, не через события.
             # События пишутся эпизодами (раз на появление объекта), и
@@ -2199,6 +2265,16 @@ async def main():
     # поднять, если распознавание перестанет успевать, и опустить, если
     # быстрые машины стали проскакивать между попытками.
     plate_interval = float(os.getenv("PLATE_OCR_INTERVAL", "0.5"))
+    # Частота распознавания тоже задаётся со страницы «Детекция»: раньше
+    # значение из базы разбиралось, но здесь бралось только из окружения.
+    if engines.source == "настройки сервера" and engines.plate_interval > 0:
+        plate_interval = engines.plate_interval
+    # Печатаем действующие значения: без этого при разборе «номер не
+    # распознаётся» не видно, какое число кадров подтверждения и какая пауза
+    # реально применяются (раньше настройки со страницы не доходили вовсе).
+    logger.info(
+        f"номера: подтверждение по {plate_confirm.confirm_frames} кадр(ам), "
+        f"пауза распознавания {plate_interval:.2f} с")
     plate_last_try: dict[str, float] = {}
 
     async def handle_plate_frame(payload: bytes, now: float):
@@ -2229,8 +2305,15 @@ async def main():
             # Атрибутику машины не спрашиваем: кадр обрезан границей
             # зоны, и движок читал бы машину с обрезка — атрибуты
             # вышли бы правдоподобной выдумкой.
+            t_detect = time.perf_counter()
             probes = await asyncio.to_thread(
                 plate_rec.detect, img, [], fmt, vehicle_attrs=False)
+            # Сколько кадр зоны стоил и что на нём нашлось — в журнал по
+            # отладке: без этих чисел «номер пропустили» неотличимо от
+            # «кадр зоны вообще не успел разобраться».
+            logger.debug(
+                f"[{camera_id[:8]}] зона номера: {(time.perf_counter() - t_detect) * 1000:.0f} мс, "
+                f"найдено {len(probes)}")
         except Exception as e:
             logger.debug(f"[{camera_id[:8]}] сбой распознавания номера: {e}")
             return
@@ -2351,6 +2434,14 @@ async def main():
                     # занимая воркер. Так очередь не растёт, а следующий
                     # кадр придёт через десятые доли секунды — номер виден
                     # на нескольких кадрах подряд (см. PLATE_OCR_INTERVAL).
+                    # Счётчик отброшенных нужен при разборе «номер
+                    # пропустили»: без него по журналу не видно, что кадры
+                    # зоны не доходили до распознавания.
+                    plate_dropped[0] += 1
+                    if plate_dropped[0] % 100 == 1:
+                        logger.debug(
+                            f"кадры зоны не разобраны: все {plate_parse_limit} "
+                            f"мест заняты, отброшено {plate_dropped[0]}")
                     continue
                 plate_in_flight += 1
                 # Время приёма кадра задаёт его порядок в памяти
@@ -2386,6 +2477,8 @@ async def main():
     # занимали воркеров зря.
     plate_parse_limit = int(os.getenv("PLATE_PARSE_LIMIT", "6"))
     plate_in_flight = 0
+    # Сколько кадров зоны отброшено из-за занятых мест (см. plate_worker).
+    plate_dropped = [0]
 
     # Воркеров больше, чем кадров в разборе: пока часть занята, остальные
     # успевают забирать кадры из очереди. Меньшее число воркеров и было
