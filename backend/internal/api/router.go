@@ -427,7 +427,7 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	// Часть из них работает вне JWT-группы: тег <img>, hls.js и нативные
 	// плееры не умеют передавать заголовок Authorization. Такие запросы
 	// опознаёт сам guard — по токену из параметра, а не из контекста.
-	accessGuard := handlers.NewAccessGuard(cfg.CameraAccessSvc, cfg.ACSUserAccessSvc, userSvc, tokenAuth)
+	accessGuard := handlers.NewAccessGuard(cfg.CameraAccessSvc, cfg.ACSUserAccessSvc, userSvc, tokenAuth, apiKeySvc)
 	accessH := handlers.NewAccessHandler(
 		cfg.AccessGrantSvc, cfg.CameraAccessSvc, cfg.ACSUserAccessSvc,
 		cfg.CameraSvc, cfg.ACSSvc, cfg.ACSAccessSvc, userSvc,

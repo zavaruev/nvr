@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"net/http"
 	"strings"
 
@@ -59,11 +60,20 @@ func allowedCameraFilter(r *http.Request, guard *AccessGuard) []uuid.UUID {
 // рано или поздно разошлась бы с остальными, и одна из точек осталась бы без
 // проверки — а адрес потока или идентификатор двери, подсмотренный один раз,
 // обошёл бы все списки.
+// apiKeyUserResolver резолвит ключ доступа (nvr_…) в его владельца.
+// Интерфейс, а не *service.APIKeyService напрямую: проверка хэша, отзыва,
+// срока и блокировки живёт в сервисе, а guard'у нужен только сам владелец —
+// так ветку ключа можно тестировать без базы.
+type apiKeyUserResolver interface {
+	UserByToken(ctx context.Context, token string) (*domain.User, bool)
+}
+
 type AccessGuard struct {
 	access    *service.CameraAccessService
 	acs       *service.ACSUserAccessService
 	users     *service.UserService
 	tokenAuth *jwtauth.JWTAuth
+	apiKeys   apiKeyUserResolver
 }
 
 func NewAccessGuard(
@@ -71,8 +81,9 @@ func NewAccessGuard(
 	acs *service.ACSUserAccessService,
 	users *service.UserService,
 	tokenAuth *jwtauth.JWTAuth,
+	apiKeys apiKeyUserResolver,
 ) *AccessGuard {
-	return &AccessGuard{access: access, acs: acs, users: users, tokenAuth: tokenAuth}
+	return &AccessGuard{access: access, acs: acs, users: users, tokenAuth: tokenAuth, apiKeys: apiKeys}
 }
 
 // User отдаёт пользователя запроса: из контекста (middleware) или по токену
@@ -92,10 +103,6 @@ func (g *AccessGuard) User(r *http.Request) *domain.User {
 // Имена параметров те же, что у остальных обработчиков вне JWT-группы:
 // ?jwt= — стандарт jwtauth, ?token= — используется в ссылках HLS.
 func (g *AccessGuard) userFromToken(r *http.Request) *domain.User {
-	if g.tokenAuth == nil || g.users == nil {
-		return nil
-	}
-
 	tokenStr := r.URL.Query().Get("jwt")
 	if tokenStr == "" {
 		tokenStr = r.URL.Query().Get("token")
@@ -106,6 +113,28 @@ func (g *AccessGuard) userFromToken(r *http.Request) *domain.User {
 		}
 	}
 	if tokenStr == "" {
+		return nil
+	}
+
+	// Ключ доступа (nvr_…) — тот же вход, что и в обычной группе (mw.Auth):
+	// права у него владельца, отдельной ветки в правилах ниже нет. Без этой
+	// ветки внегрупповые маршруты (<img>-снимки) опознавали только JWT, и
+	// клиент с ключом (нативное приложение, голосовой шлюз через MCP)
+	// получал 404 на снимок события, хотя тот же ключ открывает ему события
+	// в основной группе. Неверный ключ как JWT не пробуем — как в mw.Auth:
+	// префикс nvr_ не бывает у токена сессии.
+	if service.IsAPIKey(tokenStr) {
+		if g.apiKeys == nil {
+			return nil
+		}
+		user, ok := g.apiKeys.UserByToken(r.Context(), tokenStr)
+		if !ok {
+			return nil
+		}
+		return user
+	}
+
+	if g.tokenAuth == nil || g.users == nil {
 		return nil
 	}
 
