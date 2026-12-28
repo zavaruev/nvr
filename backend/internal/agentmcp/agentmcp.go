@@ -44,6 +44,15 @@ type CameraLister interface {
 	List(ctx context.Context) ([]domain.Camera, error)
 }
 
+// LivePreview отдаёт текущий кадр камеры. Его реализует
+// *service.CameraPreviewService.
+//
+// Интерфейс, а не готовый сервис: инструменту нужен один вызов, а в тестах
+// достаточно заглушки, отдающей байты JPEG или ошибку.
+type LivePreview interface {
+	LiveFrame(ctx context.Context, id uuid.UUID, width int) ([]byte, string, error)
+}
+
 // Options собирает всё, что нужно инструментам.
 //
 // Обработчики передаются функциями, а не готовыми типами: это те же методы,
@@ -65,6 +74,9 @@ type Options struct {
 
 	// Медиа: последний снимок и клип камеры.
 	Cameras CameraLister
+	// Preview отдаёт живой кадр с камеры тем же путём, что и плитка
+	// веб-интерфейса. Nil — инструмент показывает только снимок события.
+	Preview LivePreview
 	// BotStore отдаёт последний снимок/клип камеры из базы событий.
 	BotStore *telegrambot.PGStore
 	Storage  *service.StorageService
@@ -109,7 +121,7 @@ func NewServer(o Options) *mcp.Server {
 	}, o.camerasList)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "camera_snapshot",
-		Description: "Последний снимок камеры за сутки как картинка. Камеру можно назвать именем или id.",
+		Description: "Текущий кадр с камеры сейчас. Если камера его не отдала — последний снимок события за сутки. Камеру можно назвать именем или id.",
 	}, o.cameraSnapshot)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "camera_clip",
@@ -804,28 +816,76 @@ func (o *Options) cameraSnapshot(ctx context.Context, _ *mcp.CallToolRequest, in
 	if !o.allowsCamera(ctx, cam.ID) {
 		return nil, nil, fmt.Errorf("камера «%s» недоступна этому пользователю", cam.Name)
 	}
+
+	// Сначала живой кадр: на «покажи камеру» ждут «сейчас», а не последнее
+	// событие. Раньше инструмент читал только снимок события и отдавал кадр
+	// часовой давности при полностью живой камере.
+	var liveErr error
+	if o.Preview != nil {
+		pctx, cancel := context.WithTimeout(ctx, service.PreviewRequestTimeout)
+		data, mime, err := o.Preview.LiveFrame(pctx, cam.ID, 0)
+		cancel()
+		if err == nil && len(data) > 0 {
+			if mime == "" {
+				// Тип нужен клиенту MCP, а пустой MIME оставил бы картинку
+				// без типа: живой кадр сервиса всегда JPEG.
+				mime = "image/jpeg"
+			}
+			caption := fmt.Sprintf("Камера «%s», живой кадр %s",
+				cam.Name, time.Now().Format("02.01.2006 15:04:05"))
+			return &mcp.CallToolResult{Content: []mcp.Content{
+				&mcp.TextContent{Text: caption},
+				&mcp.ImageContent{Data: data, MIMEType: mime},
+			}}, nil, nil
+		}
+		if err != nil {
+			liveErr = err
+		} else if len(data) == 0 {
+			// Сервис по контракту пустой кадр без ошибки не отдаёт, но
+			// такой ответ всё равно нельзя выдать за успех, а причину
+			// отказа ниже нужно назвать — и в ошибке, и в подписи.
+			liveErr = errors.New("камера отдала пустой кадр")
+		}
+	}
+
+	// Причина неудачи живого кадра идёт дальше в каждую ветку: если снимка
+	// тоже нет, ошибка без неё прячет, почему кадра нет вообще; если снимок
+	// нашёлся, подпись обязана предупредить, что это не «сейчас».
+	liveNote := ""
+	if liveErr != nil {
+		liveNote = fmt.Sprintf("живой кадр не получен (%v), ", liveErr)
+	}
+
 	if o.BotStore == nil || o.Storage == nil {
+		if liveErr != nil {
+			return nil, nil, fmt.Errorf("живой кадр не получен: %w", liveErr)
+		}
 		return nil, nil, errors.New("хранилище событий недоступно")
 	}
 	snap, err := o.BotStore.LatestSnapshot(ctx, cam.ID, time.Now().Add(-snapshotWindow))
 	if err != nil {
-		return nil, nil, fmt.Errorf("не удалось прочитать снимок: %w", err)
+		return nil, nil, fmt.Errorf("%sне удалось прочитать снимок события: %w", liveNote, err)
 	}
 	if snap == nil {
-		return nil, nil, fmt.Errorf("за сутки снимков с камеры «%s» нет", cam.Name)
+		return nil, nil, fmt.Errorf("%sснимков за сутки с камеры «%s» нет", liveNote, cam.Name)
 	}
 	data, _, err := o.Storage.ReadStoredFile(ctx, snap.Path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("не удалось открыть файл снимка: %w", err)
+		return nil, nil, fmt.Errorf("%sне удалось открыть файл снимка события: %w", liveNote, err)
 	}
 	if len(data) == 0 {
-		return nil, nil, errors.New("файл снимка пуст")
+		return nil, nil, fmt.Errorf("%sфайл снимка события пуст", liveNote)
 	}
 	mime := "image/jpeg"
 	if strings.HasSuffix(strings.ToLower(snap.Path), ".png") {
 		mime = "image/png"
 	}
-	caption := fmt.Sprintf("Камера «%s», снимок события %s", cam.Name, snap.Time.Format("02.01.2006 15:04:05"))
+	// Подпись запасного снимка обязана с первого взгляда отличаться от
+	// живого кадра: именно снимок события под видом «сейчас» и был багом.
+	caption := fmt.Sprintf("Камера «%s», снимок события %s (не текущий кадр)", cam.Name, snap.Time.Format("02.01.2006 15:04:05"))
+	if liveErr != nil {
+		caption = fmt.Sprintf("Живой кадр не получен (%v). %s", liveErr, caption)
+	}
 	if snap.Class != "" {
 		caption += ", класс " + snap.Class
 	}

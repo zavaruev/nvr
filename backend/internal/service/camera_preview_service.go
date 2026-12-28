@@ -141,13 +141,41 @@ func NewCameraPreviewService(repo *postgres.CameraRepo) *CameraPreviewService {
 // width — желаемая ширина; 0 или значение больше предела означает
 // «подогнать под предел». Готовый кадр кэшируется на несколько секунд,
 // чтобы обновление списка камер не превращалось в запрос на каждую плитку.
+// Если камера перестала отвечать, отдаётся последний удачный кадр: плитке
+// лучше показать картинку пусть и старее, чем пустое место.
 func (s *CameraPreviewService) Frame(ctx context.Context, id uuid.UUID, width int) ([]byte, string, error) {
+	return s.frame(ctx, id, width, false)
+}
+
+// LiveFrame возвращает кадр «сейчас»: без кэша и без подмены последним
+// удачным.
+//
+// Если камера молчит, возвращается ошибка. Это важно тому, кто обещает
+// пользователю живой кадр: показать пятиминутную картинку под видом
+// текущей — соврать. Пусть вызывающий сам решит, откатиться ли на снимок
+// последнего события и честно назвать его время.
+//
+// Пометку «занята» (previewBusyBackoff) живой кадр тоже не слушается: она
+// защищает опрос плиток от мёртвой камеры, а здесь человек или агент явно
+// попросил «сейчас» — отказать без попытки значит вернуть старую
+// картинку даже тогда, когда камера уже ожила. Цена попытки ограничена
+// таймаутами внутри: несколько повторов HTTP и один заход в поток.
+func (s *CameraPreviewService) LiveFrame(ctx context.Context, id uuid.UUID, width int) ([]byte, string, error) {
+	return s.frame(ctx, id, width, true)
+}
+
+// frame — общая работа Frame и LiveFrame. live запрещает все послабления
+// плиток: кэш, последний удачный кадр и отказ по пометке занятости. Такой
+// кадр либо свежий с камеры, либо ошибка.
+func (s *CameraPreviewService) frame(ctx context.Context, id uuid.UUID, width int, live bool) ([]byte, string, error) {
 	if width <= 0 || width > previewMaxWidth {
 		width = previewMaxWidth
 	}
 
-	if frame, ct, ok := s.fromCache(id, width); ok {
-		return frame, ct, nil
+	if !live {
+		if frame, ct, ok := s.fromCache(id, width); ok {
+			return frame, ct, nil
+		}
 	}
 
 	// Камера недавно не смогла отдать кадр — не мучаем её и не тормозим
@@ -155,7 +183,8 @@ func (s *CameraPreviewService) Frame(ctx context.Context, id uuid.UUID, width in
 	//
 	// Проверка стоит до обращения к камере намеренно: смысл её в том,
 	// чтобы запрос завершился сразу, а не прошёл все повторы заново.
-	if s.isBusy(id) {
+	// Живой кадр её пропускает, иначе он не был бы живым, — см. LiveFrame.
+	if !live && s.isBusy(id) {
 		if stale, ct, ok := s.lastGood(id); ok {
 			return stale, ct, nil
 		}
@@ -204,9 +233,12 @@ func (s *CameraPreviewService) Frame(ctx context.Context, id uuid.UUID, width in
 
 		// Если раньше кадр приходил, лучше показать последний удачный,
 		// чем пустую плитку или значок ошибки: картинка устареет, но
-		// оператор увидит обстановку.
-		if stale, ct, ok := s.lastGood(id); ok {
-			return stale, ct, nil
+		// оператор увидит обстановку. Живому кадру так делать нельзя:
+		// он обещан «сейчас».
+		if !live {
+			if stale, ct, ok := s.lastGood(id); ok {
+				return stale, ct, nil
+			}
 		}
 		return nil, "", fmt.Errorf("камера %s: %w", cam.IP, err)
 	}

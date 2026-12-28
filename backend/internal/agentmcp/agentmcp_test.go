@@ -3,6 +3,7 @@ package agentmcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,8 @@ import (
 
 	"github.com/nvr/backend/internal/api/middleware"
 	"github.com/nvr/backend/internal/domain"
+	"github.com/nvr/backend/internal/service"
+	"github.com/nvr/backend/internal/telegrambot"
 )
 
 // adminUser достаточно для любой проверки прав: роль администратора
@@ -482,3 +485,123 @@ func TestHandlerExtendsTheWriteDeadlinePastTheAssistantBudget(t *testing.T) {
 	}
 }
 
+// previewStub — заглушка живого кадра: отдаёт заданные байты или ошибку и
+// запоминает, какую камеру и ширину просили.
+type previewStub struct {
+	frame    []byte
+	mime     string
+	err      error
+	calls    int
+	gotID    uuid.UUID
+	gotWidth int
+}
+
+func (p *previewStub) LiveFrame(_ context.Context, id uuid.UUID, width int) ([]byte, string, error) {
+	p.calls++
+	p.gotID, p.gotWidth = id, width
+	return p.frame, p.mime, p.err
+}
+
+// На «покажи камеру» инструмент должен отдавать текущий кадр, а не снимок
+// последнего события: тот может быть часовой давности при живой камере.
+func TestCameraSnapshotReturnsTheLiveFrame(t *testing.T) {
+	id := uuid.New()
+	p := &previewStub{frame: []byte{0xFF, 0xD8, 0xFF, 0xD9}, mime: "image/jpeg"}
+	// Хранилище снимков тоже подключено, но с пустой базой: оно отвечает
+	// ошибкой на любое чтение. Если инструмент сначала спросит снимок
+	// события, тест упадёт с этой ошибкой вместо кадра, — так проверяется
+	// именно приоритет живого кадра, а не просто его наличие.
+	o := Options{
+		Cameras:  camStub{{ID: id, Name: "Кухня"}},
+		Preview:  p,
+		BotStore: telegrambot.NewPGStore(nil),
+		Storage:  &service.StorageService{},
+	}
+	ctx := withUser(context.Background(), adminUser())
+
+	res, _, err := o.cameraSnapshot(ctx, nil, cameraSnapshotIn{Camera: "Кухня"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p.calls != 1 || p.gotID != id || p.gotWidth != 0 {
+		// Ширина 0 — договорённость инструмента с сервисом: «размер по
+		// умолчанию для превью», конкретный предел держит сам сервис.
+		t.Fatalf("LiveFrame called %d times for %s width %d, want 1 call for the asked camera at the default width", p.calls, p.gotID, p.gotWidth)
+	}
+	if len(res.Content) != 2 {
+		t.Fatalf("got %d content parts, want text + image", len(res.Content))
+	}
+	text, ok := res.Content[0].(*mcp.TextContent)
+	if !ok || !strings.Contains(text.Text, "живой кадр") || strings.Contains(text.Text, "снимок события") {
+		t.Fatalf("caption does not name the live frame (or names an event snapshot): %#v", res.Content[0])
+	}
+	img, ok := res.Content[1].(*mcp.ImageContent)
+	if !ok || len(img.Data) != 4 || img.MIMEType != "image/jpeg" {
+		t.Fatalf("image part is not the live frame: %#v", res.Content[1])
+	}
+}
+
+// Если живой кадр не получился, ошибка должна говорить именно об этом и
+// сохранять исходную причину, а не «снимков нет»: иначе ни пользователь,
+// ни агент не поймут, что случилось с камерой.
+func TestCameraSnapshotReportsTheLiveFailure(t *testing.T) {
+	id := uuid.New()
+	p := &previewStub{err: errors.New("камера занята")}
+	o := Options{Cameras: camStub{{ID: id, Name: "Кухня"}}, Preview: p}
+	ctx := withUser(context.Background(), adminUser())
+
+	_, _, err := o.cameraSnapshot(ctx, nil, cameraSnapshotIn{Camera: "Кухня"})
+	if err == nil || !strings.Contains(err.Error(), "живой кадр не получен") || !strings.Contains(err.Error(), "камера занята") {
+		t.Fatalf("want a live-frame error carrying its cause, got %v", err)
+	}
+}
+
+// Причина неудачи живого кадра не должна теряться и тогда, когда запасной
+// путь тоже падает: раньше ошибка базы отвечала сама по себе, и исходная
+// причина («камера занята») из ответа пропадала.
+func TestCameraSnapshotLiveFailureSurvivesSnapshotError(t *testing.T) {
+	id := uuid.New()
+	p := &previewStub{err: errors.New("камера занята")}
+	o := Options{
+		Cameras:  camStub{{ID: id, Name: "Кухня"}},
+		Preview:  p,
+		BotStore: telegrambot.NewPGStore(nil), // база недоступна: чтение снимка упадёт
+		Storage:  &service.StorageService{},
+	}
+	ctx := withUser(context.Background(), adminUser())
+
+	_, _, err := o.cameraSnapshot(ctx, nil, cameraSnapshotIn{Camera: "Кухня"})
+	if err == nil || !strings.Contains(err.Error(), "камера занята") || !strings.Contains(err.Error(), "не удалось прочитать снимок") {
+		t.Fatalf("want both the live cause and the snapshot error, got %v", err)
+	}
+}
+
+// Пустой кадр без ошибки — не успех: выдать его за картинку нельзя, а в
+// ошибке нужно прямо сказать, что кадр был пуст.
+func TestCameraSnapshotEmptyLiveFrameIsNotSuccess(t *testing.T) {
+	id := uuid.New()
+	p := &previewStub{frame: nil, mime: "image/jpeg"}
+	o := Options{Cameras: camStub{{ID: id, Name: "Кухня"}}, Preview: p}
+	ctx := withUser(context.Background(), adminUser())
+
+	_, _, err := o.cameraSnapshot(ctx, nil, cameraSnapshotIn{Camera: "Кухня"})
+	if err == nil || !strings.Contains(err.Error(), "пустой кадр") {
+		t.Fatalf("want an empty-frame error, got %v", err)
+	}
+}
+
+// Живой путь не должен обходить проверку прав: без права на события камера
+// даже не спрашивается, иначе любой токен с доступом к MCP видел бы кадры.
+func TestCameraSnapshotRefusesWithoutPermission(t *testing.T) {
+	id := uuid.New()
+	p := &previewStub{frame: []byte{0xFF, 0xD8, 0xFF, 0xD9}, mime: "image/jpeg"}
+	o := Options{Cameras: camStub{{ID: id, Name: "Кухня"}}, Preview: p}
+	ctx := withUser(context.Background(), viewerUser())
+
+	if _, _, err := o.cameraSnapshot(ctx, nil, cameraSnapshotIn{Camera: "Кухня"}); err == nil {
+		t.Fatal("expected a permission error")
+	}
+	if p.calls != 0 {
+		t.Fatalf("the camera must not be asked without the permission, got %d calls", p.calls)
+	}
+}
