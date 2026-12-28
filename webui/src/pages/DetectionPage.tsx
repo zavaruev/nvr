@@ -227,6 +227,7 @@ export default function DetectionPage() {
             onEnabled={(v) => patch({ plates: { ...draft.plates, enabled: v } })}
             device={draft.plates.device}
             onDevice={(v) => patch({ plates: { ...draft.plates, device: v } })}
+            igpu
           >
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 14 }}>
               <Field label={t('detectionPage.region')} hint={t('detectionPage.regionHint')}>
@@ -441,7 +442,7 @@ function StateCard({ runtime, restartAvailable }: { runtime: DetectionRuntime | 
 
 /** Карточка одного движка: включение и устройство вычислений. */
 function EngineCard({
-  title, hint, runtime, enabled, onEnabled, device, onDevice, fixedDevice, children,
+  title, hint, runtime, enabled, onEnabled, device, onDevice, igpu, fixedDevice, children,
 }: {
   title: string
   hint: string
@@ -450,6 +451,8 @@ function EngineCard({
   onEnabled: (v: boolean) => void
   device?: EngineDevice
   onDevice?: (v: EngineDevice) => void
+  /** Предлагать ли встроенную графику Intel. */
+  igpu?: boolean
   /** Устройство без выбора: показывается текстом. */
   fixedDevice?: string
   children?: React.ReactNode
@@ -491,6 +494,7 @@ function EngineCard({
               <option value="auto">{t('detectionPage.deviceAuto')}</option>
               <option value="cpu">{t('detectionPage.deviceCpu')}</option>
               <option value="gpu">{t('detectionPage.deviceGpu')}</option>
+              {igpu && <option value="igpu">{t('detectionPage.deviceIgpu')}</option>}
             </select>
           </Field>
         )}

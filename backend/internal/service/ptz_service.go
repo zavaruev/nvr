@@ -67,9 +67,17 @@ type PTZStatus struct {
 	Supports bool    `json:"supports_ptz"`
 }
 
+// ptzHTTPTimeout — сколько ждать ответа ONVIF.
+//
+// Восемь секунд не хватало XM-камерам (V380 и 192.168.1.115): на
+// RelativeMove такая камера отвечает «200 OK» через 9,7 секунды — она
+// сначала отрабатывает поворот, потом присылает ответ. Формально запрос
+// исполнен, а у нас был таймаут и ошибка 502.
+const ptzHTTPTimeout = 15 * time.Second
+
 func NewPTZServiceClient() *PTZServiceClient {
 	return &PTZServiceClient{
-		client:     &http.Client{Timeout: 8 * time.Second},
+		client:     &http.Client{Timeout: ptzHTTPTimeout},
 		devices:    make(map[string]*ptzDevice),
 		ports:      make(map[string]int),
 		continuous: make(map[string]bool),
@@ -167,12 +175,23 @@ func (p *PTZServiceClient) callVersion(ctx context.Context, ip, username, passwo
 			lastErr = readErr
 			continue
 		}
-		p.rememberPort(ip, port)
 		if resp.StatusCode != http.StatusOK {
-			// Тело нужно вызывающему: по нему видно, ошибка это версии SOAP
+			// 404 значит, что на этом порту ONVIF нет: у XM (V380 и только
+			// что добавленная 192.168.1.115) на 80-м порту живёт только
+			// веб-сервер камеры, а служба ONVIF — на 8899. Без этой ветки
+			// перебор портов останавливался на первом же 404, и поворот
+			// не работал вовсе, хотя до рабочего порта дело не доходило.
+			if resp.StatusCode == http.StatusNotFound {
+				lastErr = fmt.Errorf("onvif: служба %s не найдена на порту %d", service, port)
+				continue
+			}
+			// Порт верный, ответила сама служба — запоминаем его. Тело
+			// нужно вызывающему: по нему видно, ошибка это версии SOAP
 			// или настоящий отказ камеры.
+			p.rememberPort(ip, port)
 			return data, fmt.Errorf("onvif returned status %d", resp.StatusCode)
 		}
+		p.rememberPort(ip, port)
 		// ONVIF сообщает об ошибке внутри тела с кодом 200.
 		if bytes.Contains(data, []byte("Fault")) {
 			return data, fmt.Errorf("onvif fault: %s", extractFaultReason(data))

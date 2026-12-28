@@ -33,6 +33,9 @@ const (
 	// и скажет об этом: молчаливое падение на процессор здесь опаснее, потому
 	// что человек рассчитывает на другое быстродействие.
 	EngineDeviceGPU EngineDevice = "gpu"
+	// EngineDeviceIGPU — сначала встроенная графика Intel, потом дискретная.
+	// Только для номеров: остальные движки на графике Intel не считают.
+	EngineDeviceIGPU EngineDevice = "igpu"
 )
 
 // Valid сообщает, известно ли такое устройство.
@@ -101,7 +104,7 @@ type PlateEngineSettings struct {
 	// установки (переменная PLATE_OCR_ENGINE).
 	OCR string `json:"ocr,omitempty"`
 	// DetectorModel — файл модели поиска области номера. Расширение решает
-	// рантайм: .xml — OpenVINO (процессор), .pt — torch (может на карте).
+	// рантайм: .xml — OpenVINO (NPU, графика Intel или процессор), .pt — torch (может на карте).
 	// Пусто — значение установки (PLATE_DETECTOR_MODEL).
 	DetectorModel string `json:"detector_model,omitempty"`
 }
@@ -239,7 +242,7 @@ func ValidateDetectionEngines(cfg DetectionEnginesSettings) error {
 	if !cfg.Faces.Device.Valid() {
 		return errInvalidDevice("лица", cfg.Faces.Device)
 	}
-	if !cfg.Plates.Device.Valid() {
+	if !cfg.Plates.Device.Valid() && cfg.Plates.Device != EngineDeviceIGPU {
 		return errInvalidDevice("номера", cfg.Plates.Device)
 	}
 

@@ -583,6 +583,12 @@ services:
         # OCR номеров). Без onnxruntime-gpu выбор «видеокарта» для этих
         # движков ничего не меняет.
         ONNXRUNTIME_PACKAGE: "${AI_ONNXRUNTIME_PACKAGE:-onnxruntime}"
+        INTEL_DRIVERS: "${AI_INTEL_DRIVERS:-1}"
+    # Доступ к /dev/dri (226) и /dev/accel (261). Не через devices: с ним
+    # контейнер не запускается на машине, где такого устройства нет.
+    device_cgroup_rules:
+      - "c 226:* rw"
+      - "c 261:* rw"
     restart: unless-stopped
     logging: *default-logging
     # Предел памяти: модели и буферы кадров. При утечке контейнер
@@ -882,6 +888,9 @@ services:
       # а картинки лежат на хосте в /nvr. Записывать туда детектору нечего,
       # поэтому том смонтирован ro.
       - /nvr:/nvr:ro
+      # Видеокарта и NPU Intel.
+      - /dev/dri:/dev/dri
+      - /dev/accel:/dev/accel
     depends_on:
       nats:
         condition: service_started

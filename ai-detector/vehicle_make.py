@@ -253,6 +253,62 @@ def better_vehicle(current, candidate) -> bool:
     return candidate.make_confidence > current.make_confidence
 
 
+# Не даёт делить на ноль, когда канал полностью погас.
+POOL_FLOOR = 1e-3
+
+
+def _const_scalar(node) -> float | None:
+    if node.get_type_name() != "Constant":
+        return None
+    data = np.asarray(node.get_data())
+    return float(data.reshape(-1)[0]) if data.size == 1 else None
+
+
+def stabilize_pooling(model) -> int:
+    """Защищает пулинг mean(x^p)^(1/p) от переполнения FP16.
+
+    При p = 5.24 степень выходит за предел FP16 уже с x ≈ 8.3, и GPU с NPU
+    молча отдают мусор или NaN. Канал делится на свой максимум, результат
+    умножается на него обратно — математически ответ тот же. Возвращает
+    число переписанных мест.
+    """
+    from openvino.runtime import opset13 as ops
+
+    done = 0
+    for mean in model.get_ordered_ops():
+        if mean.get_type_name() != "ReduceMean":
+            continue
+        power = mean.input_value(0).get_node()
+        axes = mean.input_value(1).get_node()
+        users = list(mean.output(0).get_target_inputs())
+        if power.get_type_name() != "Power" or len(users) != 1 or \
+                axes.get_type_name() != "Constant":
+            continue
+        root = users[0].get_node()
+        if root.get_type_name() != "Power" or users[0].get_index() != 0:
+            continue
+        p = _const_scalar(power.input_value(1).get_node())
+        q = _const_scalar(root.input_value(1).get_node())
+        if p is None or q is None or p <= 1 or abs(p * q - 1) > 1e-3:
+            continue
+        dims = np.asarray(axes.get_data()).reshape(-1).astype(np.int64)
+        x = power.input_value(0)
+        peak = ops.maximum(ops.reduce_max(x, dims, True),
+                           np.float32(POOL_FLOOR))
+        # До вставки умножения: иначе оно попадёт в список и замкнёт граф.
+        consumers = list(root.output(0).get_target_inputs())
+        power.input(0).replace_source_output(ops.divide(x, peak).output(0))
+        back = peak if mean.get_attributes().get("keep_dims") \
+            else ops.squeeze(peak, dims)
+        restored = ops.multiply(root.output(0), back)
+        for consumer in consumers:
+            consumer.replace_source_output(restored.output(0))
+        done += 1
+    if done:
+        model.validate_nodes_and_infer_types()
+    return done
+
+
 # --- сам ридер --------------------------------------------------------------
 class MakeModelReader:
     """OpenVINO-инференс mm2, один вызов read(crop) на кроп машины.
@@ -261,10 +317,14 @@ class MakeModelReader:
     """
 
     def __init__(self, model_path: str, ids_path: str,
-                 threshold: float = 0.5):
-        from openvino.runtime import Core
+                 threshold: float = 0.5, device: str = "auto"):
+        import ov_device
 
-        net = Core().compile_model(model_path, "CPU")
+        def prepare(model):
+            if not stabilize_pooling(model):
+                logger.warning("mm2: пулинг не найден, в FP16 возможен NaN")
+
+        net = ov_device.load(model_path, device, prepare)
         ports = {out.get_any_name(): out for out in net.outputs}
         if OUTPUT_NAME not in ports:
             raise RuntimeError(
@@ -281,14 +341,15 @@ class MakeModelReader:
         if dims and dims[-1].is_static:
             check_pairs_table(self.pairs, dims[-1].get_length())
         self.net = net
-        self.mm_port = ports[OUTPUT_NAME]
+        index = {name: i for i, name in enumerate(ports)}
+        self.mm_port = index[OUTPUT_NAME]
         # Остальные головы не требуются жёстко: чтение переживёт веса
         # без части голов, атрибуты несуществующих голов останутся
         # пустыми. Каких голов нет — видно в журнале старта.
-        self.color_port = ports.get(COLOR_OUTPUT)
-        self.orientation_port = ports.get(ORIENTATION_OUTPUT)
-        self.direction_port = ports.get(DIRECTION_OUTPUT)
-        self.year_port = ports.get(YEAR_OUTPUT)
+        self.color_port = index.get(COLOR_OUTPUT)
+        self.orientation_port = index.get(ORIENTATION_OUTPUT)
+        self.direction_port = index.get(DIRECTION_OUTPUT)
+        self.year_port = index.get(YEAR_OUTPUT)
         self.threshold = threshold
         logger.info("mm2: головы %s", ", ".join(sorted(ports)))
 

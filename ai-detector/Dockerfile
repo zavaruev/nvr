@@ -104,6 +104,12 @@ RUN if [ "$ONNXRUNTIME_PACKAGE" = "onnxruntime-gpu" ]; then \
 # На CPU-варианте в списке будет только CPUExecutionProvider — это норма.
 RUN python -c "import onnxruntime as ort; print('onnxruntime', ort.__version__, '| провайдеры:', ort.get_available_providers())" || true
 
+# Драйверы видеокарты и NPU Intel. Ставятся независимо от машины сборки:
+# комплект для установки без интернета собирают не на объекте.
+ARG INTEL_DRIVERS=1
+COPY install-intel-drivers.sh /tmp/
+RUN if [ "$INTEL_DRIVERS" = "1" ]; then bash /tmp/install-intel-drivers.sh; fi
+
 COPY . .
 
 # Предзагрузка весов YOLOv8n, чтобы не качать при старте

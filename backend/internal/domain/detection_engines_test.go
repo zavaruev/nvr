@@ -51,6 +51,15 @@ func TestValidateDetectionEngines(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:   "встроенная графика у номеров",
+			mutate: func(d *DetectionEnginesSettings) { d.Plates.Device = EngineDeviceIGPU },
+		},
+		{
+			name:    "встроенная графика у лиц",
+			mutate:  func(d *DetectionEnginesSettings) { d.Faces.Device = EngineDeviceIGPU },
+			wantErr: true,
+		},
+		{
 			name:    "неизвестное устройство у лиц",
 			mutate:  func(d *DetectionEnginesSettings) { d.Faces.Device = "0" },
 			wantErr: true,

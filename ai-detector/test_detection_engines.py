@@ -11,6 +11,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from detection_engines import (
+    report_runtime,
     EnginesSettings,
     apply_settings,
     onnx_device,
@@ -48,6 +49,11 @@ class TestResolveDevice(unittest.TestCase):
 
     def test_cpu_always_cpu(self):
         self.assertEqual(resolve_device("cpu", cuda_available=True), ("cpu", None))
+
+    def test_igpu_is_not_cuda(self):
+        device, note = resolve_device("igpu", cuda_available=True)
+        self.assertEqual(device, "cpu")
+        self.assertTrue(note)
 
     def test_gpu_with_cuda(self):
         self.assertEqual(resolve_device("gpu", cuda_available=True), ("cuda", None))
@@ -146,6 +152,14 @@ class TestApplySettings(unittest.TestCase):
         # Мусор в поле не должен ронять запуск: остаётся значение по умолчанию.
         s = apply_settings(self.base(), {"plates": {"confirm_frames": "abc"}})
         self.assertEqual(s.plates_confirm_frames, self.base().plates_confirm_frames)
+
+
+class TestReportRuntime(unittest.TestCase):
+    def test_result_tells_whether_written(self):
+        # По ответу отчёт отправляют повторно.
+        down = "postgresql://u@127.0.0.1:1/db?connect_timeout=2"
+        self.assertFalse(report_runtime(down, {}))
+        self.assertTrue(report_runtime("", {}))
 
 
 if __name__ == "__main__":

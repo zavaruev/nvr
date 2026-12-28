@@ -239,17 +239,17 @@ class Ocr3Reader:
     """
 
     def __init__(self, model_path: str, patterns_path: str,
-                 user_regions: list[str], threshold: float = 0.6):
-        # OpenVINO только на CPU: GPU-плагин рассчитан на графику Intel.
-        from openvino.runtime import Core
+                 user_regions: list[str], threshold: float = 0.6,
+                 device: str = "auto"):
+        import ov_device
 
-        net = Core().compile_model(model_path, "CPU")
+        net = ov_device.load(model_path, device)
         names = [out.get_any_name() for out in net.outputs]
         # Используется только выход «ocr» [n, 32, 37].
         if "ocr" not in names:
             raise RuntimeError(f"в модели OCR3 нет выхода ocr: {names}")
         self.net = net
-        self.ocr_port = net.output(names.index("ocr"))
+        self.ocr_port = names.index("ocr")
         self.templates = compile_regions(patterns_path, list(user_regions))
         self.threshold = threshold
 

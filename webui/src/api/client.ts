@@ -4007,11 +4007,12 @@ export interface CameraThreshold {
  * На чём считать движок.
  *
  * auto — видеокарта, если она есть; cpu — только процессор; gpu — только
- * видеокарта. Выбор «gpu» без видеокарты — не ошибка сохранения: движок
+ * видеокарта; igpu — сначала встроенная графика Intel (только у номеров).
+ * Выбор «gpu» без видеокарты — не ошибка сохранения: движок
  * поднимется на процессоре и напишет об этом в отчёте, потому что увидеть
  * причину медленной работы оператор должен на странице, а не в журнале.
  */
-export type EngineDevice = 'auto' | 'cpu' | 'gpu'
+export type EngineDevice = 'auto' | 'cpu' | 'gpu' | 'igpu'
 
 /** Детекция объектов (YOLO) и трекинг. */
 export interface ObjectEngineSettings {
@@ -4049,7 +4050,7 @@ export interface PlateEngineSettings {
    */
   ocr?: string
   /**
-   * Файл модели поиска области номера (.xml — OpenVINO/процессор,
+   * Файл модели поиска области номера (.xml — OpenVINO,
    * .pt — torch/видеокарта). Пусто — значение установки.
    */
   detector_model?: string

@@ -9,6 +9,8 @@ import json
 import os
 import re
 import sys
+import time
+import threading
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -415,11 +417,43 @@ def recognizer_stub():
     rec.ocr3_threshold = 0.6
     rec.OCR3_MODEL_PATH = os.path.join(work, "saved_model.xml")
     rec.OCR3_PATTERNS_PATH = os.path.join(work, "patterns.json")
+    rec.ov_device = "cpu"
     rec._ocr3 = None
     rec._ocr3_tried_at = 0.0
     rec._ocr3_disabled = False
     return rec
 
+
+# Загрузка дольше паузы между попытками: второй поток не начинает свою.
+starts = []
+
+
+def slow_init(self, *args, **kwargs):
+    starts.append(1)
+    time.sleep(0.5)
+    raise RuntimeError("не загрузилась")
+
+
+saved = env_set(PLATE_OCR3_MODEL_URL="http://example.invalid/release")
+ready = p3.Ocr3Reader.__init__
+p3.Ocr3Reader.__init__ = slow_init
+try:
+    rec = recognizer_stub()
+    first = threading.Thread(target=rec._ocr3_read_text, args=(crop_any, None))
+    first.start()
+    time.sleep(0.2)
+    rec._ocr3_tried_at = 0.0  # пауза истекла, пока модель грузится
+    asked = time.monotonic()
+    result = rec._ocr3_read_text(crop_any, None)
+    check("пока модель грузится, вторая загрузка не начинается",
+          len(starts) == 1 and result is None
+          and time.monotonic() - asked < 0.2, len(starts))
+    first.join()
+    check("пауза до повтора — от конца попытки",
+          time.monotonic() - rec._ocr3_tried_at < 0.3)
+finally:
+    p3.Ocr3Reader.__init__ = ready
+    env_restore(saved)
 
 saved = env_set(PLATE_OCR3_MODEL_URL="http://example.invalid/release")
 p3.Ocr3Reader.__init__ = broken_init

@@ -600,7 +600,7 @@ async def main():
     # их провайдер свой, и CUDA в нём появляется только со сборкой onnxruntime-gpu.
     faces_real, faces_real_note = onnx_device(faces_device)
     # Распознавание номеров — две стадии в разных рантаймах: детектор
-    # — torch с YOLOv8 (.pt) или OpenVINO на CPU (IR, .xml), OCR —
+    # — torch с YOLOv8 (.pt) или OpenVINO (IR, .xml), OCR —
     # OpenVINO (ocr3), onnxruntime (fast-plate-ocr) или tesseract.
     # Общего устройства у них нет, поэтому отчёт внизу (report_runtime)
     # собирает устройство каждой стадии отдельно и не выдаёт наличие
@@ -655,6 +655,7 @@ async def main():
         region=plate_region, device=plates_device,
         ocr_engine=engines.plate_ocr_engine,
         detector_model=engines.plate_detector_model,
+        ov_device=engines.plates_device,
     )) if enable_plates else None
 
     # CLIP для поиска по архиву «по смыслу»: кадр события и текстовый
@@ -2507,87 +2508,87 @@ async def main():
         )
         audio_task = asyncio.create_task(pipeline.run())
 
-    plates_report_device = ""
-    plates_model_report = ""
-    plates_warning = ""
-    if plate_holder is not None:
-        # Две стадии — два устройства: IR-детектор всегда считает
-        # OpenVINO на CPU (видеокарта им не пользуется), .pt-детектор
-        # живёт в torch с выбором оператора, у OCR свой рантайм по
-        # движку. Модель в отчёте тоже называется честно: раньше там
-        # стояла запасная модель OCR даже при выключенном cct.
-        # В отчёте называем то, что действительно выбрано, — иначе страница
-        # показывала бы одно, а считало другое.
+    def plates_report() -> tuple[str, str, list[str]]:
+        """Устройства, модели и замечания по номерам на текущий момент."""
+        if plate_holder is None:
+            return "", "", []
         detector_path = (engines.plate_detector_model or os.getenv(
             "PLATE_DETECTOR_MODEL", "/app/models/plate_yolov8n.pt"))
-        detector_name = os.path.basename(detector_path)
         ocr_name = engines.plate_ocr_engine or plate_ocr_engine()
-        if detector_path.lower().endswith(".xml"):
-            det_device = "cpu"
-            if plates_device == "cuda":
-                plates_warning = ("IR-детектор номеров считает на "
-                                  "процессоре (OpenVINO), видеокарта им "
-                                  "не используется")
-        else:
-            det_device = plates_device
-            plates_warning = plates_note or ""
-        if ocr_name == "ocr3":
-            ocr_device = "cpu"  # OpenVINO CPU-плагин; запасной tesseract тоже процессорный
-        else:
-            ocr_device, ocr_note = onnx_device(plates_device)
-            if ocr_note:
-                plates_warning = "; ".join(
-                    n for n in (plates_warning, ocr_note) if n)
-        plates_report_device = (det_device if det_device == ocr_device
-                               else f"{det_device} (детектор), {ocr_device} (OCR)")
-        plates_model_report = f"{detector_name} + {ocr_name}"
+        # Стадии считают в разных рантаймах, поэтому устройство у каждой своё.
+        stages = {}
+        if not detector_path.lower().endswith(".xml"):
+            stages["детектор"] = (plates_device, plates_note)
+        if ocr_name != "ocr3":
+            stages["OCR"] = onnx_device(plates_device)
+        recognizer = plate_holder.get()
+        if recognizer is not None:
+            stages.update(recognizer.ov_state())
+        devices = ", ".join(f"{d} ({stage})" for stage, (d, _) in stages.items())
+        notes = [f"номера, {stage}: {note}" for stage, (_, note) in stages.items() if note]
+        return (devices or "модели ещё не загружены",
+                f"{os.path.basename(detector_path)} + {ocr_name}", notes)
 
     # Отчёт о том, что удалось поднять на самом деле. Пишем в базу: страница
     # «Детекция» показывает его рядом с выбором оператора, чтобы настройка
     # «считать на видеокарте» не выглядела исполненной, когда исполнить её
     # не удалось — нет драйвера, не хватило памяти, нет провайдера в образе.
-    report_runtime(db_url, {
-        "cuda_available": cuda_ok,
-        "cuda_name": cuda_name,
-        "engines": {
-            "objects": {
-                "enabled": detector is not None,
-                "device": objects_device if detector is not None else "",
-                "model": model_path,
-                "detail": objects_note or "",
+    def send_report(plates):
+        plates_dev, plates_model, plates_notes = plates
+        return report_runtime(db_url, {
+            "cuda_available": cuda_ok,
+            "cuda_name": cuda_name,
+            "engines": {
+                "objects": {
+                    "enabled": detector is not None,
+                    "device": objects_device if detector is not None else "",
+                    "model": model_path,
+                    "detail": objects_note or "",
+                },
+                "faces": {
+                    "enabled": face_holder is not None,
+                    # Устройство берём фактическое: лица считает onnxruntime, а
+                    # его провайдер не тот же, что у torch (см. onnx_device).
+                    "device": faces_real if face_holder is not None else "",
+                    "model": "buffalo_l",
+                    "detail": (faces_real_note or faces_note
+                               or ("" if face_holder is not None else "выключено в настройках")),
+                },
+                "plates": {
+                    "enabled": plate_holder is not None,
+                    "device": plates_dev,
+                    "model": plates_model,
+                    "detail": ("; ".join(plates_notes)
+                               or ("" if plate_holder is not None
+                                   else "выключено в настройках")),
+                    # Что можно выбрать в интерфейсе: только то, что есть на
+                    # диске у детектора (он один видит свои каталоги моделей).
+                    "ocr_models": available_ocr_models(),
+                    "detector_models": available_plate_detectors(),
+                },
+                "audio": {
+                    "enabled": audio_task is not None,
+                    # TFLite считает только на процессоре: показывать выбор
+                    # устройства здесь было бы обманом.
+                    "device": "cpu",
+                    "model": "yamnet",
+                    "detail": "" if audio_task is not None else "выключено в настройках",
+                },
             },
-            "faces": {
-                "enabled": face_holder is not None,
-                # Устройство берём фактическое: лица считает onnxruntime, а
-                # его провайдер не тот же, что у torch (см. onnx_device).
-                "device": faces_real if face_holder is not None else "",
-                "model": "buffalo_l",
-                "detail": (faces_real_note or faces_note
-                           or ("" if face_holder is not None else "выключено в настройках")),
-            },
-            "plates": {
-                "enabled": plate_holder is not None,
-                "device": plates_report_device,
-                "model": plates_model_report,
-                "detail": (plates_warning
-                           or ("" if plate_holder is not None
-                               else "выключено в настройках")),
-                # Что можно выбрать в интерфейсе: только то, что есть на
-                # диске у детектора (он один видит свои каталоги моделей).
-                "ocr_models": available_ocr_models(),
-                "detector_models": available_plate_detectors(),
-            },
-            "audio": {
-                "enabled": audio_task is not None,
-                # TFLite считает только на процессоре: показывать выбор
-                # устройства здесь было бы обманом.
-                "device": "cpu",
-                "model": "yamnet",
-                "detail": "" if audio_task is not None else "выключено в настройках",
-            },
-        },
-        "warnings": [n for n in (objects_note, faces_note, plates_warning) if n],
-    })
+            "warnings": [n for n in (objects_note, faces_note, *plates_notes) if n],
+        })
+
+    async def watch_report():
+        # Модели номеров грузятся на первом кадре и могут сменить устройство
+        # уже в работе, поэтому одного отчёта при старте мало.
+        sent = None
+        while True:
+            plates = plates_report()
+            if plates != sent and await asyncio.to_thread(send_report, plates):
+                sent = plates
+            await asyncio.sleep(15)
+
+    report_task = asyncio.create_task(watch_report())
 
     logger.info("AI Detector running. Ctrl+C to stop.")
     try:
@@ -2604,6 +2605,7 @@ async def main():
         for task in plate_tasks:
             task.cancel()
         episode_task.cancel()
+        report_task.cancel()
         if audio_task is not None:
             audio_task.cancel()
         await nc.close()

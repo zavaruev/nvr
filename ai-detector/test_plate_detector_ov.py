@@ -225,7 +225,6 @@ raw_ov[0, c_sedan, 10] = 0.8
 det = object.__new__(pov.OvDetector)
 det.net = FakeNet(raw_ov)
 det.out = "raw"
-det.lock = threading.Lock()
 img = np.zeros((480, 640, 3), np.uint8)
 out = det.detect(img)
 check("вход сети: сжатый до 512×512 float32 BGR",
@@ -248,7 +247,6 @@ check("пустой кадр — пустой результат, без инф�
 bad = object.__new__(pov.OvDetector)
 bad.net = FakeNet(np.zeros((1, 5376, 13), np.float32))
 bad.out = "raw"
-bad.lock = threading.Lock()
 try:
     bad.detect(img)
     check("кривая размерность выхода — ошибка, а не мусор", False)
@@ -258,7 +256,6 @@ except RuntimeError:
 short = object.__new__(pov.OvDetector)
 short.net = FakeNet(np.zeros((1, 100, pov.OUTPUT_COLUMNS), np.float32))
 short.out = "raw"
-short.lock = threading.Lock()
 try:
     short.detect(img)
     check("чужое число клеток — ошибка, а не мусорные рамки", False)

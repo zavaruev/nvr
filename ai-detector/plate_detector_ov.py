@@ -29,7 +29,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import threading
 import time
 import urllib.request
 
@@ -222,23 +221,20 @@ class OvDetector:
     """OpenVINO-детектор: один вызов detect(кадр).
 
     Импорт openvino внутри __init__: тесты бегают на фальшивой сети,
-    без библиотеки. Инференс под блокировкой: рамки ищут сразу
-    несколько воркеров (PLATE_WORKERS), а CPU-плагин и так
-    распараллелен поканально — очередь из лишних вызовов дешевле
-    свалки конкурентных запросов.
+    без библиотеки.
     """
 
-    def __init__(self, model_path: str):
-        from openvino.runtime import Core
+    def __init__(self, model_path: str, device: str = "auto"):
+        import ov_device
 
-        net = Core().compile_model(model_path, "CPU")
+        net = ov_device.load(model_path, device)
         if len(net.outputs) != 1:
             raise RuntimeError(
                 f"у модели детектора выходов {len(net.outputs)}, ожидался один")
         self.net = net
-        self.out = net.output(0)
+        self.out = 0
         try:
-            columns = self.out.partial_shape[-1].get_length()
+            columns = net.outputs[0].partial_shape[-1].get_length()
         except Exception:
             # Размерность динамическая — проверим на первом инференсе.
             columns = OUTPUT_COLUMNS
@@ -246,7 +242,6 @@ class OvDetector:
             raise RuntimeError(
                 f"у модели детектора {columns} колонок на клетку, "
                 f"ожидалось {OUTPUT_COLUMNS}")
-        self.lock = threading.Lock()
 
     def detect(self, img: np.ndarray
                ) -> list[tuple[tuple[int, int, int, int], float, int]]:
@@ -258,8 +253,7 @@ class OvDetector:
                            interpolation=cv2.INTER_LINEAR)
         batch = np.ascontiguousarray(
             frame.astype(np.float32).transpose(2, 0, 1)[None])
-        with self.lock:
-            raw = self.net(batch)[self.out]
+        raw = self.net(batch)[self.out]
         raw = np.asarray(raw, dtype=np.float32)
         if raw.ndim != 3 or raw.shape[2] != OUTPUT_COLUMNS:
             raise RuntimeError(

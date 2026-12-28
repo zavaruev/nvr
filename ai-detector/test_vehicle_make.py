@@ -109,6 +109,50 @@ check("диапазон не выходит за таблицу", 0 <= y0 <= y1 
       f"{y0} {y1}")
 
 
+# --- степенной пулинг не переполняет FP16 ---
+print("\n=== stabilize_pooling ===")
+
+try:
+    from openvino.runtime import Core, Model, opset13 as ops
+except ImportError:
+    # Остальные тесты идут без openvino, этому нужен настоящий граф.
+    print("  ПРОПУСК: нет openvino")
+else:
+    def pooling(p, q, keep_dims=False):
+        x = ops.parameter([1, 3, 7, 7], np.float32)
+        power = ops.power(x, np.float32(p))
+        mean = ops.reduce_mean(power, np.array([2, 3], np.int64), keep_dims)
+        root = ops.power(mean, np.float32(q))
+        # Степень выведена вторым выходом: переполняется именно она.
+        return Model([ops.relu(root), power], [x], "pooling")
+
+    def run(model, x):
+        net = Core().compile_model(
+            model, "CPU", {"INFERENCE_PRECISION_HINT": "f32"})
+        out = net(x)
+        return np.array(out[0]), float(np.max(out[1]))
+
+    # Каналы: сильный (как на сбойных кропах), слабый и погасший.
+    x = np.random.default_rng(1).random((1, 3, 7, 7), np.float32)
+    x *= np.array([9.6, 0.05, 0.0], np.float32).reshape(1, 3, 1, 1)
+    for keep in (False, True):
+        before, peak_before = run(pooling(5.236274, 0.1909755, keep), x)
+        model = pooling(5.236274, 0.1909755, keep)
+        count = vm.stabilize_pooling(model)
+        after, peak_after = run(model, x)
+        check(f"пулинг найден, keep_dims={keep}", count == 1, f"{count}")
+        check("пример и правда переполняет FP16", peak_before > 65504,
+              f"{peak_before:.0f}")
+        check("после правки степень не больше единицы", peak_after <= 1.0001,
+              f"{peak_after}")
+        check("ответ прежний, форма прежняя",
+              before.shape == after.shape
+              and np.allclose(before, after, rtol=1e-4, atol=1e-6),
+              f"{before.ravel()} {after.ravel()}")
+    check("корень не обратен степени — граф не трогаем",
+          vm.stabilize_pooling(pooling(3.0, 0.5)) == 0)
+
+
 # --- MakeModelReader.read на фальшивой сети ---
 print("\n=== MakeModelReader.read на фальшивой сети ===")
 
@@ -525,6 +569,7 @@ def recognizer_stub():
     rec.mm2_threshold = 0.5
     rec.MM2_MODEL_PATH = os.path.join(work, "saved_model.xml")
     rec.MM2_IDS_PATH = os.path.join(work, "model_ids.json")
+    rec.ov_device = "cpu"
     rec._mm2 = None
     rec._mm2_tried_at = 0.0
     rec._mm2_disabled = False
