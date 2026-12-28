@@ -642,7 +642,15 @@ export default function RecordingsPage() {
         loading: true,
       })))
 
-      let marks: TimelineDetectionMark[] = []
+      // Отметки детекций собираем со всех дорожек.
+      //
+      // Раньше они брались только из ответа со списком всех камер (когда
+      // камера не выбрана): при выборе одной камеры сервер присылал отметки
+      // только по ней, а их молча отбрасывали — и шкала дня оставалась
+      // пустой, хотя события были. На постоянной записи это особенно
+      // заметно: у неё нет клипов-событий, и отметки на шкале — единственный
+      // способ увидеть, что внутри записи было событие.
+      const marksMap = new Map<string, TimelineDetectionMark>()
       // Найденные записи собираем по всем дорожкам: каждая отвечает за свою
       // камеру, а оператору нужен один общий список совпадений.
       const matchMap = new Map<string, TimelineMatch>()
@@ -669,7 +677,9 @@ export default function RecordingsPage() {
             q: searchQuery || undefined,
           })
           items = res.data.items || []
-          if (!id) marks = res.data.detections || []
+          for (const m of res.data.detections || []) {
+            marksMap.set(`${m.camera_id}|${m.kind}|${m.start_ratio}|${m.end_ratio}`, m)
+          }
           for (const match of res.data.matches || []) {
             const known = matchMap.get(match.recording_id)
             if (!known) {
@@ -703,7 +713,7 @@ export default function RecordingsPage() {
 
       if (!cancelled) {
         setTracks(results)
-        setDetectionMarks(detectionFilter === 'none' ? [] : marks)
+        setDetectionMarks(detectionFilter === 'none' ? [] : Array.from(marksMap.values()))
         setMatches(Array.from(matchMap.values()))
         setSearchInfo(info)
         if (windowInfo) setTimeWindow(windowInfo)
@@ -1486,20 +1496,31 @@ export default function RecordingsPage() {
           <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
             {t('recordingsPage.detectionFilter')}
           </span>
-          <select
-            className="input"
-            value={detectionFilter}
-            onChange={(e) => setDetectionFilter(e.target.value)}
-            style={{ fontSize: 12, padding: '3px 8px', width: 'auto' }}
-          >
-            <option value="all">{t('recordingsPage.detectAll')}</option>
-            <option value="plate">{t('recordingsPage.detectPlate')}</option>
-            <option value="face">{t('recordingsPage.detectFace')}</option>
-            <option value="line">{t('recordingsPage.detectLine')}</option>
-            <option value="motion">{t('recordingsPage.detectMotion')}</option>
-            <option value="object">{t('recordingsPage.detectObject')}</option>
-            <option value="none">{t('recordingsPage.detectNone')}</option>
-          </select>
+          {/* Фильтр по типам детекций — кнопками, а не списком: в архиве
+              оператор щёлкает по типам постоянно, и каждое переключение
+              через раскрывающийся список — лишние два клика. Кнопки
+              действуют сразу: пересчёт отметок и подсветка дня идут по
+              изменению detectionFilter. */}
+          <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+            {([
+              { v: 'all', label: t('recordingsPage.detectChipAll') },
+              { v: 'object', label: t('recordingsPage.detectChipObject') },
+              { v: 'face', label: t('recordingsPage.detectChipFace') },
+              { v: 'plate', label: t('recordingsPage.detectChipPlate') },
+              { v: 'line', label: t('recordingsPage.detectChipLine') },
+              { v: 'motion', label: t('recordingsPage.detectChipMotion') },
+              { v: 'none', label: t('recordingsPage.detectChipNone') },
+            ] as const).map((d) => (
+              <button
+                key={d.v}
+                className={`btn ${detectionFilter === d.v ? 'btn-primary' : 'btn-outline'} btn-sm`}
+                onClick={() => setDetectionFilter(d.v)}
+                style={{ fontSize: 12 }}
+              >
+                {d.label}
+              </button>
+            ))}
+          </div>
 
           <Search size={16} style={{ color: 'var(--accent)', marginLeft: 6 }} />
           {/* Режим поиска. Разные инструменты — разные результаты:

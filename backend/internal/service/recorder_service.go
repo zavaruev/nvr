@@ -535,6 +535,46 @@ func (r *RecorderService) TakeAllArchiveChunks(cameraID uuid.UUID) []string {
 	return r.listArchiveChunks(cameraID, true)
 }
 
+// ArchiveChunkAge сообщает, сколько времени идёт текущий (незакрытый) фрагмент
+// непрерывной записи камеры.
+//
+// Зачем это нужно. ffmpeg режет MP4 на фрагменты по времени, но закрывает
+// текущий файл только на ключевом кадре за границей отрезка. Если поток
+// пережил перезапуск посреди фрагмента (обновление настроек камеры, обрыв и
+// восстановление), сегментация застревает: ffmpeg жив, файл растёт, а новых
+// фрагментов в архиве нет — час записи потерян, хотя видео на диске есть.
+// Проверено 22.12.2026 на камере «забор»: фрагмент открылся в 20:50 и не
+// закрывался 36 минут, в архиве за это время не было ни одной записи.
+// Возраст текущего фрагмента — единственный признак такой поломки.
+func (r *RecorderService) ArchiveChunkAge(cameraID uuid.UUID) (time.Duration, bool) {
+	dir := filepath.Join(r.ArchiveDir, cameraID.String())
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, false
+	}
+	newest := time.Time{}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(entry.Name(), "clip_"), ".mp4")
+		if name == entry.Name() || !strings.HasSuffix(entry.Name(), ".mp4") {
+			continue
+		}
+		started, parseErr := time.ParseInLocation("20060102_150405", name, time.Local)
+		if parseErr != nil {
+			continue
+		}
+		if started.After(newest) {
+			newest = started
+		}
+	}
+	if newest.IsZero() {
+		return 0, false
+	}
+	return time.Since(newest), true
+}
+
 func (r *RecorderService) listArchiveChunks(cameraID uuid.UUID, includeLatest bool) []string {
 	dir := filepath.Join(r.ArchiveDir, cameraID.String())
 
