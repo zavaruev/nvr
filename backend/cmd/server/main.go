@@ -830,6 +830,10 @@ func main() {
 	cameraSIPSvc := service.NewCameraSIPService(cameraRepo, sipRepo, sipBuilder, sipStatus, cfg.AsteriskSIPPort)
 	// SD-карта камеры: состояние карты, запись на неё и клипы на карте.
 	cameraSDSvc := service.NewCameraSDService(cameraRepo)
+	// MCP-сервер внутри камеры OpenIPC: включение и токен из карточки камеры,
+	// вызовы инструментов через наш /mcp. Токен хранится в настройках камеры
+	// и наружу не отдаётся.
+	cameraMCPSvc := service.NewCameraMCPService(cameraRepo)
 
 	// Панель управления показывает загрузку процессора и сети. Читатель
 	// здесь свой, а не общий с монитором: обе величины считаются по
@@ -1044,6 +1048,11 @@ func main() {
 			captioner = llmClient
 		}
 		tgBot.WithMedia(storageSvc, captioner, cfg.CaptionModel)
+
+		// «Посмотри, что сейчас на гараже» и поворот головы: камера с
+		// включённым MCP отвечает своими инструментами, а описание кадра
+		// даёт та же зрячая модель, что передана в WithMedia выше.
+		tgBot.WithCameraMCP(cameraMCPSvc)
 
 		// Опрос идёт в своей горутине: он не должен ни задерживать старт
 		// сервера, ни падать вместе с ошибкой связи.
@@ -1288,6 +1297,7 @@ func main() {
 		CameraFirmwareSvc: cameraFirmwareSvc,
 		CameraSIPSvc:      cameraSIPSvc,
 		CameraSDSvc:       cameraSDSvc,
+		CameraMCPSvc:      cameraMCPSvc,
 		CameraBackupSvc:   cameraBackupSvc,
 		FirmwareBaseURL:   cfg.FirmwareBaseURL,
 		FirmwareSvc:       firmwareSvc,

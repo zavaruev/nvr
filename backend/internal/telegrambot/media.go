@@ -165,8 +165,21 @@ func parseMediaIntent(question string, cameras []Camera) (mediaIntent, bool) {
 		return intent, true
 	}
 
-	// Затем по имени: берём самое длинное совпадение, иначе «двор» нашёлся
-	// бы в «дворовая кухня» и в «двор».
+	intent.Camera = matchCamera(question, cameras)
+	return intent, true
+}
+
+// matchCamera ищет камеру по названию в вопросе.
+//
+// Общая для просьб про медиа и для «посмотри сейчас»: человек называет
+// камеру одинаково («на гараже», «с курятника»), и разбор должен
+// совпадать — иначе «пришли видео с курятника» работает, а «посмотри на
+// курятник» отвечает «не понял, с какой камеры».
+func matchCamera(question string, cameras []Camera) *Camera {
+	q := normalized(question)
+
+	// По имени: берём самое длинное совпадение, иначе «двор» нашёлся бы в
+	// «дворовая кухня» и в «двор».
 	var best *Camera
 	for i := range cameras {
 		name := normalized(cameras[i].Name)
@@ -186,6 +199,21 @@ func parseMediaIntent(question string, cameras []Camera) (mediaIntent, bool) {
 		best = fuzzyCamera(question, cameras)
 	}
 	if best == nil {
+		// Слова, которые есть в названиях многих камер («камера» у
+		// «Камера 192.168.1.103» и ещё двух десятков, «двор» у «Двор» и
+		// «Двор слева»), ничего не различают: по ним «что сейчас на камере»
+		// нашло бы первую попавшуюся камеру, а в карточке камеры — не ту,
+		// что открыта. Поэтому такие слова пропускаем — так же, как
+		// fuzzyCamera.
+		freq := make(map[string]int, len(cameras)*2)
+		for i := range cameras {
+			for _, word := range strings.Fields(normalized(cameras[i].Name)) {
+				if len([]rune(word)) >= 4 {
+					freq[word]++
+				}
+			}
+		}
+
 		// Имени нет — пробуем по значимому слову из названия камеры.
 		//
 		// Сравниваем по основе, а не по целому слову: человек говорит
@@ -194,6 +222,9 @@ func parseMediaIntent(question string, cameras []Camera) (mediaIntent, bool) {
 		// требует морфологии.
 		for i := range cameras {
 			for _, word := range strings.Fields(normalized(cameras[i].Name)) {
+				if freq[word] > 1 {
+					continue
+				}
 				root := stem(word)
 				if root != "" && strings.Contains(q, root) {
 					best = &cameras[i]
@@ -205,8 +236,17 @@ func parseMediaIntent(question string, cameras []Camera) (mediaIntent, bool) {
 			}
 		}
 	}
-	intent.Camera = best
-	return intent, true
+	return best
+}
+
+// cameraByID находит камеру, из карточки которой задан вопрос.
+func cameraByID(cameras []Camera, id uuid.UUID) *Camera {
+	for i := range cameras {
+		if cameras[i].ID == id {
+			return &cameras[i]
+		}
+	}
+	return nil
 }
 
 // fuzzyCamera ищет камеру по названию с допуском в одну букву.

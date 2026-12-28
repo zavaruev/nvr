@@ -1144,6 +1144,12 @@ type MatchResult struct {
 	Type MatchType `json:"type"`
 	ID   uuid.UUID `json:"id,omitempty"`
 	Name string    `json:"name,omitempty"`
+	// UserID и UserName — пользователь сервера, к которому привязан номер
+	// в справочнике. nil — номер не привязан: условие сценария «номер
+	// пользователя Катя» тогда не выполнено, и важно отличать это от
+	// «пользователь без имени».
+	UserID   *uuid.UUID `json:"user_id,omitempty"`
+	UserName string     `json:"user_name,omitempty"`
 }
 
 // KnownFace — запись справочника известных лиц.
@@ -1189,6 +1195,12 @@ type KnownPlate struct {
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 	PhotoURL  string    `json:"photo_url,omitempty"`
+	// UserID — пользователь сервера, которому принадлежит машина. nil —
+	// номер в справочнике есть, но к учётной записи не привязан.
+	UserID *uuid.UUID `json:"user_id,omitempty"`
+	// UserName — имя пользователя для показа; заполняется чтением из базы
+	// (JOIN users), в таблице номера хранится только ссылка.
+	UserName string `json:"user_name,omitempty"`
 }
 
 // CreateKnownFaceRequest — регистрация нового лица.
@@ -1225,6 +1237,9 @@ type CreateKnownPlateRequest struct {
 	Note        string `json:"note,omitempty"`
 	IsBlocked   bool   `json:"is_blocked,omitempty"`
 	PhotoBase64 string `json:"photo_base64,omitempty"`
+	// UserID — пользователь сервера, которому принадлежит машина. Пусто —
+	// номер не привязан к учётной записи.
+	UserID string `json:"user_id,omitempty"`
 }
 
 // UpdateKnownPlateRequest — частичное обновление записи справочника номеров.
@@ -1234,6 +1249,11 @@ type UpdateKnownPlateRequest struct {
 	Note      *string `json:"note,omitempty"`
 	IsBlocked *bool   `json:"is_blocked,omitempty"`
 	Enabled   *bool   `json:"enabled,omitempty"`
+	// UserID — строка, а не uuid: пустая строка значит «отвязать», а
+	// отсутствие поля — «не менять». Указатель на uuid не отличил бы
+	// «очистить» от «не прислали», и отвязать номер через интерфейс было бы
+	// нельзя.
+	UserID *string `json:"user_id,omitempty"`
 }
 
 // FaceRecognitionSettings — настройки распознавания лиц (server_settings.face_recognition).

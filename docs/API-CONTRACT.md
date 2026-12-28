@@ -189,6 +189,45 @@ Majestic `fps: 0` означает «как у сенсора», а камеры
 * Если поток не опрошен (камера недоступна), `ok: false`, а причина —
   в `detail` (`timeout`, `no_video`, `unreachable`, …).
 
+### MCP камеры OpenIPC
+
+```http
+GET    /api/v1/cameras/{id}/mcp          # состояние MCP на камере
+POST   /api/v1/cameras/{id}/mcp/enable   # включить MCP и выпустить токен
+DELETE /api/v1/cameras/{id}/mcp          # выключить MCP и отозвать токен
+```
+
+Права: `GET` — `cameras.view`, изменения — `cameras.manage`, плюс доступ к
+самой камере. Ответ — состояние:
+
+```json
+{
+  "supported": true,
+  "enabled": true,
+  "has_token": true,
+  "token_valid": true,
+  "url": "http://192.168.1.106/mcp",
+  "tools": [{"name": "see", "description": "…"}]
+}
+```
+
+* `supported` — прошивка камеры знает MCP (в конфигурации есть `mcp`);
+  `enabled` — `mcp.enabled` на камере.
+* `has_token` — токен выпущен нами и сохранён в `cameras.settings.mcp_token`;
+  `token_valid` — камера его принимает (проверено `tools/list`).
+* Токен наружу не отдаётся: в `GET /api/v1/cameras` и `GET /api/v1/cameras/{id}`
+  вместо него `settings.has_mcp_token: true`.
+* `url` — адрес MCP камеры; `tools` — что камера предлагает сейчас (`see`,
+  `wait_for_event`, `status`; на камерах с шаговой PTZ-головой ещё `look`,
+  `look_at`, `follow`, `stop`). `error` — почему не удалось прочитать
+  состояние или проверить токен.
+
+Наш MCP-сервер (`POST /api/v1/mcp`, аутентификация — сессия или ключ доступа
+`nvr_…`) отдаёт инструменты камеры с префиксом `camera_`:
+`camera_see`, `camera_status`, `camera_wait_for_event` (право `cameras.view`),
+`camera_look`, `camera_look_at`, `camera_follow`, `camera_stop` (право
+`ptz.control`). Подробности — [docs/CAMERA-MCP.md](CAMERA-MCP.md).
+
 ### Состояние
 
 ```http
@@ -401,6 +440,22 @@ PUT /api/v1/recognition/camera-thresholds/{camera_id}
 этой камеры в поиске по смыслу. Словарные совпадения (класс, цвет,
 номер) порог не отсекает: это точные условия, а не похожесть.
 
+Справочник номеров и привязка машины к пользователю сервера:
+
+```http
+GET   /api/v1/plates?all=true
+POST  /api/v1/plates          {"plate": "А123ВС77", "owner": "…", "user_id": "<uuid>"}
+PATCH /api/v1/plates/{id}     {"user_id": "<uuid>"}   // "" — отвязать
+```
+
+`user_id` — пользователь сервера (`GET /api/v1/users`), которому
+принадлежит машина. В `PATCH` пустая строка значит «отвязать», отсутствие
+поля — «не менять» (указатель на uuid не отличил бы одно от другого).
+Неизвестный пользователь — `400`. В ответе `GET /api/v1/plates` у записи
+есть `user_id` и `user_name` (JOIN по `users` — имя должно быть свежим);
+в событиях по этому номеру приходят пользователь и его имя, по ним
+срабатывает условие сценария `user_ids` и подставляется `{user}`.
+
 Пересчёт векторов лиц после смены модели:
 
 ```http
@@ -564,6 +619,12 @@ GET    /api/v1/security/schedules      PUT /api/v1/security/schedules/{id}
 - `colors` — цвет объекта из детекции (`white`, `black`, `grey`, `silver`, …);
   сверяется и с `metadata.color`, и с `metadata.vehicle_color`. Пусто — любой.
 - `camera_ids` — камеры сценария; пусто — с любой.
+- `directions` — направления пересечения линии камеры: `forward`,
+  `backward`. Пусто — любое. При сохранении отбрасываются неизвестные
+  значения и дубли. Событие без `metadata.crossing` условие не выполняет.
+- `user_ids` — пользователи сервера, к которым привязан распознанный номер
+  в справочнике номеров; пусто — любой. Номер без привязки условие не
+  выполняет.
 - `weekdays` (0 = воскресенье … 6 = суббота) и `time_from`/`time_to`
   («HH:MM», местное время сервера) — окно действия сценария. Пусто — всегда;
   окно через полночь (22:00 → 06:00) — штатный случай. Задавать окно надо
@@ -581,6 +642,21 @@ GET    /api/v1/security/schedules      PUT /api/v1/security/schedules/{id}
   токен HA задаются один раз (см. ниже), действие переводится в службу по
   домену: реле/свет — `turn_on`/`turn_off`/`toggle`, ворота (`cover`) —
   `open`/`close`/`stop`, `button` — `press`, `script`/`scene` — `run`.
+- `speak` — фраза на динамике камеры: `{"text": "…", "camera_ids": ["<uuid>"]}`.
+  `camera_ids` — камеры, где звучит фраза; пусто — камера события. У камеры
+  должен быть включён динамик в настройках звука. Подстановки во фразе:
+  `{camera}`, `{object}`, `{name}`, `{user}`, `{card}`, `{plate}`,
+  `{time}`, `{detail}`.
+
+В ответе `GET /api/v1/security/rules` у правил есть поля статистики,
+которые ведёт сервер (в теле `PUT` их присылать не нужно — они не
+перезаписываются):
+
+| Поле | Что значит |
+|---|---|
+| `triggered_count` | сколько раз правило сработало |
+| `last_triggered_at` | время последнего срабатывания (часы сервера) |
+| `last_trigger_detail` | краткая подробность: камера и что распознали (`Ворота · A000AA77`) |
 
 ### Связь с Home Assistant
 

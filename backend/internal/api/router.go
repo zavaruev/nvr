@@ -101,11 +101,14 @@ type RouterConfig struct {
 	// карте. Отдельно от архива на сервере: другой носитель и другой
 	// владелец файлов.
 	CameraSDSvc *service.CameraSDService
-	FirmwareSvc *service.FirmwareService
-	UserRepo    *postgres.UserRepo
-	JWTSecret   string
-	WGManager   *tunnel.WireGuardManager
-	DB          *pgxpool.Pool
+	// CameraMCPSvc — MCP-сервер внутри камеры OpenIPC: включение и токен из
+	// карточки камеры, вызовы инструментов через наш /mcp.
+	CameraMCPSvc *service.CameraMCPService
+	FirmwareSvc  *service.FirmwareService
+	UserRepo     *postgres.UserRepo
+	JWTSecret    string
+	WGManager    *tunnel.WireGuardManager
+	DB           *pgxpool.Pool
 	// Go2rtcAPI — адрес API медиасервера со схемой: через него бэкенд
 	// проксирует HLS-запросы браузера.
 	Go2rtcAPI string
@@ -376,6 +379,11 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	if cfg.CameraSIPSvc != nil {
 		camSipH = handlers.NewCameraSIPHandler(cfg.CameraSIPSvc)
 	}
+	// MCP камеры OpenIPC: включить, выключить, узнать состояние.
+	var camMcpH *handlers.CameraMCPHandler
+	if cfg.CameraMCPSvc != nil {
+		camMcpH = handlers.NewCameraMCPHandler(cfg.CameraMCPSvc)
+	}
 	// Карта памяти камеры: состояние карты, запись на неё и клипы на карте.
 	var camSDH *handlers.CameraSDHandler
 	if cfg.CameraSDSvc != nil {
@@ -434,6 +442,9 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	)
 	cameraH = cameraH.WithAccess(cfg.CameraAccessSvc)
 	camEventsH = camEventsH.WithAccess(cfg.CameraAccessSvc)
+	if camMcpH != nil {
+		camMcpH = camMcpH.WithAccess(cfg.CameraAccessSvc)
+	}
 	streamH = streamH.WithGuard(accessGuard)
 	webrtcH = webrtcH.WithGuard(accessGuard)
 	camPreviewH = camPreviewH.WithGuard(accessGuard)
@@ -832,6 +843,15 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			// наша детекция по кадрам, здесь — события самой камеры.
 			r.Get("/cameras/{id}/camera-events", camEventsH.Get)
 			r.Put("/cameras/{id}/camera-events", camEventsH.Update)
+
+			// MCP камеры OpenIPC: ассистент смотрит глазами камеры и
+			// (на камерах с головой) поворачивает её. Включение и выключение
+			// — в карточке камеры; токен наружу не отдаётся.
+			if camMcpH != nil {
+				r.Get("/cameras/{id}/mcp", camMcpH.Get)
+				r.Post("/cameras/{id}/mcp/enable", camMcpH.Enable)
+				r.Delete("/cameras/{id}/mcp", camMcpH.Disable)
+			}
 
 			r.Get("/cameras/{id}", cameraH.Get)
 			r.Patch("/cameras/{id}", cameraH.Update)
@@ -1520,6 +1540,7 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 				Guard:           accessGuard,
 				TokenAuth:       tokenAuth,
 				PublicURL:       cfg.PublicURL,
+				CameraMCP:       cfg.CameraMCPSvc,
 			}
 			if cfg.PreviewSvc != nil {
 				mcpOpts.Preview = cfg.PreviewSvc

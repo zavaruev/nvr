@@ -87,6 +87,19 @@ type Options struct {
 	// PublicURL — адрес сервера, каким его видят клиенты. Пусто — ссылки
 	// будут относительными.
 	PublicURL string
+	// CameraMCP — инструменты MCP-сервера самих камер (see, status, look…).
+	// nil — MCP камер на сервере не настроен, инструменты отвечают ошибкой.
+	CameraMCP CameraMCPCaller
+}
+
+// CameraMCPCaller — вызов инструмента MCP-сервера камеры. Реализация —
+// service.CameraMCPService: она знает адрес камеры, её токен и как разобрать
+// ответ JSON-RPC с картинкой в base64.
+//
+// Интерфейс, а не сервис: инструменты агента проверяются без камеры и без
+// сети, а обмен с камерой — в тестах сервиса.
+type CameraMCPCaller interface {
+	Call(ctx context.Context, cam *domain.Camera, tool string, args map[string]any) (*service.CameraMCPResult, error)
 }
 
 // Handler возвращает HTTP-обработчик MCP (Streamable HTTP).
@@ -162,8 +175,39 @@ func NewServer(o Options) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "watch_task_delete",
 		Description: "Удалить задачу наблюдения.",
-	}, o.watchTaskDelete)
-
+	}, o.watchTaskDelete) // Инструменты MCP-сервера самой камеры (OpenIPC, образ ultimate):
+	// тот же набор, что камера называет в tools/list, с префиксом
+	// camera_. Смысл — не дублировать вызов камеры напрямую, а держать
+	// токен камеры на сервере и проверять права и доступ к камере так же,
+	// как для остальных инструментов.
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "camera_see",
+		Description: "Посмотреть глазами камеры: свежий кадр вместе с объектами, которые распознала сама камера (человек, машина, животное). Нужен MCP, включённый на камере OpenIPC (образ ultimate). region — крупный план части кадра в родном разрешении.",
+	}, o.cameraSee)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "camera_status",
+		Description: "Что камера умеет и что делает сейчас: голова, слежение, детекция объектов, свет и почему что-то недоступно.",
+	}, o.cameraStatus)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "camera_look",
+		Description: "Повернуть камеру влево, вправо, вверх или вниз и получить новый кадр. Нужна камера с моторизованной шаговой PTZ-головой.",
+	}, o.cameraLook)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "camera_look_at",
+		Description: "Навести камеру на точку кадра (x, y из последнего camera_see) и получить новый кадр. Нужна камера с моторизованной шаговой PTZ-головой.",
+	}, o.cameraLookAt)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "camera_follow",
+		Description: "Попросить камеру самой следить за человеком, машиной или животным. Отвечает сразу; о найденной или потерянной цели — camera_wait_for_event.",
+	}, o.cameraFollow)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "camera_stop",
+		Description: "Остановить голову камеры и завершить слежение.",
+	}, o.cameraStop)
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "camera_wait_for_event",
+		Description: "Подождать до 45 секунд события камеры: found, lost, paused, ended (слежение) или object (появился объект, если на камере включена детекция).",
+	}, o.cameraWaitForEvent)
 	return s
 }
 
@@ -943,4 +987,212 @@ func (o *Options) cameraClip(ctx context.Context, _ *mcp.CallToolRequest, in cam
 		out["url_error"] = err.Error()
 	}
 	return jsonResult(out)
+}
+
+// --- Инструменты MCP-сервера камеры ---
+//
+// Камера OpenIPC (образ ultimate) сама отдаёт MCP-сервер: see, status, а на
+// камерах с шаговой PTZ-головой — look, look_at, follow, stop. Здесь эти
+// инструменты пробрасываются через наш /mcp: права и разграничение доступа
+// к камерам — наши, токен камеры хранится на сервере и наружу не уходит.
+
+// cameraMCPCall — общая часть всех инструментов камеры: проверка доступа к
+// камере и вызов её инструмента с разбором ответа.
+func (o *Options) cameraMCPCall(ctx context.Context, ref, tool string, args map[string]any) (*mcp.CallToolResult, any, error) {
+	if o.CameraMCP == nil {
+		return nil, nil, errors.New("MCP камер на этом сервере не настроен")
+	}
+	cam, err := o.findCamera(ctx, ref)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !o.allowsCamera(ctx, cam.ID) {
+		return nil, nil, fmt.Errorf("камера «%s» недоступна этому пользователю", cam.Name)
+	}
+	res, err := o.CameraMCP.Call(ctx, cam, tool, args)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cameraMCPContent(res)
+}
+
+// cameraMCPContent превращает ответ камеры в содержимое MCP.
+//
+// Кадр отдаётся отдельной картинкой (image content), а сопроводительный
+// JSON (у see — номер вида, размер кадра и найденные объекты) — текстом
+// рядом: агенту нужны и то, и другое, а склеивать их в одну строку значило
+// бы заставлять его разбирать base64 глазами.
+func cameraMCPContent(res *service.CameraMCPResult) (*mcp.CallToolResult, any, error) {
+	if res == nil {
+		return nil, nil, errors.New("камера ничего не вернула")
+	}
+	if res.IsError {
+		return nil, nil, errors.New(service.CameraMCPErrorText(res.Text))
+	}
+	if len(res.Image) == 0 {
+		var v any
+		if err := json.Unmarshal([]byte(res.Text), &v); err == nil {
+			return jsonResult(v)
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: res.Text}}}, nil, nil
+	}
+	mime := res.MIME
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	content := make([]mcp.Content, 0, 2)
+	if strings.TrimSpace(res.Text) != "" {
+		content = append(content, &mcp.TextContent{Text: res.Text})
+	}
+	content = append(content, &mcp.ImageContent{Data: res.Image, MIMEType: mime})
+	return &mcp.CallToolResult{Content: content}, nil, nil
+}
+
+type cameraSeeIn struct {
+	Camera string    `json:"camera" jsonschema:"имя или id камеры"`
+	Width  int       `json:"width,omitempty" jsonschema:"ширина картинки в пикселях (320–1280); пусто — как отдаёт камера"`
+	Region []float64 `json:"region,omitempty" jsonschema:"область кадра [left, top, width, height] долями от 0 до 1 — крупный план части вида в родном разрешении"`
+}
+
+func (o *Options) cameraSee(ctx context.Context, _ *mcp.CallToolRequest, in cameraSeeIn) (*mcp.CallToolResult, any, error) {
+	if _, err := requirePerm(ctx, domain.PermCamerasView); err != nil {
+		return nil, nil, err
+	}
+	args := map[string]any{}
+	if in.Width > 0 {
+		args["width"] = in.Width
+	}
+	if len(in.Region) > 0 {
+		if len(in.Region) != 4 {
+			return nil, nil, errors.New("region — четыре числа: [left, top, width, height] долями кадра")
+		}
+		args["region"] = in.Region
+	}
+	return o.cameraMCPCall(ctx, in.Camera, service.CameraMCPToolSee, args)
+}
+
+type cameraStatusIn struct {
+	Camera string `json:"camera" jsonschema:"имя или id камеры"`
+}
+
+func (o *Options) cameraStatus(ctx context.Context, _ *mcp.CallToolRequest, in cameraStatusIn) (*mcp.CallToolResult, any, error) {
+	if _, err := requirePerm(ctx, domain.PermCamerasView); err != nil {
+		return nil, nil, err
+	}
+	return o.cameraMCPCall(ctx, in.Camera, service.CameraMCPToolStatus, map[string]any{})
+}
+
+type cameraLookIn struct {
+	Camera    string   `json:"camera" jsonschema:"имя или id камеры"`
+	Direction string   `json:"direction" jsonschema:"куда повернуть: left, right, up или down"`
+	Amount    *float64 `json:"amount,omitempty" jsonschema:"на сколько повернуть, в размерах вида (0.05–3); пусто — на полвида"`
+	Width     int      `json:"width,omitempty" jsonschema:"ширина картинки в пикселях; пусто — как отдаёт камера"`
+}
+
+func (o *Options) cameraLook(ctx context.Context, _ *mcp.CallToolRequest, in cameraLookIn) (*mcp.CallToolResult, any, error) {
+	if _, err := requirePerm(ctx, domain.PermPTZControl); err != nil {
+		return nil, nil, err
+	}
+	dir := strings.ToLower(strings.TrimSpace(in.Direction))
+	switch dir {
+	case "left", "right", "up", "down":
+	default:
+		return nil, nil, errors.New("направление поворота: left, right, up или down")
+	}
+	args := map[string]any{"direction": dir}
+	if in.Amount != nil {
+		args["amount"] = *in.Amount
+	}
+	if in.Width > 0 {
+		args["width"] = in.Width
+	}
+	return o.cameraMCPCall(ctx, in.Camera, service.CameraMCPToolLook, args)
+}
+
+type cameraLookAtIn struct {
+	Camera string  `json:"camera" jsonschema:"имя или id камеры"`
+	X      float64 `json:"x" jsonschema:"точка по горизонтали: 0 — левый край кадра, 1 — правый"`
+	Y      float64 `json:"y" jsonschema:"точка по вертикали: 0 — верх кадра, 1 — низ"`
+	View   int     `json:"view" jsonschema:"номер вида из последнего camera_see: если камера успела повернуться, она не тронется"`
+	Width  int     `json:"width,omitempty" jsonschema:"ширина картинки в пикселях; пусто — как отдаёт камера"`
+}
+
+func (o *Options) cameraLookAt(ctx context.Context, _ *mcp.CallToolRequest, in cameraLookAtIn) (*mcp.CallToolResult, any, error) {
+	if _, err := requirePerm(ctx, domain.PermPTZControl); err != nil {
+		return nil, nil, err
+	}
+	if in.X < 0 || in.X > 1 || in.Y < 0 || in.Y > 1 {
+		return nil, nil, errors.New("x и y — доли кадра от 0 до 1")
+	}
+	args := map[string]any{"x": in.X, "y": in.Y, "view": in.View}
+	if in.Width > 0 {
+		args["width"] = in.Width
+	}
+	return o.cameraMCPCall(ctx, in.Camera, service.CameraMCPToolLookAt, args)
+}
+
+type cameraFollowIn struct {
+	Camera  string   `json:"camera" jsonschema:"имя или id камеры"`
+	What    string   `json:"what" jsonschema:"за кем следить: human, vehicle или animal (кошка или собака)"`
+	X       *float64 `json:"x,omitempty" jsonschema:"где цель по горизонтали (0–1), когда в кадре несколько объектов или выбрана не та"`
+	Y       *float64 `json:"y,omitempty" jsonschema:"где цель по вертикали (0–1)"`
+	Minutes *float64 `json:"minutes,omitempty" jsonschema:"сколько минут следить (0.1–60); пусто — 10 минут"`
+}
+
+func (o *Options) cameraFollow(ctx context.Context, _ *mcp.CallToolRequest, in cameraFollowIn) (*mcp.CallToolResult, any, error) {
+	if _, err := requirePerm(ctx, domain.PermPTZControl); err != nil {
+		return nil, nil, err
+	}
+	what := strings.ToLower(strings.TrimSpace(in.What))
+	switch what {
+	case "human", "vehicle", "animal":
+	default:
+		return nil, nil, errors.New("следить можно за human, vehicle или animal")
+	}
+	args := map[string]any{"what": what}
+	if in.X != nil {
+		args["x"] = *in.X
+	}
+	if in.Y != nil {
+		args["y"] = *in.Y
+	}
+	if in.Minutes != nil {
+		args["minutes"] = *in.Minutes
+	}
+	return o.cameraMCPCall(ctx, in.Camera, service.CameraMCPToolFollow, args)
+}
+
+type cameraStopIn struct {
+	Camera string `json:"camera" jsonschema:"имя или id камеры"`
+}
+
+func (o *Options) cameraStop(ctx context.Context, _ *mcp.CallToolRequest, in cameraStopIn) (*mcp.CallToolResult, any, error) {
+	if _, err := requirePerm(ctx, domain.PermPTZControl); err != nil {
+		return nil, nil, err
+	}
+	return o.cameraMCPCall(ctx, in.Camera, service.CameraMCPToolStop, map[string]any{})
+}
+
+type cameraWaitForEventIn struct {
+	Camera  string   `json:"camera" jsonschema:"имя или id камеры"`
+	Kinds   []string `json:"kinds,omitempty" jsonschema:"какие события ждать: found, lost, paused, ended, object; пусто — любые"`
+	Seconds int      `json:"seconds,omitempty" jsonschema:"сколько секунд ждать (1–45); пусто — 30"`
+	After   int      `json:"after,omitempty" jsonschema:"номер последнего события из прошлого ответа: что случилось с тех пор — сразу"`
+}
+
+func (o *Options) cameraWaitForEvent(ctx context.Context, _ *mcp.CallToolRequest, in cameraWaitForEventIn) (*mcp.CallToolResult, any, error) {
+	if _, err := requirePerm(ctx, domain.PermCamerasView); err != nil {
+		return nil, nil, err
+	}
+	args := map[string]any{}
+	if len(in.Kinds) > 0 {
+		args["kinds"] = in.Kinds
+	}
+	if in.Seconds > 0 {
+		args["seconds"] = in.Seconds
+	}
+	if in.After > 0 {
+		args["after"] = in.After
+	}
+	return o.cameraMCPCall(ctx, in.Camera, service.CameraMCPToolWaitForEvent, args)
 }

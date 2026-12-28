@@ -14,6 +14,7 @@ import PTZPanel from '../components/PTZPanel'
 import DetectionSettingsPanel from '../components/DetectionSettingsPanel'
 import CameraOsdPanel from '../components/CameraOsdPanel'
 import CameraNativeEventsPanel from '../components/CameraNativeEventsPanel'
+import CameraMcpPanel from '../components/CameraMcpPanel'
 import RecordingSettingsPanel from '../components/RecordingSettingsPanel'
 import DetectionOverlay from '../components/DetectionOverlay'
 import AudioSettingsPanel from '../components/AudioSettingsPanel'
@@ -22,7 +23,7 @@ import CameraFirmwarePanel from '../components/CameraFirmwarePanel'
 import CameraSDPanel from '../components/CameraSDPanel'
 import CameraConfigPanel from '../components/CameraConfigPanel'
 import CameraImageProfilePanel from '../components/CameraImageProfilePanel'
-import OpenIPCOnly from '../components/OpenIPCOnly'
+import OpenIPCOnly, { supportsOpenIPC } from '../components/OpenIPCOnly'
 import VendorBadge from '../components/VendorBadge'
 import CameraNetworkCard from '../components/CameraNetworkCard'
 import CameraDeviceCard from '../components/CameraDeviceCard'
@@ -813,6 +814,14 @@ export default function CameraDetailPage() {  const { id } = useParams<{ id: str
                 <div style={{ marginTop: 24 }}>
                   <CameraNativeEventsPanel cameraId={camera.id} />
                 </div>
+                {/* MCP-доступ к камере: встроенный в прошивку сервер, через
+                    который ассистент смотрит глазами камеры. Только для
+                    OpenIPC: у чужих камер такого нет. */}
+                {supportsOpenIPC(camera.vendor) && (
+                  <div style={{ marginTop: 24 }}>
+                    <CameraMcpPanel cameraId={camera.id} />
+                  </div>
+                )}
                 <div style={{ marginTop: 24, borderTop: '1px solid var(--border)', paddingTop: 20 }}>
                   {/* Режим съёмки стоит рядом с зоной детекции намеренно:
                       зона говорит, ГДЕ искать, а режим — чтобы номер был

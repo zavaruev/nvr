@@ -6,6 +6,7 @@ import {
 import { watchAPI, type WatchHit, type WatchTask, type WatchTaskInput } from '../api/client'
 import WatchTaskEditor from '../components/WatchTaskEditor'
 import { useToast } from '../context/ToastContext'
+import { formatWhen } from '../utils/formatWhen'
 
 /**
  * Задачи наблюдения и история их срабатываний.
@@ -503,13 +504,4 @@ function describeHit(hit: WatchHit): string {
   else if (hit.object_class) parts.push(hit.object_class)
   if (hit.camera_name) parts.push(hit.camera_name)
   return parts.join(' · ') || '—'
-}
-
-/** Дата по-человечески; некорректную строку показываем как есть. */
-function formatWhen(iso: string): string {
-  const date = new Date(iso)
-  if (Number.isNaN(date.getTime())) {
-    return iso
-  }
-  return date.toLocaleString()
 }

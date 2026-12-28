@@ -139,6 +139,13 @@ func (s *RecognitionService) MatchPlate(ctx context.Context, plate string) domai
 		ID:   found.ID,
 		Name: name,
 	}
+	// Привязанный к номеру пользователь едет вместе с совпадением: по нему
+	// сценарий отличает «приехал пользователь Катя» от «приехал чужой
+	// номер из справочника». У номера без привязки поле остаётся nil.
+	if found.UserID != nil {
+		out.UserID = found.UserID
+		out.UserName = found.UserName
+	}
 	if found.IsBlocked && cfg.Plates.AlertBlocked {
 		out.Type = domain.MatchBlocked
 		out.Name = found.Plate + " (" + found.Owner + ")"

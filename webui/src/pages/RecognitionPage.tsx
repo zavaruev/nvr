@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router-dom'
 import {
-  archiveAPI, camerasAPI, facesAPI, platesAPI, recognitionAPI,
+  archiveAPI, camerasAPI, facesAPI, platesAPI, recognitionAPI, usersAPI,
   Camera, CameraThreshold, FaceAppearance, KnownFace, KnownPlate, RecognitionSettings,
   SeenPlate, UnknownFaceCluster,
 } from '../api/client'
@@ -1064,7 +1064,17 @@ function PlatesTab() {
                         {p.is_blocked && <ShieldAlert size={14} style={{ color: 'var(--danger)' }} />}
                       </div>
                     </td>
-                    <td style={{ fontSize: 13 }}>{p.owner || '—'}</td>
+                    <td style={{ fontSize: 13 }}>
+                      {p.owner || '—'}
+                      {/* Пользователь сервера: видно, чья это машина и что
+                          по ней может сработать сценарий «приехал
+                          пользователь». */}
+                      {p.user_name && (
+                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                          👤 {p.user_name}
+                        </div>
+                      )}
+                    </td>
                     <td style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{p.note || '—'}</td>
                     <td>
                       {p.is_blocked ? (
@@ -1255,6 +1265,18 @@ function PlateModal({ plate, onClose, onSaved }: {
   const [note, setNote] = useState(plate?.note || '')
   const [isBlocked, setIsBlocked] = useState(plate?.is_blocked || false)
   const [saving, setSaving] = useState(false)
+  // Привязка машины к учётной записи сервера. Список пользователей требует
+  // права users.manage: без него он пуст, и выбор просто не показывается,
+  // а уже сохранённая привязка остаётся нетронутой (то же значение уходит
+  // обратно при сохранении).
+  const [users, setUsers] = useState<{ id: string; username: string }[]>([])
+  const [userID, setUserID] = useState(plate?.user_id || '')
+
+  useEffect(() => {
+    usersAPI.list()
+      .then((res) => setUsers((res.data ?? []).map((u) => ({ id: u.id, username: u.username }))))
+      .catch(() => setUsers([]))
+  }, [])
 
   const handleSave = async () => {
     if (!value.trim()) {
@@ -1264,10 +1286,14 @@ function PlateModal({ plate, onClose, onSaved }: {
     setSaving(true)
     try {
       if (plate) {
-        await platesAPI.update(plate.id, { plate: value.trim(), owner, note, is_blocked: isBlocked })
+        await platesAPI.update(plate.id, {
+          plate: value.trim(), owner, note, is_blocked: isBlocked, user_id: userID,
+        })
         success(t('recognitionPage.plateUpdated'))
       } else {
-        await platesAPI.create({ plate: value.trim(), owner, note, is_blocked: isBlocked })
+        await platesAPI.create({
+          plate: value.trim(), owner, note, is_blocked: isBlocked, user_id: userID,
+        })
         success(t('recognitionPage.plateAdded'))
       }
       onSaved()
@@ -1297,6 +1323,19 @@ function PlateModal({ plate, onClose, onSaved }: {
       <Field label={t('recognitionPage.owner')}>
         <input className="input" value={owner} onChange={(e) => setOwner(e.target.value)} placeholder={t('recognitionPage.ownerPlaceholder')} />
       </Field>
+      {users.length > 0 && (
+        <Field label={t('recognitionPage.plateUser')}>
+          <select className="input" value={userID} onChange={(e) => setUserID(e.target.value)}>
+            <option value="">{t('recognitionPage.plateUserNone')}</option>
+            {users.map((u) => (
+              <option key={u.id} value={u.id}>{u.username}</option>
+            ))}
+          </select>
+          <p style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 6 }}>
+            {t('recognitionPage.plateUserHint')}
+          </p>
+        </Field>
+      )}
       <Field label={t('recognitionPage.note')}>
         <input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder={t('recognitionPage.plateNotePlaceholder')} />
       </Field>

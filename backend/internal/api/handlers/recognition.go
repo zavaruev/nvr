@@ -298,6 +298,16 @@ func (h *RecognitionHandler) CreatePlate(w http.ResponseWriter, r *http.Request)
 		IsBlocked: req.IsBlocked,
 		Enabled:   true,
 	}
+	// Привязка к пользователю необязательна: номер может быть в справочнике
+	// без учётной записи. Неизвестный идентификатор отсеиваем до записи,
+	// чтобы оператор увидел «пользователь не найден», а не ошибку внешнего
+	// ключа PostgreSQL.
+	if userID, ok := h.plateUserID(w, r, req.UserID); !ok {
+		return
+	} else if userID != nil {
+		plate.UserID = userID
+	}
+
 	if err := h.repo.CreatePlate(r.Context(), plate); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -308,7 +318,41 @@ func (h *RecognitionHandler) CreatePlate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, plate)
+	// Перечитываем запись: в ответе должно быть имя привязанного
+	// пользователя, а оно берётся JOIN-ом при чтении.
+	saved, err := h.repo.GetPlate(r.Context(), plate.ID)
+	if err != nil {
+		writeJSON(w, http.StatusCreated, plate)
+		return
+	}
+	writeJSON(w, http.StatusCreated, saved)
+}
+
+// plateUserID проверяет пользователя для привязки номера.
+//
+// Возвращает nil для пустой строки («не привязан») и false, если ответ уже
+// записан в ResponseWriter — тогда вызывающему остаётся только выйти.
+func (h *RecognitionHandler) plateUserID(w http.ResponseWriter, r *http.Request,
+	raw string) (*uuid.UUID, bool) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return nil, true
+	}
+	id, err := uuid.Parse(value)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "неверный идентификатор пользователя"})
+		return nil, false
+	}
+	exists, err := h.repo.UserExists(r.Context(), id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return nil, false
+	}
+	if !exists {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "пользователь не найден"})
+		return nil, false
+	}
+	return &id, true
 }
 
 // UpdatePlate изменяет запись справочника номеров.
@@ -328,6 +372,14 @@ func (h *RecognitionHandler) UpdatePlate(w http.ResponseWriter, r *http.Request)
 	if req.Plate != nil && postgres.NormalizePlate(*req.Plate) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "номер не содержит букв или цифр"})
 		return
+	}
+	// Пустая строка в user_id — «отвязать номер от пользователя»: в запросе
+	// это отличается от отсутствия поля, и проверять нужно только непустое
+	// значение.
+	if req.UserID != nil {
+		if _, ok := h.plateUserID(w, r, *req.UserID); !ok {
+			return
+		}
 	}
 
 	if err := h.repo.UpdatePlate(r.Context(), id, req); err != nil {

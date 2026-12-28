@@ -27,6 +27,7 @@ import (
 
 	"github.com/nvr/backend/internal/domain"
 	"github.com/nvr/backend/internal/notify"
+	"github.com/nvr/backend/internal/service"
 	"github.com/nvr/backend/internal/watcher"
 )
 
@@ -149,6 +150,18 @@ type Captioner interface {
 	CaptionImage(ctx context.Context, jpeg []byte, model string) (string, error)
 }
 
+// CameraMCP смотрит и управляет камерой через её собственный MCP-сервер
+// (MCP камеры OpenIPC, см. service/CameraMCP).
+//
+// Интерфейс, а не прямая служба: ответы помощника проверяются без живой
+// камеры, а установка без камер OpenIPC (или со старой прошивкой) просто
+// не получает эту возможность вместо того, чтобы ломать разговор.
+type CameraMCP interface {
+	// CallByID вызывает инструмент камеры по её идентификатору: запись с
+	// токеном MCP знает только служба, в сводку для бота токен не попадает.
+	CallByID(ctx context.Context, cameraID uuid.UUID, tool string, args map[string]any) (*service.CameraMCPResult, error)
+}
+
 // ClassCount — сколько событий такого класса.
 type ClassCount struct {
 	Class string
@@ -213,6 +226,9 @@ type Bot struct {
 	// медиа недоступны, а не молчит.
 	files     FileReader
 	captioner Captioner
+	// cameraMCP — «глаза» камеры для вопросов «что сейчас» и поворот головы.
+	// nil — камеры с MCP не настроены, и такие вопросы идут обычным путём.
+	cameraMCP CameraMCP
 	// archiveLink собирает ссылку на запись; nil — ссылки в ответе нет.
 	archiveLink  ArchiveLinker
 	captionModel string
@@ -326,6 +342,16 @@ func (b *Bot) WithMedia(files FileReader, captioner Captioner, captionModel stri
 	b.files = files
 	b.captioner = captioner
 	b.captionModel = captionModel
+	return b
+}
+
+// WithCameraMCP подключает разговор с камерой: «посмотри, что сейчас»,
+// «поверни налево», «что умеет голова».
+//
+// Тоже отдельным методом и может быть не вызван: без камер OpenIPC с MCP
+// помощник работает как раньше — по событиям и архиву.
+func (b *Bot) WithCameraMCP(mcp CameraMCP) *Bot {
+	b.cameraMCP = mcp
 	return b
 }
 

@@ -199,6 +199,13 @@ type WatchEvent struct {
 	MatchedID     uuid.UUID
 	// MatchType — результат справочника: unknown, known, blocked.
 	MatchType string
+	// MatchedUserID и MatchedUserName — пользователь сервера, к которому
+	// привязан номер в справочнике. nil — не привязан.
+	MatchedUserID   *uuid.UUID
+	MatchedUserName string
+	// Crossing — направление пересечения линии камеры: forward или
+	// backward. Пусто — событие не про пересечение линии.
+	Crossing string
 	// PlateText — сырой номер от OCR: в триггере он бывает подписан
 	// («неизвестный: А123ВС»), а сравнивать нужно сам знак.
 	PlateText      string
@@ -934,29 +941,36 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 		}
 		color, _ := ev.Metadata["color"].(string)
 		vehicleColor, _ := ev.Metadata["vehicle_color"].(string)
+		// Направление пересечения линии кладёт детектор в метаданные
+		// события (crossing: forward/backward). Без этой передачи условие
+		// сценария «заехал / выехал» не видело бы, куда шёл объект.
+		crossing, _ := ev.Metadata["crossing"].(string)
 		plateText := ""
 		if ev.RecognizePlate != nil {
 			plateText = ev.RecognizePlate.Text
 		}
 		watchEvent := WatchEvent{
-			EventID:        eventID,
-			CameraID:       cameraID,
-			CameraName:     cameraName,
-			ObjectClass:    ev.ObjectClass,
-			Color:          color,
-			VehicleColor:   vehicleColor,
-			Kind:           string(trigger),
-			TriggerType:    string(trigger),
-			TriggerDetail:  detail,
-			MatchedName:    match.Name,
-			MatchedID:      match.ID,
-			MatchType:      string(match.Type),
-			PlateText:      plateText,
-			Triggers:       watchTriggers,
-			Embedding:      ev.Embedding,
-			EmbeddingModel: ev.EmbeddingModel,
-			Time:           eventTime,
-			Snapshot:       SnapshotFromBase64(ev.SnapshotJPEG),
+			EventID:         eventID,
+			CameraID:        cameraID,
+			CameraName:      cameraName,
+			ObjectClass:     ev.ObjectClass,
+			Color:           color,
+			VehicleColor:    vehicleColor,
+			Kind:            string(trigger),
+			TriggerType:     string(trigger),
+			TriggerDetail:   detail,
+			MatchedName:     match.Name,
+			MatchedID:       match.ID,
+			MatchedUserID:   match.UserID,
+			MatchedUserName: match.UserName,
+			MatchType:       string(match.Type),
+			Crossing:        crossing,
+			PlateText:       plateText,
+			Triggers:        watchTriggers,
+			Embedding:       ev.Embedding,
+			EmbeddingModel:  ev.EmbeddingModel,
+			Time:            eventTime,
+			Snapshot:        SnapshotFromBase64(ev.SnapshotJPEG),
 		}
 		if s.watch != nil {
 			s.watch.Observe(context.Background(), watchEvent)

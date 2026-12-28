@@ -56,6 +56,26 @@ func TestSanitizeCameraSetsHasPasswordAndStripsCredentials(t *testing.T) {
 	}
 }
 
+func TestSanitizeCameraSetsHasMcpTokenAndStripsIt(t *testing.T) {
+	cam := domain.Camera{
+		Name:       "Cam3",
+		MainStream: "rtsp://192.168.1.10/stream=0",
+		Settings: map[string]any{
+			"password":  "mySecretPassword",
+			"mcp_token": "mjmcp_abcdef",
+		},
+	}
+
+	sanitizeCamera(&cam)
+
+	if _, exists := cam.Settings[domain.CameraMCPKey]; exists {
+		t.Fatalf("expected mcp_token to be deleted from settings")
+	}
+	if has, _ := cam.Settings["has_mcp_token"].(bool); !has {
+		t.Fatalf("expected has_mcp_token=true in settings, got %v", cam.Settings["has_mcp_token"])
+	}
+}
+
 func TestResolveProbeCredentials(t *testing.T) {
 	cam := &domain.Camera{
 		MainStream: "rtsp://ipeye:MainPass@cam.example.com:11554/live/main",

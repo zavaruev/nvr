@@ -245,6 +245,12 @@ func sanitizeCamera(cam *domain.Camera) {
 	if p, ok := cam.Settings["password"].(string); ok && p != "" {
 		cam.Settings["has_password"] = true
 	}
+	// Токен MCP камеры — такой же секрет, как пароль: он даёт смотреть
+	// камерой и управлять её головой. Наружу — только признак.
+	if t := domain.CameraMCPToken(cam.Settings); t != "" {
+		cam.Settings["has_mcp_token"] = true
+	}
+	delete(cam.Settings, domain.CameraMCPKey)
 	delete(cam.Settings, "username")
 	delete(cam.Settings, "password")
 }

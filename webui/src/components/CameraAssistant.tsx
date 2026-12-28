@@ -28,6 +28,7 @@ interface Props {
 
 /** Готовые вопросы: ключи перевода и текст, который уходит на сервер. */
 const QUICK_QUESTIONS: { key: string; text: string }[] = [
+  { key: 'now', text: 'что сейчас на камере' },
   { key: 'hour', text: 'что было за час' },
   { key: 'car', text: 'последняя машина' },
   { key: 'person', text: 'кто приходил' },
@@ -68,11 +69,14 @@ export default function CameraAssistant({ cameraId, cameraName }: Props) {
   const token = typeof localStorage !== 'undefined' ? localStorage.getItem('token') || '' : ''
   const media = answer?.media
   const mediaURL = media
-    ? media.kind === 'video' && media.recording_id
-      ? `/api/v1/assistant/media/recording/${media.recording_id}?token=${encodeURIComponent(token)}`
-      : media.event_id
-        ? `/api/v1/assistant/media/event/${media.event_id}?token=${encodeURIComponent(token)}`
-        : ''
+    ? media.image_base64
+      ? // Живой кадр приходит в самом ответе: в нём нет ни записи, ни события.
+        `data:image/jpeg;base64,${media.image_base64}`
+      : media.kind === 'video' && media.recording_id
+        ? `/api/v1/assistant/media/recording/${media.recording_id}?token=${encodeURIComponent(token)}`
+        : media.event_id
+          ? `/api/v1/assistant/media/event/${media.event_id}?token=${encodeURIComponent(token)}`
+          : ''
     : ''
 
   return (

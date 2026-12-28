@@ -130,3 +130,58 @@ func TestSaveArchiveChunkRejectsBrokenFile(t *testing.T) {
 		t.Fatalf("повреждённый файл должен быть удалён с диска, stat err = %v", err)
 	}
 }
+
+// staleSettingsStub — настройки записи с одной камерой в режиме «всегда».
+type staleSettingsStub struct {
+	camID uuid.UUID
+}
+
+func (s staleSettingsStub) ListEnabled(context.Context) ([]domain.DetectionSettings, error) {
+	return nil, nil
+}
+
+func (s staleSettingsStub) ListRecording(context.Context) ([]domain.DetectionSettings, error) {
+	return []domain.DetectionSettings{{CameraID: s.camID, RecordMode: "always"}}, nil
+}
+
+// noStreamStub — RTSP-адреса нет: ffmpeg в тесте не запускается.
+type noStreamStub struct{}
+
+func (noStreamStub) StreamURLForRecord(context.Context, uuid.UUID) (string, error) {
+	return "", nil
+}
+
+// TestArchiveContinuousTakesStaleLeftover проверяет разбор зависшего остатка
+// непрерывной записи.
+//
+// Ошибка, которую он ловит (стенд 28.12.2026, «забор», «на гараже», «кухня»):
+// камера не пишется, а в каталоге архива лежит фрагмент прошлого запуска.
+// Проверка «фрагмент не закрывается» принимала его за текущий, гасила только
+// что запущенный ffmpeg, а сам файл так и не забирался — в архив не попадало
+// ни одной записи, хотя режим «всегда» включён.
+func TestArchiveContinuousTakesStaleLeftover(t *testing.T) {
+	dir := t.TempDir()
+	camID := uuid.New()
+	camDir := filepath.Join(dir, "archive", camID.String())
+	if err := os.MkdirAll(camDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	stale := filepath.Join(camDir, "clip_20261226_224559.mp4")
+	if err := os.WriteFile(stale, []byte("незакрытый mp4"), 0o644); err != nil {
+		t.Fatalf("write stale: %v", err)
+	}
+
+	mgr := &RecordingManager{
+		settings: staleSettingsStub{camID: camID},
+		recorder: NewRecorderService(dir, nil),
+		cameras:  noStreamStub{},
+	}
+	mgr.ArchiveContinuous(context.Background())
+
+	// Файл забирается как остаток прошлого запуска: битый — удаляется,
+	// целый — ушёл бы в архив. Раньше он оставался на месте и блокировал
+	// запись камеры навсегда.
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Fatalf("остаток прошлого запуска должен быть забран с диска, stat err = %v", err)
+	}
+}

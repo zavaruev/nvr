@@ -4,11 +4,12 @@ import {
   Plus, Trash2, Loader2, Save, Zap, Lock, Globe, Bell, Volume2, Film, Home,
 } from 'lucide-react'
 import {
-  acsAPI, camerasAPI, homeAssistantAPI, securityRulesAPI,
+  acsAPI, camerasAPI, homeAssistantAPI, securityRulesAPI, usersAPI,
   type ACSController, type Camera as CameraInfo, type HomeAssistantEntity, type SecurityRule,
 } from '../api/client'
 import { useToast } from '../context/ToastContext'
 import { usePermissions } from '../context/PermissionsContext'
+import { formatWhen } from '../utils/formatWhen'
 
 // Цвета, которые присылает детектор цвета и модель атрибутов машины
 // (metadata.color и metadata.vehicle_color). Список фиксированный: это
@@ -25,6 +26,13 @@ const DAYS: { n: number; key: string }[] = [
   { n: 4, key: 'thu' }, { n: 5, key: 'fri' }, { n: 6, key: 'sat' },
   { n: 0, key: 'sun' },
 ]
+
+// Результат справочника в том же виде, как его пишет сервер: есть в базе,
+// нет в базе, заблокирован. Порядок — от частого к редкому.
+const MATCH_TYPES = ['known', 'unknown', 'blocked']
+
+// Направления пересечения линии камеры так, как их пишет детектор.
+const DIRECTIONS = ['forward', 'backward']
 
 // Действия, которые имеет смысл для домена Home Assistant: у ворот (cover)
 // «включить» — это открыть, у кнопки — нажать, у сценария — запустить.
@@ -72,6 +80,11 @@ export default function ScenariosPage() {
   const [items, setItems] = useState<SecurityRule[]>([])
   const [cameras, setCameras] = useState<CameraInfo[]>([])
   const [controllers, setControllers] = useState<ACSController[]>([])
+  // Пользователи сервера — для условия «номер привязан к пользователю» и
+  // для подписи уже выбранных. Список может быть пустым: право на него
+  // (users.manage) есть не у всех, кто правит сценарии. Тогда условие
+  // просто не предлагается, а сохранённое значение остаётся как было.
+  const [users, setUsers] = useState<{ id: string; username: string }[]>([])
   const [doors, setDoors] = useState<{ id: string; name: string }[]>([])
   const [draft, setDraft] = useState<SecurityRule | null>(null)
   const [headersText, setHeadersText] = useState('')
@@ -95,14 +108,16 @@ export default function ScenariosPage() {
   const load = useCallback(async () => {
     setLoading(true)
     try {
-      const [rules, cams, ctrls] = await Promise.all([
+      const [rules, cams, ctrls, people] = await Promise.all([
         securityRulesAPI.list(),
         camerasAPI.list().catch(() => ({ data: [] as CameraInfo[] })),
         acsAPI.listControllers().catch(() => ({ data: [] as ACSController[] })),
+        usersAPI.list().catch(() => ({ data: [] as { id: string; username: string }[] })),
       ])
       setItems(rules.data.rules ?? [])
       setCameras(cams.data ?? [])
       setControllers(ctrls.data ?? [])
+      setUsers((people.data ?? []).map((u) => ({ id: u.id, username: u.username })))
     } catch (e: any) {
       error(e?.response?.data?.error || t('scenariosPage.loadFailed'))
     } finally {
@@ -176,7 +191,8 @@ export default function ScenariosPage() {
     id: '', name: '', mode_codes: [], zone_ids: [], source: 'detection',
     object_classes: [], match_types: [],
     plate_patterns: [], plate_cooldown_sec: 60, any_mode: true,
-    camera_ids: [], colors: [], weekdays: [], time_from: '', time_to: '',
+    camera_ids: [], colors: [], directions: [], user_ids: [],
+    weekdays: [], time_from: '', time_to: '',
     actions: {},
     cooldown_sec: 0, active: true, created_at: '',
   })
@@ -209,6 +225,8 @@ export default function ScenariosPage() {
         any_mode: draft.any_mode,
         camera_ids: draft.camera_ids,
         colors: draft.colors,
+        directions: draft.directions,
+        user_ids: draft.user_ids,
         weekdays: draft.weekdays,
         time_from: draft.time_from,
         time_to: draft.time_to,
@@ -259,6 +277,7 @@ export default function ScenariosPage() {
   })()
 
   const cameraName = (id: string) => cameras.find((c) => c.id === id)?.name || id.slice(0, 8)
+  const userName = (id: string) => users.find((u) => u.id === id)?.username || id.slice(0, 8)
 
   if (loading) return <div className="spinner" />
 
@@ -328,15 +347,38 @@ export default function ScenariosPage() {
                   <strong style={{ fontSize: 15 }}>{rule.name}</strong>
                   <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 6 }}>
                     <span style={{ color: 'var(--text-primary)' }}>{t('scenariosPage.when')}:</span>{' '}
-                    {describeWhen(rule, t, cameraName)}
+                    {describeWhen(rule, t, cameraName, userName)}
                   </div>
                   <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 6, fontSize: 12 }}>
                     {rule.actions.open_door && <span>🔓 {t('scenariosPage.actDoor')}</span>}
                     {rule.actions.home_assistant && <span>🏠 {rule.actions.home_assistant.entity_id}</span>}
                     {rule.actions.http && <span>🌐 {rule.actions.http.url}</span>}
                     {rule.actions.notify && <span>🔔 {t('scenariosPage.actNotify')}</span>}
-                    {rule.actions.speak && <span>🔊 {rule.actions.speak.text}</span>}
+                    {rule.actions.speak && (
+                      <span>
+                        🔊 {rule.actions.speak.text}
+                        {/* Куда звучит фраза: без этого не видно, что сценарий
+                            говорит не на динамике камеры события. */}
+                        {rule.actions.speak.camera_ids && rule.actions.speak.camera_ids.length > 0
+                          ? ` → ${rule.actions.speak.camera_ids.map(cameraName).join(', ')}`
+                          : ''}
+                      </span>
+                    )}
                     {rule.actions.record && <span>🎬 {t('scenariosPage.actRecord')}</span>}
+                  </div>
+                  {/* Последнее срабатывание — как в «Наблюдении»: по числам
+                      видно, живой ли сценарий и когда он работал в последний
+                      раз. Без этой строки «не срабатывает» одинаково
+                      выглядит и когда нет подходящих событий, и когда в
+                      условии ошибка. */}
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 4 }}>
+                    {t('scenariosPage.meta', {
+                      count: rule.triggered_count ?? 0,
+                      when: rule.last_triggered_at
+                        ? formatWhen(rule.last_triggered_at)
+                        : t('scenariosPage.never'),
+                    })}
+                    {rule.last_trigger_detail ? ` · ${rule.last_trigger_detail}` : ''}
                   </div>
                 </div>
                 {canManage && (
@@ -417,6 +459,68 @@ export default function ScenariosPage() {
                         {t(`scenariosPage.color_${c}`, { defaultValue: c })}
                       </button>
                     ))}
+                  </div>
+
+                  {/* Справочник номеров: срабатывать на «свой» номер из базы
+                      распознавания или, наоборот, на чужой. Это ответ на
+                      «приехал любой наш автомобиль», без перечисления
+                      номеров шаблонами. */}
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {t('scenariosPage.matchTypes')}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {MATCH_TYPES.map((m) => (
+                      <button key={m} style={{ fontSize: 12 }}
+                        className={`btn btn-sm ${draft.match_types.includes(m) ? 'btn-primary' : 'btn-outline'}`}
+                        onClick={() => setDraft({ ...draft, match_types: toggle(draft.match_types, m) })}>
+                        {t(`scenariosPage.matchType_${m}`)}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                    {t('scenariosPage.matchTypesHint')}
+                  </div>
+
+                  {/* Пользователь автомобиля: связь ведётся в справочнике
+                      номеров («Распознавание»). Показываем, только если
+                      список пользователей доступен — иначе выбрать не из
+                      чего. */}
+                  {users.length > 0 && (
+                    <>
+                      <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                        {t('scenariosPage.users')}
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        {users.map((u) => (
+                          <button key={u.id} style={{ fontSize: 12 }}
+                            className={`btn btn-sm ${draft.user_ids.includes(u.id) ? 'btn-primary' : 'btn-outline'}`}
+                            onClick={() => setDraft({ ...draft, user_ids: toggle(draft.user_ids, u.id) })}>
+                            {u.username}
+                          </button>
+                        ))}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                        {t('scenariosPage.usersHint')}
+                      </div>
+                    </>
+                  )}
+
+                  {/* Направление пересечения линии камеры: «заехал» и
+                      «выехал» на одной камере различаются только им. */}
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {t('scenariosPage.directions')}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {DIRECTIONS.map((d) => (
+                      <button key={d} style={{ fontSize: 12 }}
+                        className={`btn btn-sm ${draft.directions.includes(d) ? 'btn-primary' : 'btn-outline'}`}
+                        onClick={() => setDraft({ ...draft, directions: toggle(draft.directions, d) })}>
+                        {t(`scenariosPage.direction_${d}`)}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                    {t('scenariosPage.directionsHint')}
                   </div>
                 </>
               )}
@@ -701,13 +805,42 @@ export default function ScenariosPage() {
                 {t('securityPage.ruleActSpeak')}
               </label>
               {draft.actions.speak && (
-                <input className="input" style={{ marginLeft: 24, fontSize: 13 }}
-                  placeholder={t('scenariosPage.speakPlaceholder')}
-                  value={draft.actions.speak.text}
-                  onChange={(e) => setDraft({
-                    ...draft,
-                    actions: { ...draft.actions, speak: { ...draft.actions.speak!, text: e.target.value } },
-                  })} />
+                <div style={{ marginLeft: 24, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <input className="input" style={{ fontSize: 13 }}
+                    placeholder={t('scenariosPage.speakPlaceholder')}
+                    value={draft.actions.speak.text}
+                    onChange={(e) => setDraft({
+                      ...draft,
+                      actions: { ...draft.actions, speak: { ...draft.actions.speak!, text: e.target.value } },
+                    })} />
+                  {/* Камеры, на которых звучит фраза. Пусто — динамик камеры
+                      события; список нужен там, где событие приходит с одной
+                      камеры, а динамик стоит на другой (ворота, въезд). */}
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    {t('scenariosPage.speakCameras')}
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                    {cameras.map((c) => (
+                      <button key={c.id} style={{ fontSize: 12 }}
+                        className={`btn btn-sm ${(draft.actions.speak!.camera_ids || []).includes(c.id) ? 'btn-primary' : 'btn-outline'}`}
+                        onClick={() => setDraft({
+                          ...draft,
+                          actions: {
+                            ...draft.actions,
+                            speak: {
+                              ...draft.actions.speak!,
+                              camera_ids: toggle(draft.actions.speak!.camera_ids || [], c.id),
+                            },
+                          },
+                        })}>
+                        {c.name}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                    {t('scenariosPage.speakCamerasHint')}
+                  </div>
+                </div>
               )}
 
               {/* Запись клипа */}
@@ -753,6 +886,7 @@ function describeWhen(
   rule: SecurityRule,
   t: (key: string, opts?: any) => string,
   cameraName: (id: string) => string,
+  userName: (id: string) => string,
 ): string {
   const parts: string[] = []
   if (rule.plate_patterns.length > 0) {
@@ -765,6 +899,22 @@ function describeWhen(
   if (rule.object_classes.length > 0 && !rule.plate_patterns.length) {
     parts.push(`${t('scenariosPage.classes')}: ${rule.object_classes
       .map((c) => (c === 'plate' ? t('eventsPage.classPlate') : c)).join(', ')}`)
+  }
+  if (rule.match_types.length > 0) {
+    // У сценариев по СКУД в этом же поле лежат условия доступа, а не
+    // результат справочника: подписи и заголовок у них свои.
+    const acs = rule.source === 'acs'
+    parts.push(`${acs ? t('securityPage.ruleAcsConditions') : t('scenariosPage.matchTypes')}: ${rule.match_types
+      .map((m) => (acs
+        ? t(`securityPage.ruleAcs_${m}`, { defaultValue: m })
+        : t(`scenariosPage.matchType_${m}`, { defaultValue: m }))).join(', ')}`)
+  }
+  if (rule.user_ids.length > 0) {
+    parts.push(`${t('scenariosPage.users')}: ${rule.user_ids.map(userName).join(', ')}`)
+  }
+  if (rule.directions.length > 0) {
+    parts.push(`${t('scenariosPage.directions')}: ${rule.directions
+      .map((d) => t(`scenariosPage.direction_${d}`, { defaultValue: d })).join(', ')}`)
   }
   if (rule.camera_ids.length > 0) {
     parts.push(`${t('scenariosPage.cameras')}: ${rule.camera_ids.map(cameraName).join(', ')}`)

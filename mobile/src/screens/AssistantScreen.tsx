@@ -351,7 +351,11 @@ function MediaView({
   const uri = mediaUrl(baseUrl, media);
   if (!uri) return null;
 
-  const source = { uri, headers: { Authorization: `Bearer ${token}` } };
+  // Живой кадр приходит data URL прямо в ответе: заголовок авторизации к
+  // такому адресу не нужен, а лишний заголовок к data: ломает загрузку.
+  const source = uri.startsWith('data:')
+    ? { uri }
+    : { uri, headers: { Authorization: `Bearer ${token}` } };
 
   if (media.kind === 'photo') {
     return <Image source={source} style={styles.media} resizeMode="cover" />;

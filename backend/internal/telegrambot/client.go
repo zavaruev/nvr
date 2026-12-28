@@ -35,6 +35,11 @@ type ClientMedia struct {
 	// запросом. Байты в JSON не гоняем: клип бывает в десятки мегабайт.
 	RecordingID string `json:"recording_id,omitempty"`
 	EventID     string `json:"event_id,omitempty"`
+	// ImageBase64 — живой кадр с камеры («посмотри, что сейчас»).
+	// У него нет ни события, ни записи, а кадр нужен именно тот, который
+	// описал помощник; 640 px — около пятидесяти килобайт, и лишний запрос
+	// за файлом только показал бы уже другой кадр.
+	ImageBase64 string `json:"image_base64,omitempty"`
 }
 
 // ClientProposal — разобранная задача наблюдения для подтверждения.
@@ -99,10 +104,53 @@ func (b *Bot) AnswerForClientAs(ctx context.Context, question string, userID uui
 //
 // cameraID == uuid.Nil означает «по всей системе», как раньше.
 func (b *Bot) AnswerForClientScopeAs(ctx context.Context, question string, userID, cameraID uuid.UUID) ClientAnswer {
-	if userID == uuid.Nil {
-		return b.answerForClientScoped(ctx, question, "", "", cameraID)
+	channel, target := userScope(userID)
+	return b.answerForClientScoped(ctx, question, channel, target, cameraID, nil)
+}
+
+// CameraVisible — какие камеры пользователь видит в приложении.
+//
+// All=true — видит все. All=false с пустым списком — не видит ни одной:
+// путать «ничего не видно» с «без ограничений» нельзя, это показало бы
+// весь парк.
+type CameraVisible struct {
+	All bool
+	IDs []uuid.UUID
+}
+
+// allows отвечает, можно ли показывать камеру. nil-ограничитель — старые
+// вызовы без учёта прав (Telegram-чат, тесты): камеры видны все.
+func (v *CameraVisible) allows(id uuid.UUID) bool {
+	if v == nil || v.All {
+		return true
 	}
-	return b.answerForClientScoped(ctx, question, "push", userID.String(), cameraID)
+	for _, x := range v.IDs {
+		if x == id {
+			return true
+		}
+	}
+	return false
+}
+
+// AnswerForClientVisibleAs — то же, но с кругом видимых пользователю камер.
+//
+// Зачем. Запись и снимок архива приложение качает отдельным запросом, и
+// там права на камеру проверяет HTTP-слой по идентификатору файла. Живой
+// кадр («посмотри, что сейчас») приходит прямо в ответе, проверить его
+// некому — поэтому камеру для взгляда выбираем только среди видимых:
+// иначе вопрос с названием чужой камеры показал бы её кадр.
+func (b *Bot) AnswerForClientVisibleAs(ctx context.Context, question string, userID, cameraID uuid.UUID, visible *CameraVisible) ClientAnswer {
+	channel, target := userScope(userID)
+	return b.answerForClientScoped(ctx, question, channel, target, cameraID, visible)
+}
+
+// userScope превращает пользователя приложения в адресата задач наблюдения:
+// в приложении адресат — учётная запись, а не чат Telegram.
+func userScope(userID uuid.UUID) (channel, target string) {
+	if userID == uuid.Nil {
+		return "", ""
+	}
+	return "push", userID.String()
 }
 
 // answerForClient — общая реализация ответа для приложения.
@@ -111,11 +159,13 @@ func (b *Bot) AnswerForClientScopeAs(ctx context.Context, question string, userI
 // (например, старая версия клиента): тогда команды задач недоступны, а
 // остальные ответы работают как раньше.
 func (b *Bot) answerForClient(ctx context.Context, question, watchChannel, watchTarget string) ClientAnswer {
-	return b.answerForClientScoped(ctx, question, watchChannel, watchTarget, uuid.Nil)
+	return b.answerForClientScoped(ctx, question, watchChannel, watchTarget, uuid.Nil, nil)
 }
 
 // answerForClientScoped — общая реализация ответа с областью камеры.
-func (b *Bot) answerForClientScoped(ctx context.Context, question, watchChannel, watchTarget string, cameraID uuid.UUID) ClientAnswer {
+//
+// visible — круг видимых камер; nil означает «без ограничений».
+func (b *Bot) answerForClientScoped(ctx context.Context, question, watchChannel, watchTarget string, cameraID uuid.UUID, visible *CameraVisible) ClientAnswer {
 	botCfg := b.botSettings(ctx)
 
 	// Вопрос — на уровне debug: по умолчанию не пишется, но включается
@@ -135,6 +185,26 @@ func (b *Bot) answerForClientScoped(ctx context.Context, question, watchChannel,
 
 	if reply, ok := b.countAnswer(ctx, question); ok {
 		return ClientAnswer{Text: reply}
+	}
+
+	// «Посмотри, что сейчас» — живой кадр с камеры, а не архив. Проверяем
+	// до просьб про медиа: в карточке камеры любая фраза иначе уходит в
+	// «последняя запись», и вопрос про настоящее получал бы прошлое.
+	if result := b.lookScoped(ctx, question, cameraID, visible); result.Handled {
+		if result.Payload != nil {
+			caption := plainText(result.Payload.Caption)
+			return ClientAnswer{
+				Text: caption,
+				Media: &ClientMedia{
+					Kind:        "photo",
+					Caption:     caption,
+					Camera:      result.Payload.CameraName,
+					When:        result.Payload.When,
+					ImageBase64: payloadBase64(result.Payload),
+				},
+			}
+		}
+		return ClientAnswer{Text: plainText(result.Message)}
 	}
 
 	if result := b.resolveMediaScoped(ctx, question, cameraID); result.Handled {

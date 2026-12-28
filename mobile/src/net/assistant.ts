@@ -18,6 +18,13 @@ export interface AssistantMedia {
   recording_id?: string;
   /** Идентификатор события: по нему берётся снимок. */
   event_id?: string;
+  /**
+   * Живой кадр с камеры («посмотри, что сейчас») в base64.
+   *
+   * У него нет ни записи, ни события, а показать нужно именно тот кадр,
+   * который описал помощник: отдельный запрос вернул бы уже другой.
+   */
+  image_base64?: string;
 }
 
 /**
@@ -70,6 +77,11 @@ export function mediaUrl(
   media: AssistantMedia,
 ): string | null {
   const base = baseUrl.replace(/\/+$/, '');
+  if (media.kind === 'photo' && media.image_base64) {
+    // Живой кадр пришёл в самом ответе: запрашивать его вторым разом
+    // незачем — картинка была бы уже другой.
+    return `data:image/jpeg;base64,${media.image_base64}`;
+  }
   if (media.kind === 'video' && media.recording_id) {
     return `${base}/api/v1/assistant/media/recording/${media.recording_id}`;
   }

@@ -258,6 +258,22 @@ func (m *RecordingManager) ArchiveContinuous(ctx context.Context) {
 
 	for key, cfg := range wanted {
 		if !m.recorder.IsArchiving(cfg.CameraID) {
+			// Камера не пишется — значит открытого «текущего» фрагмента у неё
+			// нет, и всё, что лежит в каталоге архива, это остатки прошлого
+			// запуска (обрыв потока, перезапуск бэкенда). Забираем их до
+			// старта новой записи, включая самый свежий файл.
+			//
+			// Без этого получалась вечная петля: после обрыва в каталоге
+			// оставался один файл двухдневной давности, проверка «фрагмент не
+			// закрывается» ниже принимала его за текущий, через доли секунды
+			// после запуска гасила новый ffmpeg, а сам файл так и не забирался.
+			// 28.12.2026 так стояли сразу три камеры — «забор», «на гараже» и
+			// «кухня»: ffmpeg перезапускался каждые 15 секунд, а в архив не
+			// попадало ни одного фрагмента.
+			for _, chunk := range m.recorder.TakeAllArchiveChunks(cfg.CameraID) {
+				m.saveArchiveChunk(ctx, cfg.CameraID, chunk)
+			}
+
 			url, err := m.cameras.StreamURLForRecord(ctx, cfg.CameraID)
 			if err != nil || url == "" {
 				log.Warn().Err(err).Str("camera_id", key[:8]).

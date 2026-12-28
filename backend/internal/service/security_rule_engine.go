@@ -145,8 +145,9 @@ func (e *SecurityRuleEngine) List(ctx context.Context) ([]domain.SecurityRule, e
 	rows, err := e.db.Query(ctx, `
 		SELECT id, name, mode_codes, zone_ids, source, object_classes,
 		       match_types, plate_patterns, plate_cooldown_sec, any_mode,
-		       camera_ids, colors, weekdays, time_from, time_to,
-		       actions, cooldown_sec, active, created_at
+		       camera_ids, colors, directions, user_ids, weekdays, time_from, time_to,
+		       actions, cooldown_sec, active, created_at,
+		       triggered_count, last_triggered_at, last_trigger_detail
 		FROM security_rules ORDER BY active DESC, name`)
 	if err != nil {
 		return nil, err
@@ -159,9 +160,11 @@ func (e *SecurityRuleEngine) List(ctx context.Context) ([]domain.SecurityRule, e
 		var actionsRaw []byte
 		if err := rows.Scan(&r.ID, &r.Name, &r.ModeCodes, &r.ZoneIDs, &r.Source,
 			&r.ObjectClasses, &r.MatchTypes, &r.PlatePatterns, &r.PlateCooldownSec,
-			&r.AnyMode, &r.CameraIDs, &r.Colors, &r.Weekdays, &r.TimeFrom, &r.TimeTo,
+			&r.AnyMode, &r.CameraIDs, &r.Colors, &r.Directions, &r.UserIDs,
+			&r.Weekdays, &r.TimeFrom, &r.TimeTo,
 			&actionsRaw, &r.CooldownSec,
-			&r.Active, &r.CreatedAt); err != nil {
+			&r.Active, &r.CreatedAt,
+			&r.TriggeredCount, &r.LastTriggeredAt, &r.LastTriggerDetail); err != nil {
 			return nil, err
 		}
 		if len(actionsRaw) > 0 {
@@ -189,6 +192,12 @@ func (e *SecurityRuleEngine) List(ctx context.Context) ([]domain.SecurityRule, e
 		}
 		if r.Colors == nil {
 			r.Colors = []string{}
+		}
+		if r.Directions == nil {
+			r.Directions = []string{}
+		}
+		if r.UserIDs == nil {
+			r.UserIDs = []uuid.UUID{}
 		}
 		if r.Weekdays == nil {
 			r.Weekdays = []int{}
@@ -253,6 +262,10 @@ func (e *SecurityRuleEngine) SaveRule(ctx context.Context, id uuid.UUID, rule do
 	if rule.CameraIDs == nil {
 		rule.CameraIDs = []uuid.UUID{}
 	}
+	rule.Directions = normalizeDirections(rule.Directions)
+	if rule.UserIDs == nil {
+		rule.UserIDs = []uuid.UUID{}
+	}
 	days := make([]int, 0, len(rule.Weekdays))
 	for _, d := range rule.Weekdays {
 		if d >= 0 && d <= 6 && !containsInt(days, d) {
@@ -292,15 +305,16 @@ func (e *SecurityRuleEngine) SaveRule(ctx context.Context, id uuid.UUID, rule do
 				(name, mode_codes, zone_ids, source, object_classes, match_types,
 				 plate_patterns, plate_cooldown_sec, any_mode,
 				 camera_ids, colors, weekdays, time_from, time_to,
-				 actions, cooldown_sec, active)
+				 actions, cooldown_sec, active, directions, user_ids)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-			        $15::jsonb, $16, $17)
+			        $15::jsonb, $16, $17, $18, $19)
 			RETURNING id, created_at`,
 			rule.Name, rule.ModeCodes, rule.ZoneIDs, rule.Source,
 			rule.ObjectClasses, rule.MatchTypes, rule.PlatePatterns,
 			rule.PlateCooldownSec, rule.AnyMode,
 			rule.CameraIDs, rule.Colors, rule.Weekdays, rule.TimeFrom, rule.TimeTo,
-			actions, rule.CooldownSec, rule.Active).Scan(&rule.ID, &rule.CreatedAt)
+			actions, rule.CooldownSec, rule.Active,
+			rule.Directions, rule.UserIDs).Scan(&rule.ID, &rule.CreatedAt)
 		if err != nil {
 			return domain.SecurityRule{}, err
 		}
@@ -312,13 +326,15 @@ func (e *SecurityRuleEngine) SaveRule(ctx context.Context, id uuid.UUID, rule do
 			    plate_patterns = $8, plate_cooldown_sec = $9, any_mode = $10,
 			    camera_ids = $11, colors = $12, weekdays = $13,
 			    time_from = $14, time_to = $15,
-			    actions = $16::jsonb, cooldown_sec = $17, active = $18
+			    actions = $16::jsonb, cooldown_sec = $17, active = $18,
+			    directions = $19, user_ids = $20
 			WHERE id = $1`,
 			id, rule.Name, rule.ModeCodes, rule.ZoneIDs, rule.Source,
 			rule.ObjectClasses, rule.MatchTypes, rule.PlatePatterns,
 			rule.PlateCooldownSec, rule.AnyMode,
 			rule.CameraIDs, rule.Colors, rule.Weekdays, rule.TimeFrom, rule.TimeTo,
-			actions, rule.CooldownSec, rule.Active)
+			actions, rule.CooldownSec, rule.Active,
+			rule.Directions, rule.UserIDs)
 		if err != nil {
 			return domain.SecurityRule{}, err
 		}
@@ -327,6 +343,23 @@ func (e *SecurityRuleEngine) SaveRule(ctx context.Context, id uuid.UUID, rule do
 
 	e.invalidate()
 	return rule, nil
+}
+
+// normalizeDirections приводит направления пересечения линии к известным
+// значениям: forward и backward.
+//
+// Отсеиваем неизвестное здесь, а не на срабатывании: опечатка в условии
+// сделала бы его невыполнимым молча — сценарий выглядел бы включённым и
+// не срабатывал бы никогда. Пустой список значит «направление любое».
+func normalizeDirections(items []string) []string {
+	out := make([]string, 0, len(items))
+	for _, d := range items {
+		v := strings.ToLower(strings.TrimSpace(d))
+		if (v == "forward" || v == "backward") && !containsStr(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // containsInt сообщает, есть ли значение в списке целых.
@@ -401,18 +434,21 @@ func (e *SecurityRuleEngine) Observe(ctx context.Context, ev natspkg.WatchEvent)
 		return
 	}
 	e.observe(ctx, ruleEvent{
-		CameraID:      ev.CameraID,
-		CameraName:    ev.CameraName,
-		ObjectClass:   ev.ObjectClass,
-		MatchType:     ev.MatchType,
-		TriggerType:   ev.TriggerType,
-		TriggerDetail: ev.TriggerDetail,
-		MatchedName:   ev.MatchedName,
-		PlateText:     ev.PlateText,
-		Color:         ev.Color,
-		VehicleColor:  ev.VehicleColor,
-		Snapshot:      ev.Snapshot,
-		Time:          ev.Time,
+		CameraID:        ev.CameraID,
+		CameraName:      ev.CameraName,
+		ObjectClass:     ev.ObjectClass,
+		MatchType:       ev.MatchType,
+		TriggerType:     ev.TriggerType,
+		TriggerDetail:   ev.TriggerDetail,
+		MatchedName:     ev.MatchedName,
+		MatchedUserID:   ev.MatchedUserID,
+		MatchedUserName: ev.MatchedUserName,
+		Crossing:        ev.Crossing,
+		PlateText:       ev.PlateText,
+		Color:           ev.Color,
+		VehicleColor:    ev.VehicleColor,
+		Snapshot:        ev.Snapshot,
+		Time:            ev.Time,
 	})
 }
 
@@ -468,7 +504,17 @@ type ruleEvent struct {
 	TriggerType   string
 	TriggerDetail string
 	MatchedName   string
-	PlateText     string
+	// MatchedUserID и MatchedUserName — пользователь сервера, к которому
+	// привязан распознанный номер в справочнике номеров. nil — номер
+	// в справочнике есть, но к учётной записи не привязан (или событие
+	// не про номер).
+	MatchedUserID   *uuid.UUID
+	MatchedUserName string
+	// Crossing — направление пересечения линии камеры (forward/backward).
+	// Пусто — событие не про пересечение линии либо у камеры не включена
+	// линия.
+	Crossing  string
+	PlateText string
 	// Color — цвет объекта от детектора (metadata.color), VehicleColor —
 	// цвет машины от модели атрибутов (metadata.vehicle_color). Оба
 	// приходит разными движками, и «белая машина» может быть заполена
@@ -544,6 +590,12 @@ func (e *SecurityRuleEngine) observe(ctx context.Context, ev ruleEvent) {
 		e.markCooldown(rule, ev.CameraID)
 		e.markPlateCooldown(rule, ev.PlateText)
 		e.apply(ctx, rule, ev)
+		// Счётчик пишем после действий: он отвечает на вопрос «сценарий
+		// сработал», и событие, на котором все действия упали, всё равно
+		// должно быть видно на странице — иначе «ни разу не срабатывал»
+		// вводило бы в заблуждение. Ошибка записи счётчика действия не
+		// отменяет.
+		e.markTriggered(rule.ID, ruleTriggerDetail(ev))
 		log.Info().Str("rule", rule.Name).Str("camera", ev.CameraName).
 			Str("mode", mode.Code).Msg("охрана: правило сработало")
 	}
@@ -683,6 +735,23 @@ func (e *SecurityRuleEngine) ruleMatchesEvent(rule domain.SecurityRule, ev ruleE
 	// пишет детектор, vehicle_color — модель атрибутов машины.
 	if len(rule.Colors) > 0 && !colorMatchesAny(ev.Color, ev.VehicleColor, rule.Colors) {
 		return false
+	}
+
+	// Направление пересечения линии: пусто в правиле — не важно. Событие без
+	// направления (линия на камере не нарисована либо детектор не прислал
+	// crossing) условие не выполняет: лучше не сработать, чем открыть ворота
+	// не в ту сторону.
+	if len(rule.Directions) > 0 && !containsStr(rule.Directions, ev.Crossing) {
+		return false
+	}
+
+	// Пользователь сервера, к которому привязан номер: «приехал пользователь
+	// Катя» — без перечисления её номеров в шаблоне. Номер есть в
+	// справочнике, но без привязки — условие не выполнено.
+	if len(rule.UserIDs) > 0 {
+		if ev.MatchedUserID == nil || !containsUUID(rule.UserIDs, *ev.MatchedUserID) {
+			return false
+		}
 	}
 
 	// Окно времени и дни недели — по местному времени сервера: оператор
@@ -869,6 +938,7 @@ func (e *SecurityRuleEngine) apply(ctx context.Context, rule domain.SecurityRule
 			"camera": ev.CameraName,
 			"object": ev.ObjectClass,
 			"name":   ev.MatchedName,
+			"user":   ev.MatchedUserName,
 			"card":   card,
 			"plate":  ev.PlateText,
 			"time":   ev.Time.Format("15:04"),
@@ -955,6 +1025,51 @@ func (e *SecurityRuleEngine) apply(ctx context.Context, rule domain.SecurityRule
 		log.Debug().Str("rule", rule.Name).Str("event", act.Webhook.Event).
 			Msg("охрана: действие webhook отмечено (используйте подписки вебхуков)")
 	}
+}
+
+// markTriggered записывает срабатывание правила в базу.
+//
+// Именно в базу, а не в память движка: страница «Сценарии» читает правила
+// прямо из таблицы (List), и счётчик в памяти она бы не увидела. Запрос
+// простой и по первичному ключу — держать его синхронно дешевле, чем
+// горутину на каждое срабатывание.
+func (e *SecurityRuleEngine) markTriggered(ruleID uuid.UUID, detail string) {
+	if e == nil || e.db == nil || ruleID == uuid.Nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := e.db.Exec(ctx, `
+		UPDATE security_rules
+		SET triggered_count = triggered_count + 1,
+		    last_triggered_at = now(),
+		    last_trigger_detail = $2
+		WHERE id = $1`, ruleID, detail); err != nil {
+		log.Warn().Err(err).Str("rule_id", ruleID.String()).
+			Msg("охрана: не удалось записать срабатывание правила")
+	}
+}
+
+// ruleTriggerDetail собирает короткую строку для списка сценариев:
+// «Камера · что распознали». Номер показываем вместо общей подробности,
+// потому что по нему оператор сразу видит, на какую машину сработал
+// сценарий; у СКУД вместо номера — имя владельца карты.
+func ruleTriggerDetail(ev ruleEvent) string {
+	parts := make([]string, 0, 2)
+	if ev.CameraName != "" {
+		parts = append(parts, ev.CameraName)
+	}
+	switch {
+	case ev.PlateText != "":
+		parts = append(parts, ev.PlateText)
+	case ev.MatchedName != "":
+		parts = append(parts, ev.MatchedName)
+	case ev.TriggerDetail != "":
+		parts = append(parts, ev.TriggerDetail)
+	case ev.ObjectClass != "":
+		parts = append(parts, ev.ObjectClass)
+	}
+	return strings.Join(parts, " · ")
 }
 
 func containsStr(items []string, v string) bool {

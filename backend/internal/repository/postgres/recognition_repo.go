@@ -313,16 +313,36 @@ func (r *RecognitionRepo) FaceEmbeddings(ctx context.Context) (map[string][]floa
 
 // --- Номера ---
 
+// plateSelect — чтение записи справочника номеров вместе с именем
+// привязанного пользователя.
+//
+// Имя берём JOIN-ом, а не храним рядом со ссылкой: учётную запись могут
+// переименовать, а показывать в интерфейсе нужно новое имя. Пользователь
+// необязателен, поэтому LEFT JOIN.
+const plateSelect = `
+	SELECT k.id, k.plate, k.plate_norm, k.owner, k.note,
+	       COALESCE(k.photo_path,''), k.is_blocked, k.enabled,
+	       k.created_at, k.updated_at, k.user_id, COALESCE(u.username,'')
+	FROM known_plates k
+	LEFT JOIN users u ON u.id = k.user_id`
+
+// scanPlate разбирает строку, прочитанную запросом plateSelect.
+// rowScanner (умение Scan) объявлен в user_repo.go — общий для пакета.
+func scanPlate(row rowScanner) (domain.KnownPlate, error) {
+	var p domain.KnownPlate
+	err := row.Scan(&p.ID, &p.Plate, &p.PlateNorm, &p.Owner, &p.Note,
+		&p.PhotoPath, &p.IsBlocked, &p.Enabled, &p.CreatedAt, &p.UpdatedAt,
+		&p.UserID, &p.UserName)
+	return p, err
+}
+
 // ListPlates возвращает справочник номеров.
 func (r *RecognitionRepo) ListPlates(ctx context.Context, withDisabled bool) ([]domain.KnownPlate, error) {
-	q := `
-		SELECT id, plate, plate_norm, owner, note, COALESCE(photo_path,''),
-		       is_blocked, enabled, created_at, updated_at
-		FROM known_plates`
+	q := plateSelect
 	if !withDisabled {
-		q += ` WHERE enabled = true`
+		q += ` WHERE k.enabled = true`
 	}
-	q += ` ORDER BY plate`
+	q += ` ORDER BY k.plate`
 
 	rows, err := r.db.Query(ctx, q)
 	if err != nil {
@@ -332,9 +352,8 @@ func (r *RecognitionRepo) ListPlates(ctx context.Context, withDisabled bool) ([]
 
 	out := make([]domain.KnownPlate, 0)
 	for rows.Next() {
-		var p domain.KnownPlate
-		if err := rows.Scan(&p.ID, &p.Plate, &p.PlateNorm, &p.Owner, &p.Note,
-			&p.PhotoPath, &p.IsBlocked, &p.Enabled, &p.CreatedAt, &p.UpdatedAt); err != nil {
+		p, err := scanPlate(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan plate: %w", err)
 		}
 		out = append(out, p)
@@ -344,13 +363,7 @@ func (r *RecognitionRepo) ListPlates(ctx context.Context, withDisabled bool) ([]
 
 // GetPlate возвращает одну запись справочника номеров.
 func (r *RecognitionRepo) GetPlate(ctx context.Context, id uuid.UUID) (*domain.KnownPlate, error) {
-	var p domain.KnownPlate
-	err := r.db.QueryRow(ctx, `
-		SELECT id, plate, plate_norm, owner, note, COALESCE(photo_path,''),
-		       is_blocked, enabled, created_at, updated_at
-		FROM known_plates WHERE id = $1`, id,
-	).Scan(&p.ID, &p.Plate, &p.PlateNorm, &p.Owner, &p.Note, &p.PhotoPath,
-		&p.IsBlocked, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
+	p, err := scanPlate(r.db.QueryRow(ctx, plateSelect+` WHERE k.id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -358,6 +371,21 @@ func (r *RecognitionRepo) GetPlate(ctx context.Context, id uuid.UUID) (*domain.K
 		return nil, fmt.Errorf("get plate: %w", err)
 	}
 	return &p, nil
+}
+
+// UserExists сообщает, есть ли на сервере такая учётная запись.
+//
+// Проверяем до записи, а не ловим нарушение внешнего ключа: сообщение
+// PostgreSQL оператору ничего не объясняет, а «пользователь не найден» —
+// объясняет.
+func (r *RecognitionRepo) UserExists(ctx context.Context, id uuid.UUID) (bool, error) {
+	var exists bool
+	err := r.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE id = $1)`, id).
+		Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("check user: %w", err)
+	}
+	return exists, nil
 }
 
 // CreatePlate добавляет номер в справочник.
@@ -368,10 +396,12 @@ func (r *RecognitionRepo) CreatePlate(ctx context.Context, p *domain.KnownPlate)
 	// иначе интерфейс покажет только что добавленный номер выключенным.
 	p.Enabled = true
 	return r.db.QueryRow(ctx, `
-		INSERT INTO known_plates (plate, plate_norm, owner, note, photo_path, is_blocked, enabled)
-		VALUES ($1, $2, $3, $4, $5, $6, true)
+		INSERT INTO known_plates (plate, plate_norm, owner, note, photo_path,
+		                          is_blocked, enabled, user_id)
+		VALUES ($1, $2, $3, $4, $5, $6, true, $7)
 		RETURNING id, created_at, updated_at`,
 		p.Plate, p.PlateNorm, p.Owner, p.Note, nullIfEmpty(p.PhotoPath), p.IsBlocked,
+		p.UserID,
 	).Scan(&p.ID, &p.CreatedAt, &p.UpdatedAt)
 }
 
@@ -403,6 +433,21 @@ func (r *RecognitionRepo) UpdatePlate(ctx context.Context, id uuid.UUID, req dom
 	}
 	if req.Enabled != nil {
 		add("enabled", *req.Enabled)
+	}
+	// Пустая строка — отвязать номер от пользователя, значит в базу пишем
+	// NULL: пустого uuid не бывает, а «не прислали поле» уже отсеяно
+	// указателем.
+	if req.UserID != nil {
+		raw := strings.TrimSpace(*req.UserID)
+		if raw == "" {
+			add("user_id", nil)
+		} else {
+			uid, err := uuid.Parse(raw)
+			if err != nil {
+				return fmt.Errorf("неверный идентификатор пользователя")
+			}
+			add("user_id", uid)
+		}
 	}
 
 	if len(sets) == 0 {
@@ -452,14 +497,9 @@ func (r *RecognitionRepo) DeletePlate(ctx context.Context, id uuid.UUID) error {
 // FindPlate ищет номер в справочнике по нормализованному виду.
 // Возвращает nil, если совпадений нет — это не ошибка.
 func (r *RecognitionRepo) FindPlate(ctx context.Context, plate string) (*domain.KnownPlate, error) {
-	var p domain.KnownPlate
-	err := r.db.QueryRow(ctx, `
-		SELECT id, plate, plate_norm, owner, note, COALESCE(photo_path,''),
-		       is_blocked, enabled, created_at, updated_at
-		FROM known_plates WHERE plate_norm = $1 AND enabled = true`,
-		NormalizePlate(plate),
-	).Scan(&p.ID, &p.Plate, &p.PlateNorm, &p.Owner, &p.Note, &p.PhotoPath,
-		&p.IsBlocked, &p.Enabled, &p.CreatedAt, &p.UpdatedAt)
+	p, err := scanPlate(r.db.QueryRow(ctx,
+		plateSelect+` WHERE k.plate_norm = $1 AND k.enabled = true`,
+		NormalizePlate(plate)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

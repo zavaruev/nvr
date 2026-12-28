@@ -89,7 +89,8 @@ func (h *AssistantHandler) Ask(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 
-	answer := h.bot.AnswerForClientScopeAs(ctx, text, assistantUserID(r), scopeCamera(req.CameraID, h.guard, r))
+	answer := h.bot.AnswerForClientVisibleAs(ctx, text, assistantUserID(r),
+		scopeCamera(req.CameraID, h.guard, r), h.visibleCameras(r))
 	writeJSON(w, http.StatusOK, answer)
 }
 
@@ -200,14 +201,28 @@ func (h *AssistantHandler) Voice(w http.ResponseWriter, r *http.Request) {
 
 	// Область камеры приходит полем формы, если запись сделана из карточки
 	// камеры: тогда камеру не нужно называть голосом.
-	answer := h.bot.AnswerForClientScopeAs(ctx, transcript, assistantUserID(r),
-		scopeCamera(r.FormValue("camera_id"), h.guard, r))
+	answer := h.bot.AnswerForClientVisibleAs(ctx, transcript, assistantUserID(r),
+		scopeCamera(r.FormValue("camera_id"), h.guard, r), h.visibleCameras(r))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"transcript": transcript,
 		"text":       answer.Text,
 		"media":      answer.Media,
 		"proposal":   answer.Proposal,
 	})
+}
+
+// visibleCameras — какие камеры пользователь видит из приложения.
+//
+// Нужно живому кадру: камера для «посмотри, что сейчас» выбирается по
+// названию из вопроса, а проверить право потом некому — файл приходит
+// в самом ответе, а не отдельным запросом, как запись архива.
+func (h *AssistantHandler) visibleCameras(r *http.Request) *telegrambot.CameraVisible {
+	if h.guard == nil {
+		// Проверка прав не собрана — ведём себя как раньше: ограничений нет.
+		return &telegrambot.CameraVisible{All: true}
+	}
+	all, ids := h.guard.AllowedCameraIDs(r)
+	return &telegrambot.CameraVisible{All: all, IDs: ids}
 }
 
 // scopeCamera проверяет камеру из запроса и превращает её в область вопроса.
