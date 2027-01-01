@@ -2,23 +2,24 @@ import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router-dom'
 import {
-  archiveAPI, camerasAPI, facesAPI, platesAPI, recognitionAPI, usersAPI,
+  archiveAPI, camerasAPI, facesAPI, platesAPI, recognitionAPI, usersAPI, voicesAPI,
   Camera, CameraThreshold, FaceAppearance, KnownFace, KnownPlate, RecognitionSettings,
-  SeenPlate, UnknownFaceCluster,
+  SeenPlate, UnknownFaceCluster, VoicePrint,
 } from '../api/client'
 import { useAsync } from '../hooks/useApi'
 import { useToast } from '../context/ToastContext'
 import {
   UserPlus, Car, Trash2, Pencil, ShieldAlert, ToggleLeft, ToggleRight, X, Upload,
-  Search, RefreshCw, Merge,
+  Search, RefreshCw, Merge, Mic,
 } from 'lucide-react'
 
 // Справочники известных лиц и автомобильных номеров.
 //
 // Смысл раздела: система сопоставляет обнаруженное лицо или номер со списком,
 // и в архиве становится видно не «человек / машина», а «Иванов И.И. / А123ВС77».
-// Записи из чёрного списка помечаются как тревожные.
-type RecognitionTab = 'faces' | 'unknown' | 'plates' | 'seen'
+// Записи из чёрного списка помечаются как тревожные. Голоса живут здесь же:
+// их эталон привязан к той же учётной записи, что и лицо.
+type RecognitionTab = 'faces' | 'unknown' | 'plates' | 'voices' | 'seen'
 
 export default function RecognitionPage() {
   const { t } = useTranslation()
@@ -53,6 +54,12 @@ export default function RecognitionPage() {
           {t('recognitionPage.tabPlates')}
         </button>
         <button
+          className={tab === 'voices' ? 'btn btn-primary btn-sm' : 'btn btn-outline btn-sm'}
+          onClick={() => setTab('voices')}
+        >
+          {t('recognitionPage.tabVoices')}
+        </button>
+        <button
           className={tab === 'seen' ? 'btn btn-primary btn-sm' : 'btn btn-outline btn-sm'}
           onClick={() => setTab('seen')}
         >
@@ -63,6 +70,7 @@ export default function RecognitionPage() {
       {tab === 'faces' && <FacesTab />}
       {tab === 'unknown' && <UnknownFacesTab />}
       {tab === 'plates' && <PlatesTab />}
+      {tab === 'voices' && <VoicesTab />}
       {tab === 'seen' && <SeenPlatesTab />}
 
       <RecognitionSettingsPanel />
@@ -530,6 +538,13 @@ function FaceGrid({ faces, onEdit, onDelete, onToggle, onAppearances, onCompute,
                   {f.note}
                 </p>
               )}
+              {/* Пользователь сервера: видно, чьё это лицо и что по нему
+                  может сработать сценарий «пришла Катя». */}
+              {f.user_name && (
+                <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                  👤 {f.user_name}
+                </div>
+              )}
               {/* Без эмбеддинга лицо не участвует в распознавании — предупреждаем
                   и сразу даём кнопку: снимок уже есть, считать нечего. */}
               {!f.has_embedding && (
@@ -886,6 +901,17 @@ function FaceModal({ face, onClose, onSaved }: {
   const [isBlocked, setIsBlocked] = useState(face?.is_blocked || false)
   const [photo, setPhoto] = useState<string>('')
   const [saving, setSaving] = useState(false)
+  // Привязка лица к учётной записи сервера — так же, как у номера: по ней
+  // сценарий понимает «пришла Катя», не перечисляя её в условиях. Список
+  // требует права users.manage: без него он пуст и выбор не показывается.
+  const [users, setUsers] = useState<{ id: string; username: string }[]>([])
+  const [userID, setUserID] = useState(face?.user_id || '')
+
+  useEffect(() => {
+    usersAPI.list()
+      .then((res) => setUsers((res.data ?? []).map((u) => ({ id: u.id, username: u.username }))))
+      .catch(() => setUsers([]))
+  }, [])
 
   const pickPhoto = (file: File) => {
     if (file.size > 8 * 1024 * 1024) {
@@ -913,6 +939,7 @@ function FaceModal({ face, onClose, onSaved }: {
           name: name.trim(),
           note,
           is_blocked: isBlocked,
+          user_id: userID,
           ...(photo ? { photo_base64: photo } : {}),
         })
         success(t('recognitionPage.recordUpdated'))
@@ -921,6 +948,7 @@ function FaceModal({ face, onClose, onSaved }: {
           name: name.trim(),
           note,
           is_blocked: isBlocked,
+          user_id: userID,
           ...(photo ? { photo_base64: photo } : {}),
         })
         success(t('recognitionPage.faceAdded'))
@@ -941,6 +969,19 @@ function FaceModal({ face, onClose, onSaved }: {
       <Field label={t('recognitionPage.note')}>
         <input className="input" value={note} onChange={(e) => setNote(e.target.value)} placeholder={t('recognitionPage.faceNotePlaceholder')} />
       </Field>
+      {users.length > 0 && (
+        <Field label={t('recognitionPage.plateUser')}>
+          <select className="input" value={userID} onChange={(e) => setUserID(e.target.value)}>
+            <option value="">{t('recognitionPage.plateUserNone')}</option>
+            {users.map((u) => (
+              <option key={u.id} value={u.id}>{u.username}</option>
+            ))}
+          </select>
+          <p style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 6 }}>
+            {t('recognitionPage.faceUserHint')}
+          </p>
+        </Field>
+      )}
       <Field label={t('recognitionPage.refPhoto')}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
           <input
@@ -1129,6 +1170,226 @@ function PlatesTab() {
         />
       )}
     </div>
+  )
+}
+
+/**
+ * Голоса: эталоны голосов, привязанные к учётной записи.
+ *
+ * Живут рядом с лицами и номерами, потому что смысл у них тот же: по
+ * привязке к пользователю сценарий понимает «пришла Катя» не перечисляя
+ * её голос в условиях, а дверь по голосу требует лицо этого же человека
+ * в кадре (require_face_sec). Вектор эталона считается по звуку — из уже
+ * случившейся фразы или из загруженного файла.
+ */
+function VoicesTab() {
+  const { success, error } = useToast()
+  const { t } = useTranslation()
+  const [editing, setEditing] = useState<VoicePrint | null>(null)
+  const [creating, setCreating] = useState(false)
+
+  const { data, loading, refetch } = useAsync<any>(() => voicesAPI.list(), [])
+
+  const voices: VoicePrint[] = data?.voices || []
+
+  const handleDelete = async (v: VoicePrint) => {
+    if (!confirm(t('recognitionPage.confirmDeleteVoice', { name: v.name }))) return
+    try {
+      await voicesAPI.remove(v.id)
+      success(t('recognitionPage.voiceDeleted'))
+      refetch()
+    } catch {
+      error(t('recognitionPage.deleteRecordFailed'))
+    }
+  }
+
+  if (loading) return <div className="spinner" />
+
+  return (
+    <div>
+      <div className="card" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16 }}>
+        <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+          {t('recognitionPage.voicesHint')}
+        </div>
+        <button className="btn btn-primary btn-sm" onClick={() => setCreating(true)}>
+          <Mic size={14} /> {t('recognitionPage.addVoice')}
+        </button>
+      </div>
+
+      {voices.length === 0 ? (
+        <div className="card" style={{ textAlign: 'center', padding: 60, color: 'var(--text-secondary)' }}>
+          <Mic size={48} style={{ marginBottom: 16, opacity: 0.3 }} />
+          <p>{t('recognitionPage.voicesEmpty')}</p>
+          <p style={{ fontSize: 13 }}>{t('recognitionPage.voicesEmptyHint')}</p>
+        </div>
+      ) : (
+        <div className="card" style={{ padding: 0 }}>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>{t('recognitionPage.thVoice')}</th>
+                  <th>{t('recognitionPage.plateUser')}</th>
+                  <th>{t('recognitionPage.voiceModel')}</th>
+                  <th>{t('recognitionPage.thStatus')}</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {voices.map((v) => (
+                  <tr key={v.id} style={{ opacity: v.enabled ? 1 : 0.55 }}>
+                    <td style={{ fontSize: 13 }}>
+                      <strong>{v.name}</strong>
+                      {v.created_at && (
+                        <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                          {formatDateTime(v.created_at)}
+                        </div>
+                      )}
+                    </td>
+                    <td style={{ fontSize: 13 }}>
+                      {v.user_name ? (
+                        <span>👤 {v.user_name}</span>
+                      ) : (
+                        <span style={{ color: 'var(--text-secondary)' }}>
+                          {t('recognitionPage.plateUserNone')}
+                        </span>
+                      )}
+                    </td>
+                    <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                      {v.model || '—'}
+                    </td>
+                    <td>
+                      <span style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                        {v.enabled ? t('recognitionPage.statusActive') : t('recognitionPage.statusDisabled')}
+                      </span>
+                    </td>
+                    <td>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          className="btn btn-outline btn-sm btn-icon"
+                          title={t('recognitionPage.voiceBindHint')}
+                          onClick={() => setEditing(v)}
+                        >
+                          <Pencil size={13} />
+                        </button>
+                        <button
+                          className="btn btn-outline btn-sm btn-icon"
+                          style={{ color: 'var(--danger)', borderColor: 'var(--danger)' }}
+                          title={t('recognitionPage.deleteHint')}
+                          onClick={() => handleDelete(v)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {creating && (
+        <VoiceModal onClose={() => setCreating(false)} onSaved={() => { setCreating(false); refetch() }} />
+      )}
+      {editing && (
+        <VoiceModal voice={editing} onClose={() => setEditing(null)} onSaved={() => { setEditing(null); refetch() }} />
+      )}
+    </div>
+  )
+}
+
+/**
+ * Эталон голоса: имя, владелец и (для нового) файл записи.
+ *
+ * Привязка к пользователю — главное поле: без неё голос знает только
+ * «кто-то знакомый сказал», а с ней сценарий видит «сказала Катя».
+ */
+function VoiceModal({ voice, onClose, onSaved }: {
+  voice?: VoicePrint
+  onClose: () => void
+  onSaved: () => void
+}) {
+  const { success, error } = useToast()
+  const { t } = useTranslation()
+  const [name, setName] = useState(voice?.name || '')
+  const [userID, setUserID] = useState(voice?.user_id || '')
+  const [file, setFile] = useState<File | null>(null)
+  const [saving, setSaving] = useState(false)
+  // Список пользователей требует права users.manage: без него он пуст и
+  // выбор не показывается — привязку тогда делает тот, у кого право есть.
+  const [users, setUsers] = useState<{ id: string; username: string }[]>([])
+
+  useEffect(() => {
+    usersAPI.list()
+      .then((res) => setUsers((res.data ?? []).map((u) => ({ id: u.id, username: u.username }))))
+      .catch(() => setUsers([]))
+  }, [])
+
+  const handleSave = async () => {
+    if (!name.trim()) {
+      error(t('recognitionPage.nameRequired'))
+      return
+    }
+    if (!voice && !file) {
+      error(t('recognitionPage.voiceFileRequired'))
+      return
+    }
+    setSaving(true)
+    try {
+      if (voice) {
+        await voicesAPI.update(voice.id, { name: name.trim(), user_id: userID || null })
+        success(t('recognitionPage.recordUpdated'))
+      } else {
+        await voicesAPI.fromAudio({
+          file: file as File,
+          name: name.trim(),
+          ...(userID ? { user_id: userID } : {}),
+        })
+        success(t('recognitionPage.voiceAdded'))
+      }
+      onSaved()
+    } catch (e: any) {
+      error(e?.response?.data?.error || t('recognitionPage.saveRecordFailed'))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <ModalShell title={voice ? t('recognitionPage.editVoiceTitle') : t('recognitionPage.newVoiceTitle')} onClose={onClose}>
+      <Field label={t('recognitionPage.name')}>
+        <input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder={t('recognitionPage.voiceNamePlaceholder')} autoFocus />
+      </Field>
+      {!voice && (
+        <Field label={t('recognitionPage.voiceFile')}>
+          <input
+            type="file"
+            accept="audio/*"
+            className="input"
+            onChange={(e) => setFile(e.target.files?.[0] || null)}
+          />
+          <p style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 6 }}>
+            {t('recognitionPage.voiceFileHint')}
+          </p>
+        </Field>
+      )}
+      {users.length > 0 && (
+        <Field label={t('recognitionPage.plateUser')}>
+          <select className="input" value={userID} onChange={(e) => setUserID(e.target.value)}>
+            <option value="">{t('recognitionPage.plateUserNone')}</option>
+            {users.map((u) => (
+              <option key={u.id} value={u.id}>{u.username}</option>
+            ))}
+          </select>
+          <p style={{ fontSize: 11, color: 'var(--text-secondary)', marginTop: 6 }}>
+            {t('recognitionPage.voiceUserHint')}
+          </p>
+        </Field>
+      )}
+      <ModalActions onCancel={onClose} onSave={() => void handleSave()} saving={saving} />
+    </ModalShell>
   )
 }
 

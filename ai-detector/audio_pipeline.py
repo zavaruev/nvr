@@ -9,7 +9,7 @@
 Как это работает:
 1. Периодически (по умолчанию раз в 10 с) читает настройки из БД.
 2. Для камер с включённой детекцией звука запускает захват звука из
-   go2rtc (путь `<cameraID>_audio`).
+   go2rtc (основной путь камеры `<cameraID>`).
 3. Каждые 1.5 с забирает накопленный звук, классифицирует его YAMNet
    и публикует найденные события в NATS.
 
@@ -19,6 +19,7 @@
 """
 
 import asyncio
+import base64
 import json
 import logging
 import time
@@ -27,6 +28,7 @@ from audio_detection import (
     AUDIOSET_TO_EVENT,
     AudioCapture,
     YamNetClassifier,
+    encode_wav,
 )
 from detection_config import DetectionConfigStore
 
@@ -58,6 +60,7 @@ class AudioPipeline:
         model_path: str = "",
         cache_dir: str = "/app/models",
         voice_embedder=None,
+        speech_ready=None,
     ):
         self.nc = nats_client
         self.config_store = config_store
@@ -68,6 +71,10 @@ class AudioPipeline:
         # Адрес RTSP go2rtc: оттуда берём перекодированный в AAC звук
         # (поток `<id>_audio`) — отдельного аудиоконвейера в бэкенде нет.
         self.go2rtc_host = go2rtc_host
+        # Готов ли распознаватель речи: пока Whisper грузится (или упал),
+        # класс «Речь» от YAMNet остаётся единственным признаком речи
+        # на камере и глушить его нельзя.
+        self.speech_ready = speech_ready
         self.classifier = YamNetClassifier(model_path=model_path, cache_dir=cache_dir)
         self._captures: dict[str, AudioCapture] = {}
         self._last_event: dict[tuple[str, str], float] = {}
@@ -126,8 +133,12 @@ class AudioPipeline:
             wanted.add(camera_id)
 
             if camera_id not in self._captures:
-                # Подключаемся к перекодированному go2rtc пути `<id>_audio`.
-                url = f"rtsp://{self.go2rtc_host}/{camera_id}_audio"
+                # Берём ОСНОВНОЙ путь камеры: он есть у всех камер go2rtc.
+                # Путь <id>_audio создаёт сервис аудио только когда у камеры
+                # включено перекодирование для браузера — на остальных он
+                # не существует, и захват молча не подключался никогда
+                # (проверено 31.12.2026: detect_audio включён, событий ноль).
+                url = f"rtsp://{self.go2rtc_host}/{camera_id}"
                 capture = AudioCapture(url)
                 capture.start()
                 self._captures[camera_id] = capture
@@ -171,6 +182,14 @@ class AudioPipeline:
             # легко даёт ложные срабатывания.
             if ev.loudness_db < MIN_LOUDNESS_DB:
                 continue
+            # Речь на камере с распознаванием речи отдаёт речевой конвейер:
+            # у него настоящая длительность фразы, текст и тот же клип.
+            # Класс «Речь» от YAMNet — это окно классификатора в 1–2 с без
+            # текста: в журнале он только засорял ленту рядом с фразами и
+            # выглядел как «речь без расшифровки» (проверено 01.01.2027).
+            if (ev.event_class == "speech" and cfg.wants_speech
+                    and (self.speech_ready is None or self.speech_ready())):
+                continue
             if self._in_cooldown(camera_id, ev.event_class):
                 continue
 
@@ -189,6 +208,12 @@ class AudioPipeline:
                 "duration_sec": ev.duration_sec,
                 "metadata": metadata,
             }
+            # Звук фрагмента — чтобы событие можно было прослушать в журнале:
+            # «что именно было слышно» информативнее названия класса.
+            try:
+                payload["audio_wav"] = base64.b64encode(encode_wav(pcm)).decode("ascii")
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"клип звукового события не собран: {e}")
             # Публикуем синхронно: вызывается из потока, а publish у nats-py
             # требует работающий event loop — поэтому уходим в
             # run_coroutine_threadsafe.

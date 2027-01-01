@@ -99,6 +99,12 @@ func (recogRepoStub) GetRecognitionSettings(context.Context) (*domain.Recognitio
 		Enabled: true, Threshold: 0.35,
 	}}, nil
 }
+func (recogRepoStub) VoiceEmbeddings(context.Context) (map[string][]float32, error) {
+	return nil, nil
+}
+func (recogRepoStub) ListVoices(context.Context, bool) ([]domain.VoicePrint, error) {
+	return nil, nil
+}
 
 func multipartRequest(t *testing.T, target string, fields map[string]string) *http.Request {
 	t.Helper()

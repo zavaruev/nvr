@@ -127,10 +127,14 @@ RUN python -c "from ultralytics import YOLO; YOLO('yolov8n.pt')" 2>/dev/null || 
 # Модель детекции звука YAMNet и карту классов AudioSet кладём в образ при
 # сборке: контейнер может работать без доступа в интернет, а скачивание
 # при первом старте задерживало бы запуск детекции звука.
+#
+# Скачивание ограничено по времени: веса — данные, а не код, и зависший на
+# сети шаг не должен держать сборку. Не успели — детекция звука скачает их
+# при первом старте (см. audio_detection._ensure_model).
 # Скачиваем через Python: в образе нет curl, а лишний пакет ради двух
 # файлов не нужен.
 RUN mkdir -p /app/models \
-    && python -c "\
+    && timeout 120 python -c "\
 import urllib.request; \
 urllib.request.urlretrieve('https://storage.googleapis.com/mediapipe-models/audio_classifier/yamnet/float32/1/yamnet.tflite', '/app/models/yamnet.tflite'); \
 urllib.request.urlretrieve('https://raw.githubusercontent.com/tensorflow/models/master/research/audioset/yamnet/yamnet_class_map.csv', '/app/models/yamnet_classmap.csv'); \
@@ -140,5 +144,14 @@ print('модель YAMNet и карта классов загружены')" \
 # Информационная проверка при сборке (не валит сборку: на CPU-варианте
 # строки про CUDA покажут None, а GPU пробрасывается только в рантайме)
 RUN python -c "import torch; print('torch', torch.__version__, '| cuda build:', torch.version.cuda)" || true
+
+# Голосовые отпечатки (кто сказал): sherpa-onnx считает вектор говорящего
+# моделью CAM++ и сам считает fbank так, как ждёт модель. Своя копия
+# onnxruntime внутри пакета — с onnxruntime-gpu из образа не конфликтует.
+#
+# Слой стоит ПОСЛЕДНИМ и отдельно от requirements: правка requirements или
+# вставка слоя выше заставляли бы pip пересобирать всё, включая
+# onnxruntime-gpu (283 МБ на скачивание). Сам sherpa-onnx — 17 МБ.
+RUN pip install --break-system-packages --no-cache-dir "sherpa-onnx>=2.0.0"
 
 ENTRYPOINT ["python", "main.py"]

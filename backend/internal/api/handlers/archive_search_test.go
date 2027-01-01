@@ -197,6 +197,47 @@ func TestWhereColorCondition(t *testing.T) {
 	}
 }
 
+func TestWhereVehicleColorIgnoresHalves(t *testing.T) {
+	// Живой случай 29.12.2026: запрос «красная машина» показывал серую
+	// машину с бордовым забором в верхней половине рамки и чёрную машину
+	// с красным стоп-сигналом в нижней. Половинки признаков для транспорта
+	// должны быть отключены в SQL, а цвет дополняется подписью кадра:
+	// бордовая машина у классификатора оказывается «pink», и без подписи
+	// запрос «красная машина» её терял.
+	condition, _ := parseArchiveSearch("красная машина").where("e.", 3)
+
+	if !strings.Contains(condition, "ca.name IN ('color_top', 'color_bottom')") {
+		t.Fatalf("половины признаков выпали из условия целиком: %s", condition)
+	}
+	if !strings.Contains(condition, "<> ALL('{car,truck,bus,motorcycle,bicycle,plate}'::text[])") {
+		t.Errorf("половины признаков не отключены для транспорта: %s", condition)
+	}
+	// Подпись подтверждает цвет только вместе с классом из запроса: иначе
+	// цвет «подтвердил» бы человек из кадра, где машина просто упомянута.
+	if !strings.Contains(condition, "object_class = ANY($3) AND EXISTS (SELECT 1 FROM event_captions") {
+		t.Errorf("цвет машины не подтверждается подписью кадра: %s", condition)
+	}
+
+	// У человека половины остаются признаком цвета, и подписи для них
+	// в обязательном условии цвета быть не должно.
+	personCondition, _ := parseArchiveSearch("красное платье").where("e.", 3)
+	if strings.Contains(personCondition, "object_class = ANY($3) AND EXISTS (SELECT 1 FROM event_captions") {
+		t.Errorf("одежде приписано подтверждение цвета подписью: %s", personCondition)
+	}
+}
+
+func TestHasVehicleClass(t *testing.T) {
+	if !hasVehicleClass([]string{"car"}) {
+		t.Error("car должен считаться транспортом")
+	}
+	if !hasVehicleClass([]string{"person", "plate"}) {
+		t.Error("plate должен считаться транспортом")
+	}
+	if hasVehicleClass([]string{"person", "face", "dog"}) {
+		t.Error("человек, лицо и собака — не транспорт")
+	}
+}
+
 func TestWhereKindCondition(t *testing.T) {
 	// Кузов ищется по двум источникам (metadata и признаки), и условие
 	// должно оставаться обязательным поверх общего OR.

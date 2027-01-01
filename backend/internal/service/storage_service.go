@@ -100,6 +100,50 @@ func localSnapshotKey(cameraID uuid.UUID, t time.Time, objectClass string) strin
 	)
 }
 
+// AudioClipKey — ключ звука события в хранилище: тот же расклад, что у
+// снимков, только расширение .wav и корень audio/.
+func AudioClipKey(cameraID uuid.UUID, t time.Time, objectClass string) string {
+	return fmt.Sprintf("audio/%s/%s/%s_%s.wav",
+		cameraID.String(),
+		t.UTC().Format("2006-01-02"),
+		t.UTC().Format("150405.000"),
+		sanitizeClass(objectClass),
+	)
+}
+
+// SaveAudioClip сохраняет звук события (WAV) и возвращает путь для записи в
+// БД. Устроено как SaveSnapshot: локальный каталог или MinIO, а в базу
+// ложится либо путь, либо ключ minio:…
+func (s *StorageService) SaveAudioClip(ctx context.Context, cameraID uuid.UUID, t time.Time, objectClass string, data []byte) (string, error) {
+	if len(data) == 0 {
+		return "", nil
+	}
+
+	st := s.storageConfig(ctx, func(c domain.ServerSettings) domain.StorageConfig { return c.Snapshots },
+		"/var/lib/nvr/snapshots")
+
+	switch st.Backend {
+	case "local":
+		// Локальный каталог уже задаёт смысл («снимки и звуки лежат здесь»),
+		// поэтому префикс audio/ не дублируем.
+		localKey := strings.TrimPrefix(AudioClipKey(cameraID, t, objectClass), "audio/")
+		path, err := saveLocal(st.LocalPath, localKey, data)
+		if err != nil {
+			return "", err
+		}
+		return path, nil
+	default:
+		if s.videoRepo == nil {
+			return "", fmt.Errorf("minio недоступен, а хранилище снимков настроено на minio")
+		}
+		key := AudioClipKey(cameraID, t, objectClass)
+		if err := s.videoRepo.Upload(ctx, key, bytes.NewReader(data), int64(len(data)), "audio/wav"); err != nil {
+			return "", err
+		}
+		return "minio:" + key, nil
+	}
+}
+
 // sanitizeClass убирает из имени класса всё, кроме букв, цифр и дефиса,
 // чтобы имя файла было безопасным.
 func sanitizeClass(s string) string {

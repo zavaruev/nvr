@@ -1018,6 +1018,11 @@ type AudioSettings struct {
 	Transcode bool `json:"transcode"`
 	// DetectAudio — включена ли детекция звуковых событий.
 	DetectAudio bool `json:"detect_audio"`
+	// DetectSpeech — включено ли распознавание речи (Whisper): текст фраз
+	// с микрофона камеры. Отдельный флаг от детекции звука: Whisper
+	// заметно дороже классификатора, и включать его надо там, где микрофон
+	// рядом с говорящим (домофон, вход), а не на всех камерах сразу.
+	DetectSpeech bool `json:"detect_speech"`
 	// AudioEvents — классы звуков для поиска (крик, выстрел, стекло).
 	AudioEvents []string `json:"audio_events"`
 	// AudioThreshold — порог уверенности аудиодетекции (0..1).
@@ -1045,6 +1050,7 @@ type UpdateAudioSettingsRequest struct {
 	SourceCodec    *string  `json:"source_codec,omitempty"`
 	Transcode      *bool    `json:"transcode,omitempty"`
 	DetectAudio    *bool    `json:"detect_audio,omitempty"`
+	DetectSpeech   *bool    `json:"detect_speech,omitempty"`
 	AudioEvents    []string `json:"audio_events,omitempty"`
 	AudioThreshold *float64 `json:"audio_threshold,omitempty"`
 	SpeakerEnabled *bool    `json:"speaker_enabled,omitempty"`
@@ -1150,6 +1156,12 @@ type MatchResult struct {
 	// «пользователь без имени».
 	UserID   *uuid.UUID `json:"user_id,omitempty"`
 	UserName string     `json:"user_name,omitempty"`
+	// Similarity — похожесть совпадения со справочником (0..1). Считается
+	// только для лица (косинус эмбеддингов); у номера её нет — там
+	// совпадение точное. Нужна сценарию: «открывать дверь, только если
+	// похожесть выше 0.5», иначе чужой человек с похожестью 0.40
+	// открывает калитку.
+	Similarity float64 `json:"similarity,omitempty"`
 }
 
 // KnownFace — запись справочника известных лиц.
@@ -1178,6 +1190,12 @@ type KnownFace struct {
 	// поля нет: оно считается по voice_samples и заполняется в ответе API,
 	// чтобы карточка не делала отдельный запрос на каждого человека.
 	VoiceSamples int `json:"voice_samples"`
+	// UserID — пользователь сервера, которому принадлежит лицо. nil —
+	// лицо в справочнике есть, но к учётной записи не привязано.
+	UserID *uuid.UUID `json:"user_id,omitempty"`
+	// UserName — имя пользователя для показа; заполняется чтением из базы
+	// (JOIN users), а в таблице лиц хранится только ссылка.
+	UserName string `json:"user_name,omitempty"`
 }
 
 // KnownPlate — запись справочника известных автомобильных номеров.
@@ -1215,6 +1233,9 @@ type CreateKnownFaceRequest struct {
 	Embedding       []float32 `json:"embedding,omitempty"`
 	// PhotoBase64 — снимок лица в base64 (без префикса data:image).
 	PhotoBase64 string `json:"photo_base64,omitempty"`
+	// UserID — пользователь сервера, которому принадлежит лицо. Пусто —
+	// лицо не привязано к учётной записи.
+	UserID string `json:"user_id,omitempty"`
 }
 
 // UpdateKnownFaceRequest — частичное обновление записи справочника лиц.
@@ -1228,6 +1249,9 @@ type UpdateKnownFaceRequest struct {
 	Enabled         *bool     `json:"enabled,omitempty"`
 	Embedding       []float32 `json:"embedding,omitempty"`
 	PhotoBase64     *string   `json:"photo_base64,omitempty"`
+	// UserID — строка, как и у номеров: пустая строка значит «отвязать»,
+	// отсутствие поля — «не менять».
+	UserID *string `json:"user_id,omitempty"`
 }
 
 // CreateKnownPlateRequest — добавление номера в справочник.
@@ -1307,12 +1331,65 @@ type PlateRecognitionSettings struct {
 type RecognitionSettings struct {
 	Faces  FaceRecognitionSettings  `json:"faces"`
 	Plates PlateRecognitionSettings `json:"plates"`
+	Voices VoiceRecognitionSettings `json:"voices"`
 }
 
 // UpdateRecognitionSettingsRequest — частичное обновление настроек распознавания.
 type UpdateRecognitionSettingsRequest struct {
 	Faces  *FaceRecognitionSettings  `json:"faces,omitempty"`
 	Plates *PlateRecognitionSettings `json:"plates,omitempty"`
+	Voices *VoiceRecognitionSettings `json:"voices,omitempty"`
+}
+
+// VoiceRecognitionSettings — узнавание говорящего по отпечатку голоса
+// (server_settings.voice_recognition).
+type VoiceRecognitionSettings struct {
+	Enabled bool `json:"enabled"`
+	// Threshold — минимальный косинус вектора фразы с эталоном голоса.
+	//
+	// Замер 31.12.2026 (CAM++, синтез, 3 голоса × 3 фразы по 2–3 с):
+	// один голос, разные фразы — 0.64–0.83, разные голоса — 0.11–0.56.
+	// По нему и выбран 0.6: все «свои» пары проходят, все «чужие» — нет.
+	// На коротких фразах (около секунды) вектор слабее и свой голос может
+	// не дотянуть — поэтому голос это подсказка и условие сценария, а не
+	// единственная проверка для двери.
+	Threshold float64 `json:"threshold"`
+}
+
+// VoicePrint — эталон голоса человека: вектор говорящего, по которому
+// сервер отвечает на вопрос «кто сказал».
+//
+// Живёт по той же логике, что и лицо в справочнике: имя, необязательный
+// пользователь сервера (по нему работают условия сценария) и вектор.
+// Сам вектор в список не отдаётся — он нужен только сравнению.
+type VoicePrint struct {
+	ID       uuid.UUID  `json:"id"`
+	Name     string     `json:"name"`
+	UserID   *uuid.UUID `json:"user_id,omitempty"`
+	UserName string     `json:"user_name,omitempty"`
+	Model    string     `json:"model"`
+	Enabled  bool       `json:"enabled"`
+	// Embedding — сам вектор говорящего. В JSON не отдаётся: он нужен
+	// только сравнению и записи эталона.
+	Embedding []float32 `json:"-"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// CreateVoicePrintRequest — записать эталон голоса по событию речи:
+// «это сказал himik». Вектор берётся у самого события.
+type CreateVoicePrintRequest struct {
+	EventID uuid.UUID  `json:"event_id"`
+	Name    string     `json:"name"`
+	UserID  *uuid.UUID `json:"user_id,omitempty"`
+}
+
+// UpdateVoicePrintRequest — переименовать эталон голоса и привязать его
+// к учётной записи (или отвязать: user_id = null). Вектор не меняется:
+// голос — это звук, а не подпись.
+type UpdateVoicePrintRequest struct {
+	Name   string     `json:"name"`
+	UserID *uuid.UUID `json:"user_id"`
 }
 
 // TriggerType — причина, по которой была создана запись архива.
@@ -1357,6 +1434,14 @@ const ObjectClassExternal = "external"
 // контроллера, а не из видеоаналитики, и условия у него другие — тип
 // события доступа и известность карты, а не класс объекта.
 const ObjectClassACS = "acs"
+
+// ObjectClassSpeech — класс события для распознанной речи.
+//
+// По нему правило понимает, что повод — сказанная фраза, а не объект в
+// кадре: у такого события нет ни рамки, ни совпадения со справочником,
+// зато есть текст (SpeechText), по которому сравниваются стоп-слова.
+// Значение зарезервировано: детектор такое имя класса не выдаёт.
+const ObjectClassSpeech = "speech"
 
 // EventTrigger — одно срабатывание события.
 //
@@ -1545,6 +1630,11 @@ const (
 	DeviceTypeCamera = "camera"
 	// DeviceTypeIntercom — домофон, трубка или вызывная панель.
 	DeviceTypeIntercom = "intercom"
+	// DeviceTypeRecorder — сетевой видеорегистратор (DVR/NVR/HVR).
+	//
+	// Заводить его надо не карточкой камеры, а регистратором: у него свои
+	// каналы и свой архив, и в сканере это отдельная находка.
+	DeviceTypeRecorder = "recorder"
 )
 
 // DiscoveredCamera — камера, найденная при сканировании
@@ -1594,7 +1684,13 @@ type DiscoveredCamera struct {
 	// monitor, softphone). Нужен, чтобы интерфейс сразу предложил завести
 	// учётную запись правильного вида: вид определяет драйвер Asterisk,
 	// а от драйвера зависит, будет ли устройство звонить вообще.
-	SipKind  string `json:"sip_kind,omitempty"`
+	SipKind string `json:"sip_kind,omitempty"`
+	// Serial — серийный номер устройства, если оно себя назвало (у
+	// регистраторов XM он приходит в ответе службы обнаружения).
+	Serial string `json:"serial,omitempty"`
+	// Channels — сколько видеоканалов у устройства. Заполняется у
+	// регистраторов: по нему видно, сколько камер на нём всего.
+	Channels int    `json:"channels,omitempty"`
 	Snapshot string `json:"snapshot,omitempty"`
 	Username string `json:"username,omitempty"` // учётные данные, которые подошли
 	Password string `json:"password,omitempty"`

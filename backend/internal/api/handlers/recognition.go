@@ -28,6 +28,9 @@ type RecognitionHandler struct {
 	// faceEmbedder считает вектор лица по снимку — нужен, когда оператор
 	// называет лицо, а вектора у события ещё нет (см. recognition_unknown.go).
 	faceEmbedder FaceEmbedder
+	// speaker считает вектор говорящего по звуку — чтобы записать эталон
+	// голоса из загруженного файла (см. voices.go).
+	speaker VoiceEmbedder
 }
 
 func NewRecognitionHandler(repo *postgres.RecognitionRepo) *RecognitionHandler {
@@ -88,6 +91,15 @@ func (h *RecognitionHandler) CreateFace(w http.ResponseWriter, r *http.Request) 
 		TelegramChatIDs: req.TelegramChatIDs,
 		TTSVoice:        req.TTSVoice,
 	}
+	// Привязка к пользователю необязательна: лицо может быть в справочнике
+	// без учётной записи. Неизвестный идентификатор отсеиваем до записи,
+	// чтобы оператор увидел «пользователь не найден», а не ошибку внешнего
+	// ключа PostgreSQL.
+	if userID, ok := h.bindUserID(w, r, req.UserID); !ok {
+		return
+	} else if userID != nil {
+		face.UserID = userID
+	}
 
 	// Вектор считаем по загруженному снимку: без него лицо попадает
 	// в справочник, но в распознавании не участвует — оператор видит
@@ -113,6 +125,12 @@ func (h *RecognitionHandler) CreateFace(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// Перечитываем запись: в ответе должно быть имя привязанного
+	// пользователя, а оно берётся JOIN-ом при чтении.
+	if saved, err := h.repo.GetFace(r.Context(), face.ID); err == nil {
+		writeJSON(w, http.StatusCreated, saved)
+		return
+	}
 	writeJSON(w, http.StatusCreated, face)
 }
 
@@ -133,6 +151,14 @@ func (h *RecognitionHandler) UpdateFace(w http.ResponseWriter, r *http.Request) 
 	if req.Name != nil && strings.TrimSpace(*req.Name) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "имя не может быть пустым"})
 		return
+	}
+	// Пустая строка в user_id — «отвязать лицо от пользователя»: в запросе
+	// это отличается от отсутствия поля, поэтому проверяем только непустое
+	// значение.
+	if req.UserID != nil {
+		if _, ok := h.bindUserID(w, r, *req.UserID); !ok {
+			return
+		}
 	}
 
 	// Новый снимок — новая биометрия: старый вектор описывает другое фото,
@@ -302,7 +328,7 @@ func (h *RecognitionHandler) CreatePlate(w http.ResponseWriter, r *http.Request)
 	// без учётной записи. Неизвестный идентификатор отсеиваем до записи,
 	// чтобы оператор увидел «пользователь не найден», а не ошибку внешнего
 	// ключа PostgreSQL.
-	if userID, ok := h.plateUserID(w, r, req.UserID); !ok {
+	if userID, ok := h.bindUserID(w, r, req.UserID); !ok {
 		return
 	} else if userID != nil {
 		plate.UserID = userID
@@ -328,11 +354,11 @@ func (h *RecognitionHandler) CreatePlate(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, saved)
 }
 
-// plateUserID проверяет пользователя для привязки номера.
+// bindUserID проверяет пользователя для привязки номера или лица.
 //
 // Возвращает nil для пустой строки («не привязан») и false, если ответ уже
 // записан в ResponseWriter — тогда вызывающему остаётся только выйти.
-func (h *RecognitionHandler) plateUserID(w http.ResponseWriter, r *http.Request,
+func (h *RecognitionHandler) bindUserID(w http.ResponseWriter, r *http.Request,
 	raw string) (*uuid.UUID, bool) {
 	value := strings.TrimSpace(raw)
 	if value == "" {
@@ -377,7 +403,7 @@ func (h *RecognitionHandler) UpdatePlate(w http.ResponseWriter, r *http.Request)
 	// это отличается от отсутствия поля, и проверять нужно только непустое
 	// значение.
 	if req.UserID != nil {
-		if _, ok := h.plateUserID(w, r, *req.UserID); !ok {
+		if _, ok := h.bindUserID(w, r, *req.UserID); !ok {
 			return
 		}
 	}

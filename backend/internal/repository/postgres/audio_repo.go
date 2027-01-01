@@ -29,14 +29,14 @@ func (r *AudioRepo) GetSettings(ctx context.Context, cameraID uuid.UUID) (*domai
 		INSERT INTO audio_settings (camera_id) VALUES ($1)
 		ON CONFLICT (camera_id) DO UPDATE SET camera_id = EXCLUDED.camera_id
 		RETURNING camera_id, has_microphone, enabled, volume, source_codec,
-		          transcode, detect_audio, audio_events, audio_threshold,
+		          transcode, detect_audio, audio_events, audio_threshold, detect_speech,
 		          speaker_enabled, speaker_codec, voice_gateway_enabled,
 		          voice_gateway_settings, updated_at`
 
 	var s domain.AudioSettings
 	err := r.db.QueryRow(ctx, q, cameraID).Scan(
 		&s.CameraID, &s.HasMicrophone, &s.Enabled, &s.Volume, &s.SourceCodec,
-		&s.Transcode, &s.DetectAudio, &s.AudioEvents, &s.AudioThreshold,
+		&s.Transcode, &s.DetectAudio, &s.AudioEvents, &s.AudioThreshold, &s.DetectSpeech,
 		&s.SpeakerEnabled, &s.SpeakerCodec, &s.VoiceGatewayEnabled,
 		&s.VoiceGatewaySettings, &s.UpdatedAt,
 	)
@@ -66,7 +66,7 @@ func (r *AudioRepo) GetSettings(ctx context.Context, cameraID uuid.UUID) (*domai
 func (r *AudioRepo) GetSettingsIfExists(ctx context.Context, cameraID uuid.UUID) (*domain.AudioSettings, error) {
 	const q = `
 		SELECT camera_id, has_microphone, enabled, volume, source_codec,
-		       transcode, detect_audio, audio_events, audio_threshold,
+		       transcode, detect_audio, audio_events, audio_threshold, detect_speech,
 		       speaker_enabled, speaker_codec, voice_gateway_enabled,
 		       voice_gateway_settings, updated_at
 		FROM audio_settings WHERE camera_id = $1`
@@ -74,7 +74,7 @@ func (r *AudioRepo) GetSettingsIfExists(ctx context.Context, cameraID uuid.UUID)
 	var s domain.AudioSettings
 	err := r.db.QueryRow(ctx, q, cameraID).Scan(
 		&s.CameraID, &s.HasMicrophone, &s.Enabled, &s.Volume, &s.SourceCodec,
-		&s.Transcode, &s.DetectAudio, &s.AudioEvents, &s.AudioThreshold,
+		&s.Transcode, &s.DetectAudio, &s.AudioEvents, &s.AudioThreshold, &s.DetectSpeech,
 		&s.SpeakerEnabled, &s.SpeakerCodec, &s.VoiceGatewayEnabled,
 		&s.VoiceGatewaySettings, &s.UpdatedAt,
 	)
@@ -98,7 +98,7 @@ func (r *AudioRepo) GetSettingsIfExists(ctx context.Context, cameraID uuid.UUID)
 func (r *AudioRepo) ListWithMicrophone(ctx context.Context) ([]domain.AudioSettings, error) {
 	const q = `
 		SELECT camera_id, has_microphone, enabled, volume, source_codec,
-		       transcode, detect_audio, audio_events, audio_threshold,
+		       transcode, detect_audio, audio_events, audio_threshold, detect_speech,
 		       speaker_enabled, speaker_codec, voice_gateway_enabled,
 		       voice_gateway_settings, updated_at
 		FROM audio_settings
@@ -115,7 +115,7 @@ func (r *AudioRepo) ListWithMicrophone(ctx context.Context) ([]domain.AudioSetti
 		var s domain.AudioSettings
 		if err := rows.Scan(
 			&s.CameraID, &s.HasMicrophone, &s.Enabled, &s.Volume, &s.SourceCodec,
-			&s.Transcode, &s.DetectAudio, &s.AudioEvents, &s.AudioThreshold,
+			&s.Transcode, &s.DetectAudio, &s.AudioEvents, &s.AudioThreshold, &s.DetectSpeech,
 			&s.SpeakerEnabled, &s.SpeakerCodec, &s.VoiceGatewayEnabled,
 			&s.VoiceGatewaySettings, &s.UpdatedAt,
 		); err != nil {
@@ -171,12 +171,13 @@ func (r *AudioRepo) UpdateSettings(ctx context.Context, cameraID uuid.UUID, req 
 			audio_threshold = COALESCE($9, audio_threshold),
 			speaker_enabled = COALESCE($10, speaker_enabled),
 			speaker_codec   = COALESCE($11, speaker_codec),
-			voice_gateway_enabled  = COALESCE($12, voice_gateway_enabled),
-			voice_gateway_settings = COALESCE($13, voice_gateway_settings),
+			detect_speech   = COALESCE($12, detect_speech),
+			voice_gateway_enabled  = COALESCE($13, voice_gateway_enabled),
+			voice_gateway_settings = COALESCE($14, voice_gateway_settings),
 			updated_at      = now()
 		WHERE camera_id = $1
 		RETURNING camera_id, has_microphone, enabled, volume, source_codec,
-		          transcode, detect_audio, audio_events, audio_threshold,
+		          transcode, detect_audio, audio_events, audio_threshold, detect_speech,
 		          speaker_enabled, speaker_codec, voice_gateway_enabled,
 		          voice_gateway_settings, updated_at`
 
@@ -184,11 +185,11 @@ func (r *AudioRepo) UpdateSettings(ctx context.Context, cameraID uuid.UUID, req 
 	err = tx.QueryRow(ctx, q,
 		cameraID, req.HasMicrophone, req.Enabled, req.Volume, req.SourceCodec,
 		req.Transcode, req.DetectAudio, req.AudioEvents, req.AudioThreshold,
-		req.SpeakerEnabled, req.SpeakerCodec,
+		req.SpeakerEnabled, req.SpeakerCodec, req.DetectSpeech,
 		req.VoiceGatewayEnabled, req.VoiceGatewaySettings,
 	).Scan(
 		&s.CameraID, &s.HasMicrophone, &s.Enabled, &s.Volume, &s.SourceCodec,
-		&s.Transcode, &s.DetectAudio, &s.AudioEvents, &s.AudioThreshold,
+		&s.Transcode, &s.DetectAudio, &s.AudioEvents, &s.AudioThreshold, &s.DetectSpeech,
 		&s.SpeakerEnabled, &s.SpeakerCodec, &s.VoiceGatewayEnabled,
 		&s.VoiceGatewaySettings, &s.UpdatedAt,
 	)

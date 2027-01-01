@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -152,6 +153,16 @@ type Notifier interface {
 	NotifyEvent(ctx context.Context, ev NotificationEvent)
 }
 
+// voiceMatcher умеет узнавать говорящего по отпечатку голоса.
+//
+// Отдельный интерфейс, а не метод RecognitionMatcher: не каждая реализация
+// распознавания умеет голос (в тестах — заглушки), и требовать его от них
+// незачем. Проверка через утверждение типа: умеет — сравниваем, нет — у
+// события просто нет имени говорящего.
+type voiceMatcher interface {
+	MatchVoice(ctx context.Context, embedding []float32) domain.MatchResult
+}
+
 // SavedSearchMatch — сохранённый поиск, которому соответствует событие.
 type SavedSearchMatch struct {
 	ID   uuid.UUID
@@ -203,12 +214,22 @@ type WatchEvent struct {
 	// привязан номер в справочнике. nil — не привязан.
 	MatchedUserID   *uuid.UUID
 	MatchedUserName string
+	// MatchSimilarity — похожесть совпадения со справочником (лицо); 0 —
+	// совпадения нет либо источник похожесть не считает.
+	MatchSimilarity float64
+	// Confidence — уверенность детекции события (та же оценка, что лежит в
+	// колонке confidence). Нужна сценарию: «не открывать дверь по лицу,
+	// которого детектор толком не разглядел».
+	Confidence float64
 	// Crossing — направление пересечения линии камеры: forward или
 	// backward. Пусто — событие не про пересечение линии.
 	Crossing string
 	// PlateText — сырой номер от OCR: в триггере он бывает подписан
 	// («неизвестный: А123ВС»), а сравнивать нужно сам знак.
-	PlateText      string
+	PlateText string
+	// SpeechText — текст распознанной фразы. Есть только у события речи;
+	// по нему сценарии сравнивают стоп-слова и фразы.
+	SpeechText     string
 	Triggers       []WatchTrigger
 	Embedding      []float32
 	EmbeddingModel string
@@ -235,6 +256,15 @@ type WatchObserver interface {
 // SnapshotSaver сохраняет снимок события и возвращает путь к нему.
 // Реализуется StorageService; вынесен в интерфейс, чтобы не тянуть
 // сервисный слой в пакет nats.
+// AudioClipSaver сохраняет звук события (WAV) и возвращает путь для БД.
+//
+// Отдельный узкий интерфейс, а не метод в SnapshotSaver: подписчику важно
+// только умение сохранить файл, а заглушкам в тестах — не обрастать
+// лишними методами (проверка идёт утверждением типа).
+type AudioClipSaver interface {
+	SaveAudioClip(ctx context.Context, cameraID uuid.UUID, t time.Time, objectClass string, data []byte) (string, error)
+}
+
 type SnapshotSaver interface {
 	SaveSnapshot(ctx context.Context, cameraID uuid.UUID, t time.Time, objectClass string, data []byte) (string, error)
 }
@@ -466,6 +496,25 @@ func (s *DetectionSubscriber) Start(ctx context.Context) error {
 
 	log.Info().Msg("audio subscriber started (cameras.*.audio)")
 
+	// Речь с камер: текст фразы, распознанный Whisper в детекторе.
+	// Отдельная тема, а не класс звука: у речи свои поля (текст, язык)
+	// и свой источник, а отбор по словам будет смотреть на текст.
+	if _, err := s.nc.Subscribe("cameras.*.speech", func(msg *nats.Msg) {
+		var ev SpeechEventMessage
+		if err := json.Unmarshal(msg.Data, &ev); err != nil {
+			log.Warn().Err(err).Str("subject", msg.Subject).Msg("failed to parse speech event")
+			return
+		}
+
+		if err := s.saveSpeechEvent(ctx, &ev); err != nil {
+			log.Error().Err(err).Str("camera_id", ev.CameraID).Msg("failed to save speech event")
+		}
+	}); err != nil {
+		return err
+	}
+
+	log.Info().Msg("speech subscriber started (cameras.*.speech)")
+
 	// Живые рамки кадра: их рисует наложение в просмотре. Отдельная тема,
 	// потому что частота другая — кадры детекции идут несколько раз в
 	// секунду, а события пишутся эпизодами.
@@ -611,6 +660,180 @@ type AudioEventMessage struct {
 	LoudnessDB  float32        `json:"loudness_db"`
 	DurationSec float32        `json:"duration_sec"`
 	Metadata    map[string]any `json:"metadata,omitempty"`
+	// AudioWAV — сам звук фрагмента в base64 (WAV 16 кГц моно): чтобы
+	// событие можно было прослушать в журнале. Пусто — клип не пришёл.
+	AudioWAV string `json:"audio_wav,omitempty"`
+}
+
+// SpeechEventMessage — распознанная фраза с микрофона камеры.
+//
+// Text — то, что разобрал Whisper. Confidence — уверенность фразы (1 минус
+// вероятность «это не речь»), а не «процент правильности текста»: у Whisper
+// нет такой оценки, и притворяться числом было бы обманом интерфейса.
+type SpeechEventMessage struct {
+	CameraID    string         `json:"camera_id"`
+	Timestamp   float64        `json:"timestamp"`
+	Text        string         `json:"text"`
+	Language    string         `json:"language,omitempty"`
+	Confidence  float32        `json:"confidence"`
+	LoudnessDB  float32        `json:"loudness_db"`
+	DurationSec float32        `json:"duration_sec"`
+	Metadata    map[string]any `json:"metadata,omitempty"`
+	// SpeakerEmbedding — вектор говорящего (CAM++, 192 числа): по нему
+	// справочник голосов отвечает на «кто сказал». Пусто — фраза короче
+	// секунды или модель ещё не готова.
+	SpeakerEmbedding []float32 `json:"speaker_embedding,omitempty"`
+	SpeakerModel     string    `json:"speaker_model,omitempty"`
+	// AudioWAV — звук самой фразы (WAV 16 кГц моно, base64): прослушивание
+	// в журнале и разбор «правильно ли расслышал Whisper».
+	AudioWAV string `json:"audio_wav,omitempty"`
+}
+
+// saveAudioClip сохраняет звук события (WAV из base64) и возвращает путь
+// для БД. Пусто — клипа нет, хранилище не умеет или не приняло файл:
+// событие важнее прослушивания, и без клипа оно сохраняется.
+func (s *DetectionSubscriber) saveAudioClip(ctx context.Context, cameraID uuid.UUID, at time.Time, class, b64 string) string {
+	if b64 == "" {
+		return ""
+	}
+	saver, ok := s.storage.(AudioClipSaver)
+	if !ok {
+		return ""
+	}
+	data, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil || len(data) == 0 {
+		log.Warn().Err(err).Str("camera_id", cameraID.String()[:8]).
+			Msg("клип события не декодировался")
+		return ""
+	}
+	path, err := saver.SaveAudioClip(ctx, cameraID, at, class, data)
+	if err != nil {
+		log.Warn().Err(err).Str("camera_id", cameraID.String()[:8]).
+			Msg("клип события не сохранён")
+		return ""
+	}
+	return path
+}
+
+// saveSpeechEvent сохраняет распознанную фразу в журнал звуковых событий
+// (event_class = 'speech', текст — в transcript).
+//
+// Уведомления на каждую фразу не шлём: в отличие от крика или выстрела,
+// речь — не тревога, и «алло» в домофоне ночью не повод для сообщения.
+// Реакция на слова появляется отдельно — условием сценария по тексту.
+func (s *DetectionSubscriber) saveSpeechEvent(ctx context.Context, ev *SpeechEventMessage) error {
+	cameraID, err := uuid.Parse(ev.CameraID)
+	if err != nil {
+		return fmt.Errorf("invalid camera id: %w", err)
+	}
+	text := strings.TrimSpace(ev.Text)
+	if text == "" {
+		return nil
+	}
+
+	var exists bool
+	if err := s.db.QueryRow(ctx,
+		"SELECT EXISTS(SELECT 1 FROM cameras WHERE id = $1)", cameraID,
+	).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		log.Debug().Str("camera_id", ev.CameraID).Msg("speech event for unknown camera, skipped")
+		return nil
+	}
+
+	eventTime := time.Unix(int64(ev.Timestamp), int64((ev.Timestamp-float64(int64(ev.Timestamp)))*1e9))
+	meta := ev.Metadata
+	if meta == nil {
+		meta = map[string]any{}
+	}
+	if ev.Language != "" {
+		meta["language"] = ev.Language
+	}
+	if ev.SpeakerModel != "" && len(ev.SpeakerEmbedding) > 0 {
+		meta["speaker_model"] = ev.SpeakerModel
+	}
+
+	// Кто сказал: вектор фразы сравниваем со справочником голосов.
+	// Нет вектора или совпадения нет — событие всё равно сохраняется,
+	// просто без имени говорящего.
+	match := domain.MatchResult{Type: domain.MatchUnknown}
+	if len(ev.SpeakerEmbedding) > 0 {
+		if vm, ok := s.recognize.(voiceMatcher); ok {
+			match = vm.MatchVoice(ctx, ev.SpeakerEmbedding)
+		} else {
+			log.Warn().Msg("узнавание по голосу: распознавание не умеет сравнивать голоса")
+		}
+	}
+	if match.Type != domain.MatchUnknown {
+		sp := map[string]any{
+			"id":         match.ID.String(),
+			"name":       match.Name,
+			"similarity": math.Round(match.Similarity*1000) / 1000,
+		}
+		if match.UserID != nil {
+			sp["user_id"] = match.UserID.String()
+		}
+		if match.UserName != "" {
+			sp["user_name"] = match.UserName
+		}
+		meta["speaker"] = sp
+	}
+	metadata, _ := json.Marshal(meta)
+
+	var emb []float32
+	if len(ev.SpeakerEmbedding) > 0 {
+		emb = ev.SpeakerEmbedding
+	}
+
+	clipPath := s.saveAudioClip(ctx, cameraID, eventTime, "speech", ev.AudioWAV)
+
+	var audioEventID uuid.UUID
+	if err := s.db.QueryRow(ctx, `
+		INSERT INTO audio_events
+			(camera_id, timestamp, event_class, confidence, loudness_db, duration_sec,
+			 transcript, metadata, speaker_embedding, clip_path)
+		VALUES ($1, $2, 'speech', $3, $4, $5, $6, $7, $8, NULLIF($9, ''))
+		RETURNING id
+	`, cameraID, eventTime, ev.Confidence, ev.LoudnessDB, ev.DurationSec, text, metadata, emb,
+		clipPath).Scan(&audioEventID); err != nil {
+		return err
+	}
+
+	log.Info().Str("camera_id", ev.CameraID[:8]).
+		Float32("confidence", ev.Confidence).
+		Float32("duration", ev.DurationSec).
+		Str("text", text).
+		Str("speaker", match.Name).
+		Msg("speech event saved")
+
+	// Сценарии по речи: «услышали „караул“ — тревога», «сказали „открой
+	// калитку“ — открыть дверь». Событие идёт тем же путём, что и детекция,
+	// только с классом speech и текстом фразы: правила сравнивают слова.
+	// Совпадение с голосом едет теми же полями, что лицо и номер: по ним
+	// работают условия «Пользователи» и порог похожести.
+	// Уведомлений на каждую фразу по-прежнему нет — их шлёт только
+	// сработавший сценарий.
+	if s.security != nil {
+		s.security.Observe(context.Background(), WatchEvent{
+			EventID:         audioEventID,
+			CameraID:        cameraID,
+			CameraName:      s.cameraName(ctx, cameraID),
+			ObjectClass:     domain.ObjectClassSpeech,
+			Confidence:      float64(ev.Confidence),
+			TriggerType:     "speech",
+			TriggerDetail:   text,
+			SpeechText:      text,
+			MatchedID:       match.ID,
+			MatchedName:     match.Name,
+			MatchedUserID:   match.UserID,
+			MatchedUserName: match.UserName,
+			MatchSimilarity: match.Similarity,
+			MatchType:       string(match.Type),
+			Time:            eventTime,
+		})
+	}
+	return nil
 }
 
 // voiceEmbedding достаёт вектор говорящего из метаданных события.
@@ -688,11 +911,12 @@ func (s *DetectionSubscriber) saveAudioEvent(ctx context.Context, ev *AudioEvent
 
 	metadata, _ := json.Marshal(ev.Metadata)
 
+	clipPath := s.saveAudioClip(ctx, cameraID, eventTime, ev.EventClass, ev.AudioWAV)
 	_, err = s.db.Exec(ctx, `
 		INSERT INTO audio_events
-			(camera_id, timestamp, event_class, confidence, loudness_db, duration_sec, metadata)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
-	`, cameraID, eventTime, ev.EventClass, ev.Confidence, ev.LoudnessDB, ev.DurationSec, metadata)
+			(camera_id, timestamp, event_class, confidence, loudness_db, duration_sec, metadata, clip_path)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, NULLIF($8, ''))
+	`, cameraID, eventTime, ev.EventClass, ev.Confidence, ev.LoudnessDB, ev.DurationSec, metadata, clipPath)
 	if err != nil {
 		return err
 	}
@@ -817,12 +1041,21 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 		meta = s.enrichVehicleAttributes(ctx, cameraID, ev, captionJPEG)
 		meta = s.filterVehicleAttributes(ctx, meta)
 	}
-	metaJSON, _ := json.Marshal(meta)
 
 	// Сопоставление со справочниками: лицо — по эмбеддингу, номер — по тексту.
 	// Результат кладём в отдельные колонки, чтобы по ним можно было фильтровать
 	// в интерфейсе (поиск по JSONB заметно медленнее).
 	match := s.matchEvent(ctx, ev)
+	// Похожесть совпадения кладём в метаданные события: её показывают история
+	// сработок сценариев и журнал событий («himik, похожесть 0.40»), а по
+	// одной только галочке «known» оператор не может судить, верить ли ему.
+	if match.Similarity > 0 {
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		meta["similarity"] = math.Round(match.Similarity*1000) / 1000
+	}
+	metaJSON, _ := json.Marshal(meta)
 
 	// Определяем, что именно вызвало событие: это попадёт в запись архива,
 	// чтобы потом было понятно, почему она появилась.
@@ -963,7 +1196,9 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 			MatchedID:       match.ID,
 			MatchedUserID:   match.UserID,
 			MatchedUserName: match.UserName,
+			MatchSimilarity: match.Similarity,
 			MatchType:       string(match.Type),
+			Confidence:      ev.Confidence,
 			Crossing:        crossing,
 			PlateText:       plateText,
 			Triggers:        watchTriggers,

@@ -652,7 +652,7 @@ export interface DiscoveredCamera {
    * Домофон заводится не камерой, а абонентом SIP — иначе у него не будет
    * ни изображения, ни звонка.
    */
-  device_type?: 'camera' | 'intercom'
+  device_type?: 'camera' | 'intercom' | 'recorder'
   /**
    * Вид абонента SIP для домофона: panel, camera, monitor, softphone.
    * Вид определяет драйвер Asterisk, а от драйвера зависит, будет ли
@@ -670,6 +670,16 @@ export interface DiscoveredCamera {
   already_added?: boolean
   /** Идентификатор заведённой камеры — если already_added = true. */
   added_id?: string
+  /**
+   * Серийный номер устройства, если оно себя назвало: у регистраторов XM
+   * он приходит в ответе службы обнаружения DVRIP.
+   */
+  serial?: string
+  /** Сколько видеоканалов у устройства (заполняется у регистраторов). */
+  channels?: number
+  /** Учётные данные, которые подошли при опросе устройства. */
+  username?: string
+  password?: string
 }
 
 export interface ScanResult {
@@ -1519,6 +1529,9 @@ export interface AudioSettings {
   source_codec: 'auto' | 'g711' | 'opus' | 'aac'
   transcode: boolean
   detect_audio: boolean
+  // Распознавание речи (Whisper): текст фраз с микрофона камеры.
+  // Отдельный флаг от детекции звука — Whisper дороже классификатора.
+  detect_speech: boolean
   audio_events: string[]
   audio_threshold: number
   speaker_enabled: boolean
@@ -1554,6 +1567,33 @@ export interface AudioEvent {
   duration_sec?: number
   transcript?: string
   clip_path?: string
+  // У речевых событий: язык, модель распознавания, модель голоса и
+  // найденный говорящий (speaker: {id, name, similarity, user_id?}).
+  metadata?: {
+    language?: string
+    model?: string
+    speaker_model?: string
+    speaker?: {
+      id: string
+      name: string
+      similarity: number
+      user_id?: string
+      user_name?: string
+    }
+    [key: string]: any
+  }
+}
+
+/** Эталон голоса: «кто сказал» для распознанной речи. */
+export interface VoicePrint {
+  id: string
+  name: string
+  user_id?: string
+  user_name?: string
+  model: string
+  enabled: boolean
+  created_at: string
+  updated_at?: string
 }
 
 export interface PaginatedResponse<T> {
@@ -2339,6 +2379,35 @@ export const imageProfileAPI = {
     ),
 }
 
+/** Голосовые отпечатки: справочник голосов и запись эталона по событию. */
+export const voicesAPI = {
+  list: (withDisabled = false) =>
+    api.get<{ voices: VoicePrint[]; total: number }>('/voices', {
+      params: withDisabled ? { all: 'true' } : {},
+    }),
+  // Эталон пишется по уже случившемуся событию речи: вектор посчитан
+  // детектором и лежит у события.
+  create: (data: { event_id: string; name: string; user_id?: string }) =>
+    api.post<VoicePrint>('/voices', data),
+  // Эталон из загруженного файла (голосовое из мессенджера, запись с
+  // телефона): вектор считает детектор по звуку.
+  fromAudio: (data: { file: File; name: string; user_id?: string }) => {
+    const form = new FormData()
+    form.append('file', data.file)
+    form.append('name', data.name)
+    if (data.user_id) form.append('user_id', data.user_id)
+    return api.post<VoicePrint>('/voices/from-audio', form)
+  },
+  remove: (id: string) => api.delete(`/voices/${id}`),
+  // Переименовать эталон и привязать его к пользователю (user_id: null —
+  // отвязать): по привязке работают условия сценария «кто сказал».
+  update: (id: string, data: { name: string; user_id?: string | null }) =>
+    api.put<VoicePrint>(`/voices/${id}`, {
+      name: data.name,
+      user_id: data.user_id || null,
+    }),
+}
+
 export const audioAPI = {
   // Настройки звука конкретной камеры
   getSettings: (cameraId: string) =>
@@ -2351,6 +2420,12 @@ export const audioAPI = {
   // События аудиодетекции (пока заполняются детектором на стороне камеры)
   events: (params?: { camera_id?: string; event_class?: string; page?: number; page_size?: number }) =>
     api.get<PaginatedResponse<AudioEvent> & { events: AudioEvent[] }>('/audio/events', { params }),
+  // Звук события (WAV). Тег <audio> не передаёт заголовок Authorization,
+  // поэтому токен идёт в query — как у снимка события.
+  clipUrl: (eventId: string) => {
+    const token = authToken()
+    return `/api/v1/audio/events/${eventId}/clip${token ? `?jwt=${encodeURIComponent(token)}` : ''}`
+  },
   classes: () => api.get<{ classes: string[] }>('/audio/classes'),
   stats: () => api.get<{ total_24h: number; by_class: Record<string, number> }>('/audio/stats'),
 
@@ -2656,10 +2731,15 @@ export interface SemanticSearchData {
    * сервер повторил поиск без цвета и вернул похожие кадры.
    */
   color_relaxed?: boolean
+  /**
+   * Марка или модель были в запросе, но в архиве её никто не распознал:
+   * поиск повторён по остальным признакам (класс, цвет).
+   */
+  vehicle_relaxed?: boolean
   /** Кто разобрал фразу: языковая модель или словарь классов и цветов. */
   parsed_by?: 'llm' | 'dictionary'
   /** Какие условия применил сервер: по ним рисуются чипы. */
-  parsed?: { classes: string[]; colors: string[] }
+  parsed?: { classes: string[]; colors: string[]; vehicle?: string[] }
   /**
    * Почему поиск нашёл то, что нашёл (или ничего).
    *
@@ -3809,6 +3889,11 @@ export interface KnownFace {
   voice_samples?: number
   created_at: string
   updated_at: string
+  // Пользователь сервера, которому принадлежит лицо: по привязке работают
+  // условие сценария «Пользователи» и подстановка {user}. Пусто — не
+  // привязано.
+  user_id?: string | null
+  user_name?: string
 }
 
 /** Кадр, в котором модель узнала конкретное лицо из справочника. */
@@ -3863,6 +3948,8 @@ export interface PlateRecognitionSettings {
 export interface RecognitionSettings {
   faces: FaceRecognitionSettings
   plates: PlateRecognitionSettings
+  // Узнавание говорящего: включение и порог косинуса вектора голоса.
+  voices?: { enabled: boolean; threshold: number }
 }
 
 // Подписи к причинам записи (триггерам) лежат в переводах
@@ -3902,6 +3989,7 @@ export const facesAPI = {
     honorific?: string
     telegram_chat_ids?: string
     tts_voice?: string
+    user_id?: string
   }) => api.post<KnownFace>('/faces', data),
   update: (id: string, data: Partial<{
     name: string
@@ -3912,6 +4000,7 @@ export const facesAPI = {
     honorific: string
     telegram_chat_ids: string
     tts_voice: string
+    user_id: string
   }>) => api.patch<KnownFace>(`/faces/${id}`, data),
   delete: (id: string) => api.delete(`/faces/${id}`),
   // Ссылка на снимок: эндпоинт вне JWT, поэтому токен передаём в query
@@ -3971,7 +4060,10 @@ export interface VoiceEnrollResult {
   max_samples_per_person: number
 }
 
-export const voicesAPI = {
+// Голосовая картотека (integration/identity-фасад): сэмплы человека по id
+// карточки. Имя отделено от апстримного voicesAPI (голосовые отпечатки,
+// «кто сказал») — это два разных справочника с разными эндпоинтами.
+export const voiceCardAPI = {
   samples: (faceId: string) =>
     api.get<{ samples: VoiceSample[]; total: number }>(`/faces/${faceId}/voice/samples`),
   enroll: (faceId: string, files: File[], replace = false) => {
@@ -5028,12 +5120,20 @@ export interface SecurityRule {
   name: string
   mode_codes: string[]
   zone_ids: string[]
-  source: 'detection' | 'acs' | 'external' | string
+  source: 'detection' | 'acs' | 'external' | 'speech' | string
   object_classes: string[]
   match_types: string[]
   // Условие по распознанному номеру: точные номера или шаблоны со «*»
   // (А123ВС77, А123*, *147). Пусто — условие по номеру не задано.
   plate_patterns: string[]
+  // Условие по словам для источника «речь»: стоп-слова и фразы
+  // («караул», «открой калитку»). Сравнение по словам, «*» внутри слова —
+  // любая его часть. Пусто — сценарий по речи сработает на любую фразу.
+  speech_patterns: string[]
+  // Подтверждение лицом для голосовых команд: сколько секунд назад на той
+  // же камере должно быть распознано известное лицо (владельца голоса,
+  // если он известен). Ноль — лицо не проверяется.
+  require_face_sec: number
   // Пауза по номеру (сек): один проезд даёт несколько чтений номера.
   plate_cooldown_sec: number
   // Выполнять правило в любом режиме охраны, включая «снято с охраны».
@@ -5044,9 +5144,18 @@ export interface SecurityRule {
   colors: string[]
   // Направление пересечения линии камеры: forward, backward. Пусто — любое.
   directions: string[]
-  // Пользователи сервера, к которым привязан номер в справочнике; пусто —
-  // любой.
+  // Пользователи сервера, к которым привязан номер или лицо в справочнике;
+  // пусто — любой.
   user_ids: string[]
+  // Конкретные лица из справочника лиц; пусто — любое. Сравниваются
+  // идентификаторы: лицо могут переименовать или объединить дубль.
+  face_ids: string[]
+  // Минимальная похожесть совпадения со справочником (0..1), 0 — не проверять.
+  // Нужна там, где одного факта совпадения мало: «himik лицо» 30.12.2026
+  // открыл калитку по чужому человеку с похожестью 0.40.
+  min_similarity: number
+  // Минимальная уверенность детекции события (0..1), 0 — не проверять.
+  min_confidence: number
   // Дни недели сценария, 0 = воскресенье … 6 = суббота. Пусто — все дни.
   weekdays: number[]
   // Окно суток «HH:MM»; пусто — круглосуточно.
@@ -5063,7 +5172,15 @@ export interface SecurityRule {
       repeat?: number
       delay_sec?: number
     }
-    notify?: { detail?: string }
+    notify?: {
+      detail?: string
+      // Каналы доставки: telegram, max, push. Пусто — все включённые по их
+      // правилам.
+      channels?: string[]
+      // Вложение: text — только текст, snapshot — снимок, clip — видео
+      // события. Пусто — как настроено у канала.
+      attachment?: string
+    }
     ptz?: { camera_id: string; preset: string }
     // Открыть дверь СКУД: свой номер у ворот, пропуск по распознаванию.
     open_door?: { controller_id: string; door_id: string }
@@ -5093,6 +5210,49 @@ export interface SecurityRule {
   last_trigger_detail?: string
 }
 
+// SecurityRuleReject — пропуск сценария: событие подходило правилу по всем
+// условиям, но не прошло порог уверенности/похожести или попало в паузу.
+// detail — готовая строка с числами от сервера.
+export interface SecurityRuleReject {
+  rule_id: string
+  rule_name: string
+  at: string
+  camera_id?: string
+  camera_name?: string
+  event_id?: string
+  object_class?: string
+  matched_id?: string
+  matched_name?: string
+  plate_text?: string
+  similarity: number
+  confidence: number
+  detail: string
+}
+
+// SecurityRuleHit — одна сработка правила: когда, по какому кадру и что
+// сценарий сделал.
+export interface SecurityRuleHit {
+  id: number
+  rule_id: string
+  rule_name: string
+  at: string
+  camera_id?: string
+  camera_name: string
+  event_id?: string
+  object_class?: string
+  matched_id?: string
+  matched_name?: string
+  plate_text?: string
+  similarity: number
+  confidence: number
+  detail: string
+  // Что выполнил сценарий: ключ — действие, значение — подробность
+  // (текст фразы, дверь, каналы). Подписи — в интерфейсе.
+  actions: Record<string, string>
+  snapshot_url?: string
+  created_at: string
+}
+
 export const securityRulesAPI = {
   list: () => api.get<{ rules: SecurityRule[] }>('/security/rules'),
   // Статистику срабатываний при сохранении не отправляем: её ведёт сервер,
@@ -5100,6 +5260,21 @@ export const securityRulesAPI = {
   save: (id: string, rule: Omit<SecurityRule, 'id' | 'created_at' | 'triggered_count' | 'last_triggered_at' | 'last_trigger_detail'>) =>
     api.put<SecurityRule>(`/security/rules/${id}`, rule),
   remove: (id: string) => api.delete(`/security/rules/${id}`),
+  // История сработок: без rule_id — по всем правилам сразу.
+  hits: (ruleId?: string, limit?: number) => api.get<{ hits: SecurityRuleHit[] }>('/security/hits', {
+    params: {
+      ...(ruleId ? { rule_id: ruleId } : {}),
+      ...(limit ? { limit } : {}),
+    },
+  }),
+  // Пропуски: события подходили сценарию, но отсеклись порогом
+  // уверенности/похожести или паузой. Живут в памяти движка.
+  rejects: (ruleId?: string, limit?: number) => api.get<{ rejects: SecurityRuleReject[] }>('/security/rejects', {
+    params: {
+      ...(ruleId ? { rule_id: ruleId } : {}),
+      ...(limit ? { limit } : {}),
+    },
+  }),
 }
 
 /** Сущность Home Assistant для выбора в сценарии. */
@@ -5141,4 +5316,121 @@ export const securitySchedulesAPI = {
   save: (id: string, s: Omit<SecuritySchedule, 'id' | 'created_at'>) =>
     api.put<SecuritySchedule>(`/security/schedules/${id || 'new'}`, s),
   remove: (id: string) => api.delete(`/security/schedules/${id}`),
+}
+
+
+// --- Видеорегистраторы (DVR/NVR/HVR) ---
+
+/** Раздел диска регистратора. */
+export interface RecorderDisk {
+  number: number
+  size_mb: number
+  free_mb: number
+  ready: boolean
+}
+
+/** Канал регистратора и его связь с камерой сервера. */
+export interface RecorderChannel {
+  recorder_id: string
+  number: number
+  name: string
+  online: boolean
+  recording: boolean
+  bitrate: number
+  camera_id?: string
+  camera_name?: string
+}
+
+/**
+ * Видеорегистратор в сети: каналы, диск, производитель.
+ *
+ * Это не камера: у регистратора свои каналы и свой архив, а камеры сервера
+ * по его каналам лишь заводятся отдельно (кнопкой «Подключить»).
+ */
+export interface Recorder {
+  id: string
+  name: string
+  vendor: string
+  host: string
+  port: number
+  username: string
+  has_password: boolean
+  model: string
+  firmware: string
+  serial: string
+  channels_total: number
+  online: boolean
+  last_seen_at?: string
+  last_error: string
+  device_time?: string
+  disks: RecorderDisk[]
+  channels: RecorderChannel[]
+  attached: number
+  created_at: string
+  updated_at: string
+}
+
+/** Запись из архива регистратора (для шкалы времени). */
+export interface RecorderTimelineItem {
+  id: string
+  recorder_id: string
+  channel: number
+  file: string
+  start_time: string
+  end_time: string
+  size_bytes: number
+}
+
+export interface RecorderTimelineData {
+  date: string
+  channel: number
+  items: RecorderTimelineItem[]
+  note: string
+  playback: boolean
+}
+
+export const recordersAPI = {
+  list: () => api.get<Recorder[]>('/recorders'),
+  get: (id: string) => api.get<Recorder>(`/recorders/${id}`),
+  create: (body: {
+    name: string
+    vendor?: string
+    host: string
+    port?: number
+    username?: string
+    password?: string
+  }) => api.post<Recorder>('/recorders', body),
+  update: (id: string, body: {
+    name?: string
+    vendor?: string
+    host?: string
+    port?: number
+    username?: string
+    password?: string
+  }) => api.patch<Recorder>(`/recorders/${id}`, body),
+  remove: (id: string) => api.delete(`/recorders/${id}`),
+  // Опрос устройства по требованию: ждёт ответа регистратора.
+  refresh: (id: string) => api.post<Recorder>(`/recorders/${id}/refresh`),
+  // Завести камеру сервера по каналу регистратора.
+  attach: (id: string, channel: number) =>
+    api.post<Camera>(`/recorders/${id}/channels/${channel}/attach`),
+  detach: (id: string, channel: number) =>
+    api.delete(`/recorders/${id}/channels/${channel}/attach`),
+  /**
+   * Ссылка на поток записи архива регистратора — для тега <video>.
+   *
+   * Токен идёт в query, потому что video не передаёт заголовок
+   * Authorization. Времена — начало и конец записи (ISO).
+   */
+  streamUrl: (id: string, channel: number, start: string, end: string) => {
+    const params = new URLSearchParams({ start, end })
+    const token = authToken()
+    if (token) params.set('token', token)
+    return `/api/v1/recorders/${id}/channels/${channel}/stream?${params.toString()}`
+  },
+  // Записи канала из архива регистратора за сутки.
+  timeline: (id: string, channel: number, date: string) =>
+    api.get<RecorderTimelineData>(`/recorders/${id}/channels/${channel}/timeline`, {
+      params: { date },
+    }),
 }

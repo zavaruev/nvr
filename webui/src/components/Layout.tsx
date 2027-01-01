@@ -6,7 +6,7 @@ import {
   LayoutDashboard, Video, AlertTriangle, HardDrive,
   Shield, LogOut, Camera, Search, Settings, ScanFace, Volume2, Share2,
   LayoutGrid, Bell, Server, ScrollText, Activity, Users, Map, EthernetPort, UserCog,
-  PhoneCall, Cpu, BarChart3, Bot, BellRing, UserRound, ShieldAlert, Footprints, Flame, ShieldCheck, Zap
+  PhoneCall, Cpu, BarChart3, Bot, BellRing, UserRound, ShieldAlert, Footprints, Flame, ShieldCheck, Zap, Cctv,
 } from 'lucide-react'
 
 // Ключи перевода, а не готовые подписи: подпись берётся из словаря
@@ -62,6 +62,9 @@ const navItems = [
   // Коммутаторы рядом с планами: там видно, где стоит устройство, здесь —
   // есть ли у него питание и связь.
   { to: '/switches', icon: EthernetPort, key: 'nav.switches', perm: 'switches.manage' },
+  // Регистраторы стоят рядом с коммутаторами: и то, и другое — чужое
+  // железо в сети, но здесь видны каналы и диск регистратора.
+  { to: '/recorders', icon: Cctv, key: 'nav.recorders', perm: 'recorders.manage' },
   // Доступ — это люди, группы и карты: управление СКУД, а не просмотр.
   { to: '/access', icon: Users, key: 'nav.access', perm: 'acs.manage' },
   // Домофония рядом с доступом: оба раздела про вход в помещение, но

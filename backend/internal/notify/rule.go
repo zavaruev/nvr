@@ -37,6 +37,50 @@ type Event struct {
 	// строкой со ссылкой: оператор должен попасть в нужную минуту архива
 	// одним нажатием, а не искать вручную.
 	ArchiveURL string
+	// Channels — каналы, выбранные сценарием: telegram, max, push. Пусто
+	// означает «по настройкам каналов»: уведомление идёт во все включённые
+	// каналы по их обычным правилам. Явный список — решение сценария, оно
+	// главнее фильтров канала (см. deliver).
+	Channels []string
+	// Attachment — что прикрепить помимо текста: text (только текст),
+	// snapshot (снимок события), clip (видео события). Пусто — как
+	// настроено у канала. В мобильное приложение файл не прикрепляется
+	// (там только текст), для push выбор вложения ни на что не влияет.
+	Attachment string
+}
+
+// wantsChannel сообщает, должен ли событие уйти в этот канал.
+//
+// Пустой список каналов — «как настроено», то есть да любому каналу:
+// решение принимают обычные правила каналов.
+func (ev Event) wantsChannel(name string) bool {
+	if len(ev.Channels) == 0 {
+		return true
+	}
+	for _, c := range ev.Channels {
+		if strings.EqualFold(strings.TrimSpace(c), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// applyAttachment применяет выбор вложения из сценария к правилу канала.
+//
+// Пусто — правило канала не меняется. «Только текст» снимает оба вложения,
+// «снимок» и «видео» включают одно нужное и выключают другое: сценарий
+// «открылись ворота — прислать видео» не должен получить вместо видео
+// снимок из настроек канала.
+func applyAttachment(rule Rule, attachment string) Rule {
+	switch strings.TrimSpace(attachment) {
+	case domain.NotifyAttachText:
+		rule.SendSnapshot, rule.SendClip = false, false
+	case domain.NotifyAttachSnapshot:
+		rule.SendSnapshot, rule.SendClip = true, false
+	case domain.NotifyAttachClip:
+		rule.SendSnapshot, rule.SendClip = false, true
+	}
+	return rule
 }
 
 // Rule описание того, что и когда отправлять.

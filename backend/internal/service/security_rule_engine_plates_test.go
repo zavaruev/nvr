@@ -24,12 +24,12 @@ func TestRuleMatchesPlatePattern(t *testing.T) {
 		PlatePatterns: []string{"А123ВС77"},
 	}
 	hit := ruleEvent{ObjectClass: "plate", PlateText: "A123BC77"}
-	if !e.ruleMatchesEvent(rule, hit) {
+	if !e.ruleMatchesBool(rule, hit) {
 		t.Error("номер, набранный латиницей, должен подходить под кириллический шаблон")
 	}
 
 	miss := ruleEvent{ObjectClass: "plate", PlateText: "A123BC78"}
-	if e.ruleMatchesEvent(rule, miss) {
+	if e.ruleMatchesBool(rule, miss) {
 		t.Error("чужой номер не должен подходить под условие")
 	}
 
@@ -37,7 +37,7 @@ func TestRuleMatchesPlatePattern(t *testing.T) {
 	// срабатывать по правилу «номер → действие», даже если класс выбран
 	// как plate: иначе ворота открывались бы на кого угодно.
 	noPlate := ruleEvent{ObjectClass: "plate"}
-	if e.ruleMatchesEvent(rule, noPlate) {
+	if e.ruleMatchesBool(rule, noPlate) {
 		t.Error("событие без текста номера не должно подходить под условие по номеру")
 	}
 
@@ -47,17 +47,17 @@ func TestRuleMatchesPlatePattern(t *testing.T) {
 		ObjectClasses: []string{"plate"},
 		PlatePatterns: []string{"*147"},
 	}
-	if !e.ruleMatchesEvent(mask, ruleEvent{ObjectClass: "plate", PlateText: "E267YM147"}) {
+	if !e.ruleMatchesBool(mask, ruleEvent{ObjectClass: "plate", PlateText: "E267YM147"}) {
 		t.Error("шаблон «*147» должен находить номера региона 147")
 	}
-	if e.ruleMatchesEvent(mask, ruleEvent{ObjectClass: "plate", PlateText: "E267YM150"}) {
+	if e.ruleMatchesBool(mask, ruleEvent{ObjectClass: "plate", PlateText: "E267YM150"}) {
 		t.Error("номер другого региона не должен подходить под «*147»")
 	}
 
 	// Пустой список условий по номеру — правило про номера ничего не
 	// требует: ведёт себя как раньше.
 	any := domain.SecurityRule{Source: "detection", ObjectClasses: []string{"plate"}}
-	if !e.ruleMatchesEvent(any, ruleEvent{ObjectClass: "plate", PlateText: "X000XX00"}) {
+	if !e.ruleMatchesBool(any, ruleEvent{ObjectClass: "plate", PlateText: "X000XX00"}) {
 		t.Error("без условия по номеру правило должно срабатывать на любой номер")
 	}
 }
@@ -77,7 +77,7 @@ func TestRuleMatchesScenarioConditions(t *testing.T) {
 	}
 	hit := ruleEvent{CameraID: cam, ObjectClass: "plate", PlateText: "A123BC217",
 		Color: "white", Time: time.Now()}
-	if !e.ruleMatchesEvent(rule, hit) {
+	if !e.ruleMatchesBool(rule, hit) {
 		t.Error("белая машина с номером на 217 (по шаблону *217) на своей камере должна подойти")
 	}
 
@@ -85,7 +85,7 @@ func TestRuleMatchesScenarioConditions(t *testing.T) {
 	// номера под него не подходят.
 	middle := hit
 	middle.PlateText = "A217BC77"
-	if e.ruleMatchesEvent(rule, middle) {
+	if e.ruleMatchesBool(rule, middle) {
 		t.Error("номер с 217 в середине не должен подходить под «*217»")
 	}
 
@@ -93,20 +93,20 @@ func TestRuleMatchesScenarioConditions(t *testing.T) {
 	byVehicleColor := hit
 	byVehicleColor.Color = ""
 	byVehicleColor.VehicleColor = "white"
-	if !e.ruleMatchesEvent(rule, byVehicleColor) {
+	if !e.ruleMatchesBool(rule, byVehicleColor) {
 		t.Error("цвет из vehicle_color должен учитываться наравне с color")
 	}
 
 	other := hit
 	other.Color = "black"
 	other.VehicleColor = ""
-	if e.ruleMatchesEvent(rule, other) {
+	if e.ruleMatchesBool(rule, other) {
 		t.Error("чёрная машина не должна подходить под условие «белая»")
 	}
 
 	otherCam := hit
 	otherCam.CameraID = uuid.New()
-	if e.ruleMatchesEvent(rule, otherCam) {
+	if e.ruleMatchesBool(rule, otherCam) {
 		t.Error("событие с чужой камеры не должно подходить")
 	}
 }

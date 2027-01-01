@@ -81,6 +81,13 @@ type RouterConfig struct {
 	// и обслуживает не только камеры, а питание порта — действие над
 	// физическим устройством, а не над записью в базе.
 	SwitchSvc *service.SwitchService
+	// DVRService — видеорегистраторы (DVR/NVR/HVR): карточка, каналы, диск и
+	// подключение каналов камерами.
+	//
+	// nil допустим: тогда раздел просто не работает. Как и у коммутаторов,
+	// это не часть камер — у регистратора свои каналы и свой архив, которых у
+	// камеры нет.
+	DVRService *service.DVRService
 	// CameraAPISvc — доступ к камерам по их собственным протоколам:
 	// сведения об устройстве, состояние, перезагрузка.
 	//
@@ -144,13 +151,16 @@ type RouterConfig struct {
 	// invalidation после записи сэмпла обновит чужой кэш, и новые кадры
 	// начнут влиять на распознавание только через 30 секунд.
 	RecognitionSvc *service.RecognitionService
-	// VoiceEmbedder -- вектор говорящего из детектора. nil допустим:
-	// голосовая картотека тогда честно отвечает «недоступно», а остальное
-	// работает как раньше.
-	VoiceEmbedder handlers.VoiceEmbedder
+	// VoiceCardEmbedder — вектор говорящего из детектора для голосовой
+	// картотеки. nil допустим: картотека тогда честно отвечает «недоступно»,
+	// а остальное работает как раньше. Имя отделено от апстримного
+	// VoiceEmbedder ниже — это два разных клиента к разным темам NATS.
+	VoiceCardEmbedder handlers.VoiceCardEmbedder
 	// VoiceSvc -- кэш голосовой галереи и сравнение. Тот же экземпляр нужен
 	// подписчику аудио-событий, чтобы подписывать речь говорящим.
 	VoiceSvc *service.VoiceService
+	// VoiceEmbedder — «звук → вектор говорящего»: эталон голоса из файла.
+	VoiceEmbedder handlers.VoiceEmbedder
 	// LLM — разбор запроса оператора языковой моделью. nil — словарь.
 	LLM *llm.Client
 	// TelegramSpeaker — синтез речи для голосовых ответов бота. nil —
@@ -322,6 +332,11 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		// идёт с абонентами SIP, а не только с камерами.
 		scannerH = scannerH.WithSipAccounts(cfg.SIPRepo)
 	}
+	if cfg.DB != nil {
+		// И регистраторы: они живут в своей таблице, а не среди камер,
+		// поэтому сверка нужна отдельная.
+		scannerH = scannerH.WithRecorders(postgres.NewRecorderRepo(cfg.DB))
+	}
 	camHealthH := handlers.NewCameraHealthHandler(cfg.HealthSvc)
 	camSettingsH := handlers.NewCameraSettingsHandler(cfg.SettingsSvc)
 	camPreviewH := handlers.NewCameraPreviewHandler(cfg.PreviewSvc, tokenAuth)
@@ -364,6 +379,14 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	liveH = liveH.WithTracks(cfg.TrackStore)
 	// Коммутаторы: питание портов и мониторинг.
 	switchH := handlers.NewSwitchHandler(cfg.SwitchSvc)
+	// Видеорегистраторы: карточка устройства, каналы, диск.
+	//
+	// nil допустим — тогда раздел не подключается: без опроса устройств он
+	// всё равно показывал бы пустые карточки.
+	var recorderH *handlers.RecorderHandler
+	if cfg.DVRService != nil {
+		recorderH = handlers.NewRecorderHandler(cfg.DVRService)
+	}
 	// Доступ к камерам по их собственным протоколам.
 	cameraAPIH := handlers.NewCameraAPIHandler(cfg.CameraAPISvc)
 	// Прошивки камер: адрес для скачивания образа камерой — из настройки,
@@ -453,6 +476,11 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	liveH = liveH.WithGuard(accessGuard)
 	eventH = eventH.WithGuard(accessGuard)
 	recH = recH.WithGuard(accessGuard)
+	if recorderH != nil {
+		// Поток архива регистратора играет тег <video>: пользователя
+		// опознаём по токену из ссылки, как и у файлов архива.
+		recorderH = recorderH.WithGuard(accessGuard)
+	}
 	snapH = snapH.WithGuard(accessGuard)
 	archiveH = archiveH.WithGuard(accessGuard)
 	if camSDH != nil {
@@ -505,6 +533,9 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	if cfg.FaceEmbedder != nil {
 		recogH.WithFaceEmbedder(cfg.FaceEmbedder)
 	}
+	if cfg.VoiceEmbedder != nil {
+		recogH.WithSpeaker(cfg.VoiceEmbedder)
+	}
 	// Интеграция лиц работает на отдельном токене и не зависит от того,
 	// есть ли пользовательский JWT: шлюз и демон захвата — не операторы.
 	faceIntH := handlers.NewFaceIntegrationHandler(
@@ -514,7 +545,7 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 	// Голосовая половина картотеки: приём сэмплов, идентификация и
 	// совместимый с identity фасад профилей.
 	voiceRegH := handlers.NewVoiceRegistryHandler(
-		postgres.NewRecognitionRepo(cfg.DB), cfg.VoiceEmbedder, cfg.VoiceSvc)
+		postgres.NewRecognitionRepo(cfg.DB), cfg.VoiceCardEmbedder, cfg.VoiceSvc)
 
 	settingsRepo := postgres.NewDetectionSettingsRepo(cfg.DB)
 
@@ -711,9 +742,17 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 		//   /acs/events/{id}/snapshot — события СКУД (проходы, двери)
 		r.Get("/events/{id}/snapshot", snapH.Get)
 		r.Get("/acs/events/{id}/snapshot", snapH.GetACS)
+		// Звук события аудиодетекции: играется тегом <audio>, который
+		// тоже не передаёт заголовок, поэтому токен идёт в query.
+		r.Get("/audio/events/{id}/clip", snapH.AudioClip)
 		// Файл записи с локального диска: воспроизводится в теге <video>,
 		// который не передаёт заголовок Authorization — токен идёт в query.
 		r.Get("/recordings/file", recH.File)
+		// Запись из архива регистратора: тоже <video>, поэтому вне
+		// JWT-группы, а токен и право проверяет guard в обработчике.
+		if recorderH != nil {
+			r.Get("/recorders/{id}/channels/{channel}/stream", recorderH.Stream)
+		}
 		// Клип с SD-карты камеры: тоже <video>, поэтому вне JWT-группы;
 		// токен и доступ к камере проверяет guard.
 		if camSDH != nil {
@@ -1137,6 +1176,17 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			r.Post("/faces/{id}/embedding", recogH.RecomputeFaceEmbedding)
 
 			// Справочник известных автомобильных номеров
+			// Голосовые отпечатки: «кто сказал» для распознанной речи.
+			// Эталон пишется по событию речи — вектор уже посчитан детектором.
+			r.Get("/voices", recogH.ListVoices)
+			r.Post("/voices", recogH.CreateVoice)
+			r.Post("/voices/from-audio", recogH.CreateVoiceFromAudio)
+			// Переименовать эталон и привязать его к пользователю
+			// (или отвязать) — голос без владельца не годится
+			// сценарию «пришла Катя».
+			r.Put("/voices/{id}", recogH.UpdateVoice)
+			r.Delete("/voices/{id}", recogH.DeleteVoice)
+
 			r.Get("/plates", recogH.ListPlates)
 			r.Post("/plates", recogH.CreatePlate)
 			r.Patch("/plates/{id}", recogH.UpdatePlate)
@@ -1237,6 +1287,13 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			r.Get("/security/rules", securityRulesH.List)
 			r.Put("/security/rules/{id}", securityRulesH.Save)
 			r.Delete("/security/rules/{id}", securityRulesH.Delete)
+			// История сработок: по каким кадрам правило сработало и что сделало.
+			// Нужна разбором «почему открылась калитка в 12:58».
+			r.Get("/security/hits", securityRulesH.Hits)
+			// Пропуски: события подходили правилу, но отсеклись порогом
+			// или паузой. Отвечает на «лицо распознали, почему сценарий
+			// не сработал» — иначе только сверять пороги руками.
+			r.Get("/security/rejects", securityRulesH.Rejects)
 
 			r.Get("/security/schedules", securitySchedulesH.List)
 			r.Put("/security/schedules/{id}", securitySchedulesH.Save)
@@ -1359,6 +1416,21 @@ func NewRouter(cfg RouterConfig) *chi.Mux {
 			// физическом подключении, которых у самой камеры нет.
 			r.Get("/switches", switchH.List)
 			r.Post("/switches", switchH.Create)
+
+			// Видеорегистраторы: список, карточка, опрос и подключение
+			// каналов камерами. Живут в одном блоке с коммутаторами: это
+			// такие же устройства в сети, а не камеры.
+			if recorderH != nil {
+				r.Get("/recorders", recorderH.List)
+				r.Post("/recorders", recorderH.Create)
+				r.Get("/recorders/{id}", recorderH.Get)
+				r.Patch("/recorders/{id}", recorderH.Update)
+				r.Delete("/recorders/{id}", recorderH.Delete)
+				r.Post("/recorders/{id}/refresh", recorderH.Refresh)
+				r.Post("/recorders/{id}/channels/{channel}/attach", recorderH.AttachChannel)
+				r.Delete("/recorders/{id}/channels/{channel}/attach", recorderH.DetachChannel)
+				r.Get("/recorders/{id}/channels/{channel}/timeline", recorderH.RecorderTimeline)
+			}
 			// Поиск рассылает широковещательный запрос, поэтому вынесен
 			// отдельно от списка: список читается из базы мгновенно, а
 			// поиск ждёт ответа устройств несколько секунд.

@@ -66,10 +66,14 @@ from abandoned import AbandonedTracker, abandoned_classes
 from plate_confirm import PlateConfirm
 from audio_pipeline import AudioPipeline
 from voice_embedding import VoiceEmbedder, decode_audio, voice_registry_enabled
+from speech_pipeline import SpeechPipeline
+from speaker import SpeakerEmbedder
 from embeddings import crop_with_padding
 from attributes import dominant_color, dominant_colors_by_parts
 from snapshot_verify import keeps_object, to_fraction
 import snapshot_best
+import snapshot_card
+import snapshot_faces
 # Классы событий от движков распознавания лежат в detection_config: этот
 # модуль импортируют и детектор, и тесты без загрузки тяжёлых моделей.
 from detection_config import RECOGNITION_CLASSES
@@ -348,19 +352,33 @@ class AIDetector:
         """
         if not expected:
             return True
+        found = self.snapshot_objects(jpeg_bytes)
+        if found is None:
+            # Сбой проверки не повод терять снимок.
+            return True
+        return keeps_object(expected, found, ignore_position=True)
+
+    def snapshot_objects(self, jpeg_bytes: bytes) -> list[dict] | None:
+        """Объекты, найденные на самом снимке события (доли кадра).
+
+        Возвращает None, если проверка не удалась (битый JPEG, сбой модели).
+        Нужен не только ответ «есть ли объект», но и его рамка: между кадром
+        детекции и снимком проходит секунда-другая, и рамка из кадра детекции
+        на снимке оказывается мимо человека или машины.
+        """
         try:
             # .copy() по той же причине, что и в detect: np.frombuffer отдаёт
             # read-only буфер, а cv2.imdecode в OpenCV 4.11 требует writable.
             nparr = np.frombuffer(jpeg_bytes, np.uint8).copy()
             img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
         except Exception:
-            return True
+            return None
         if img is None:
-            return True
+            return None
 
         h, w = img.shape[:2]
         if h <= 0 or w <= 0:
-            return True
+            return None
 
         # Тот же замок, что и у detect: predictor модели общий на все камеры.
         with self._lock:
@@ -374,7 +392,7 @@ class AIDetector:
                     device=self.device, half=self.half, verbose=False)
             except Exception as e:
                 logger.warning(f"проверка снимка события не удалась: {e}")
-                return True
+                return None
 
         found = []
         if results and results[0].boxes:
@@ -388,7 +406,7 @@ class AIDetector:
                     "bbox": {"x": x1 / w, "y": y1 / h,
                              "w": (x2 - x1) / w, "h": (y2 - y1) / h},
                 })
-        return keeps_object(expected, found, ignore_position=True)
+        return found
 
 def build_plate_format(cfg) -> PlateFormat:
     """Собирает правила проверки номера из настроек камеры.
@@ -427,6 +445,74 @@ MAX_DECISIONS_PER_FRAME = int(os.getenv("DECISIONS_PER_FRAME", "12"))
 # номер в нескольких кадрах ПОДРЯД — так отбрасываются одиночные
 # срабатывания на текстурах.
 plate_confirm = PlateConfirm(confirm_frames=PLATE_CONFIRM_FRAMES)
+
+
+def face_shot_objects(snapshot_b64, probes, face_rec):
+    """Объекты карточки для лиц события — по самому снимку.
+
+    Возвращает список по зондам: готовые объекты для snapshot_card.compose
+    либо None — тогда карточка строится прежним путём (по объектам,
+    найденным на снимке, то есть по человеку).
+
+    Почему не рамка из кадра детекции. Она приходит из субпотока
+    (704×576), а снимок — кадр основного потока: у потоков разное
+    соотношение сторон и угол обзора, и доли кадра не переносятся.
+    31.12.2026 на «домофоне» рамка «лицо» висела на заборе рядом с
+    человеком. Лицо ищется заново на снимке тем же детектором, из
+    найденных берётся то, чей вектор ближе всего к вектору события.
+    """
+    probes = list(probes or [])
+    if not probes:
+        return []
+    none = [None] * len(probes)
+    if not snapshot_b64 or face_rec is None:
+        return none
+    try:
+        raw = base64.b64decode(snapshot_b64)
+    except Exception:
+        return none
+    faces = snapshot_faces.faces_on_snapshot(raw, face_rec)
+    if not faces:
+        return none
+
+    idx = snapshot_faces.match_faces(
+        [getattr(p, "embedding", None) for p in probes], faces)
+    out = []
+    for fi in idx:
+        if fi is None:
+            out.append(None)
+            continue
+        # Все лица снимка: совпавшее — фокусное (по нему и вырез), остальные
+        # — для обстановки: видно, что человек был не один.
+        out.append([
+            {"bbox": face["bbox"],
+             "label": snapshot_card.object_label("face"),
+             "focus": i == fi}
+            for i, face in enumerate(faces)
+        ])
+    return out
+
+
+def card_snapshot(snapshot_b64, objects, lines, frame_size=None):
+    """Снимок события с карточкой: рамки, увеличенный вырез, подписи.
+
+    Оформление — надстройка: кадр не разобрался или упал шрифт — остаётся
+    исходный снимок. Событие важнее красоты.
+    """
+    if not snapshot_b64:
+        return None
+    try:
+        out = snapshot_card.compose(
+            base64.b64decode(snapshot_b64),
+            frame_size=frame_size,
+            objects=objects,
+            lines=lines,
+        )
+        if out:
+            return base64.b64encode(out).decode("ascii")
+    except Exception as e:
+        logger.debug(f"карточка снимка: {e}")
+    return snapshot_b64
 
 
 def ensure_plate_model() -> None:
@@ -1091,6 +1177,75 @@ async def main():
         # задерживать приём кадров.
         threading.Thread(target=asr.load, daemon=True).start()
 
+    # Голосовые отпечатки (кто сказал): модель CAM++ через sherpa-onnx.
+    # Нужна и конвейеру речи (имя говорящего у фразы), и запросу «загрузили
+    # эталонный звук → вектор» (ai.speaker.embed), поэтому создаётся здесь,
+    # а не только при включённом распознавании речи. Выключается отдельно —
+    # на слабом процессоре модель можно не грузить.
+    speaker_embedder = None
+    if os.getenv("ENABLE_SPEAKER_PRINTS", "true").strip().lower() \
+            not in ("0", "false", "no", "off"):
+        speaker_embedder = SpeakerEmbedder()
+        threading.Thread(target=speaker_embedder.load, daemon=True).start()
+
+    async def handle_speaker_embed(msg):
+        """Звук в любом формате (ogg, mp3, wav) → вектор говорящего.
+
+        Нужен, чтобы записать эталон голоса из загруженного файла, а не
+        только из уже случившейся фразы: файл декодируется ffmpeg'ом, вектор
+        считает та же модель, что и на фразах с камер.
+        """
+        if speaker_embedder is None:
+            await msg.respond(json.dumps(
+                {"error": "speaker prints are disabled"}).encode())
+            return
+        if not speaker_embedder.available:
+            await msg.respond(json.dumps({
+                "error": "speaker model is not ready",
+                "detail": speaker_embedder.error or "",
+            }, ensure_ascii=False).encode())
+            return
+
+        try:
+            payload = json.loads(msg.data.decode("utf-8"))
+            raw = base64.b64decode(payload.get("audio") or "")
+        except Exception:
+            await msg.respond(json.dumps({"error": "bad request"}).encode())
+            return
+        if not raw:
+            await msg.respond(json.dumps({"error": "empty audio"}).encode())
+            return
+
+        def work():
+            from asr import decode_to_pcm
+
+            pcm, dur = decode_to_pcm(raw)
+            return dur, speaker_embedder.embed(pcm)
+
+        try:
+            duration, vector = await asyncio.get_running_loop().run_in_executor(None, work)
+        except Exception as e:
+            logger.warning(f"не удалось посчитать отпечаток голоса: {e}")
+            await msg.respond(json.dumps(
+                {"error": str(e)}, ensure_ascii=False).encode())
+            return
+
+        if not vector:
+            await msg.respond(json.dumps({
+                "error": "запись слишком короткая для отпечатка голоса",
+                "duration": duration,
+            }, ensure_ascii=False).encode())
+            return
+
+        await msg.respond(json.dumps({
+            "embedding": vector,
+            "duration": duration,
+            "model": speaker_embedder.label,
+        }, ensure_ascii=False).encode())
+
+    await nc.subscribe("ai.speaker.embed", cb=handle_speaker_embed)
+    logger.info("Subscribed to ai.speaker.embed")
+
     async def handle_asr(msg):
         """Голосовое сообщение → текст."""
         if asr is None:
@@ -1326,7 +1481,7 @@ async def main():
         return shots
 
     async def choose_snapshot(camera_id: str, shots: list[str],
-                              expected: list[dict]) -> str | None:
+                              expected: list[dict]) -> tuple[str | None, list[dict]]:
         """Самый резкий снимок среди тех, где объект ещё в кадре.
 
         Проверка идёт по КАЖДОМУ кадру серии, а не по одному: снимок делается
@@ -1338,21 +1493,30 @@ async def main():
         """
         started = time.monotonic()
         total = len(shots)
+        # Объекты, найденные на каждом кадре серии: по ним же строится
+        # карточка события — рамка тогда лежит ровно на объекте.
+        found_for: dict[str, list[dict]] = {}
         if snapshot_verify and detector is not None and expected:
             left: list[str] = []
             for shot in shots:
+                found = None
                 try:
                     raw = base64.b64decode(shot)
-                    keep = await asyncio.to_thread(
-                        detector.snapshot_has_object, raw, expected)
+                    found = await asyncio.to_thread(detector.snapshot_objects, raw)
                 except Exception:
                     # Сбой проверки не повод терять снимок.
+                    found = None
+                if found is None:
                     keep = True
+                else:
+                    keep = keeps_object(expected, found, ignore_position=True)
+                    if keep:
+                        found_for[shot] = found
                 if keep:
                     left.append(shot)
             shots = left
         if not shots:
-            return None
+            return None, []
         region = snapshot_best.largest_region(expected)
         # Оценка резкости — декодирование JPEG в отдельном потоке: 4K-кадр
         # разбирается десятки миллисекунд, и в общем цикле кадров это
@@ -1363,7 +1527,7 @@ async def main():
             logger.debug(
                 f"[{camera_id[:8]}] снимок: кадров {total}, с объектом {len(shots)}, "
                 f"резкость {score:.0f}, всего {(time.monotonic() - started) * 1000:.0f} мс")
-        return best
+        return best, found_for.get(best, [])
 
     async def refine_vehicle_attrs(camera_id: str, probes: list, plate_rec) -> None:
         """Досчитывает марку машины по соседним кадрам, если с одного не вышло.
@@ -1428,7 +1592,7 @@ async def main():
                      f"{len(frames)}, марка "
                      f"{'есть' if best.make else 'не найдена'}")
 
-    async def publish_recognition(nc, camera_id, kind, probes, snapshot_b64,
+    async def publish_recognition(nc, camera_id, kind, probes, snapshots,
                                   frame=None, plate_directions=None):
         """Публикует события распознавания лиц или номеров.
 
@@ -1446,7 +1610,14 @@ async def main():
         if not probes:
             return
 
-        for probe in probes:
+        for index, probe in enumerate(probes):
+            # Снимок у каждой пробы свой: карточка события строится вокруг
+            # её номера или лица. Один снимок на всех — запасной путь для
+            # вызовов, где карточку не собирали.
+            if isinstance(snapshots, (list, tuple)):
+                snapshot_b64 = snapshots[index] if index < len(snapshots) else None
+            else:
+                snapshot_b64 = snapshots
             ev = {
                 "camera_id": camera_id,
                 "timestamp": time.time(),
@@ -2038,6 +2209,9 @@ async def main():
             # кадр детекции. Пишется в метаданные события, чтобы после
             # обновления было видно, как часто срабатывает откат.
             snapshot_source = None
+            # Объекты, найденные на выбранном снимке (проверкой снимка): из них
+            # строятся рамки на карточке события.
+            snapshot_found: list[dict] = []
             if with_snapshot:
                 # Сначала просим полный кадр основного потока: кадр детекции
                 # приходит из субпотока, а его 704×576 для снимка события
@@ -2056,7 +2230,8 @@ async def main():
                     shots = await request_snapshots(camera_id)
                 snapshot_b64 = None
                 if shots:
-                    snapshot_b64 = await choose_snapshot(camera_id, shots, expected)
+                    snapshot_b64, snapshot_found = await choose_snapshot(
+                        camera_id, shots, expected)
                     if snapshot_b64:
                         snapshot_source = "full"
                     elif snapshot_verify and expected and detector is not None:
@@ -2141,9 +2316,61 @@ async def main():
                                 meta["color_bottom"] = bottom_color
                             ev["metadata"] = meta
 
+                # Карточка события: рамка объекта, увеличенный вырез и
+                # подписи. Рамки берём у всех объектов кадра — по снимку
+                # должно быть видно не только «виновника», но и обстановку.
+                frame_objects = []
+                for item in events:
+                    frame_objects.append({
+                        "bbox": item.get("bbox"),
+                        "label": snapshot_card.object_label(item.get("object_class")),
+                    })
+                for probe in face_probes:
+                    frame_objects.append({"bbox": getattr(probe, "bbox", None),
+                                          "label": "лицо"})
+                for probe in plate_probes:
+                    frame_objects.append({"bbox": getattr(probe, "bbox", None),
+                                          "label": probe.text})
+
+                def decorated(focus_bbox, lines, by_shot=False, shot_objects=None):
+                    """Снимок события с рамкой, вырезом и подписями.
+
+                    by_shot — рамки берутся по самому снимку (их нашла проверка
+                    снимка). Между кадром детекции и снимком объект успевает
+                    сдвинуться, и рамка из кадра детекции на снимке оказывается
+                    мимо человека или машины.
+
+                    shot_objects — готовые объекты по снимку (доли кадра): так
+                    строится карточка лица, где рамку даёт детектор лиц на
+                    снимке, а не пересчёт из субпотока.
+
+                    Оформление — надстройка: не разобрался кадр или упал
+                    шрифт, остаётся исходный снимок. Событие важнее красоты.
+                    """
+                    if not snapshot_b64:
+                        return None
+                    if shot_objects:
+                        return card_snapshot(snapshot_b64, shot_objects, lines, (1, 1))
+                    if by_shot and snapshot_found:
+                        objects = []
+                        for item in snapshot_found:
+                            objects.append({
+                                "bbox": item["bbox"],
+                                "label": snapshot_card.object_label(item.get("object_class")),
+                            })
+                        return card_snapshot(snapshot_b64, objects, lines, (1, 1))
+                    objects = []
+                    for obj in frame_objects:
+                        marked = dict(obj)
+                        marked["focus"] = obj.get("bbox") == focus_bbox
+                        objects.append(marked)
+                    return card_snapshot(snapshot_b64, objects, lines, frame_size)
+
                 for ev in events:
                     if snapshot_b64:
-                        ev["snapshot_jpeg"] = snapshot_b64
+                        ev["snapshot_jpeg"] = decorated(
+                            ev.get("bbox"), snapshot_card.object_caption(ev),
+                            by_shot=True)
                     if snapshot_source:
                         # Источник снимка виден в событии: по нему проверяется
                         # на живом стенде, что откат на кадр детекции работает.
@@ -2193,10 +2420,24 @@ async def main():
                     p for p in plate_to_send
                     if not config_store.plate_reported_recently(camera_id, p.text, cfg)
                 ]
-            await publish_recognition(nc, camera_id, "face", face_probes,
-                                      snapshot_b64, frame_size)
-            await publish_recognition(nc, camera_id, "plate", plate_to_send,
-                                      snapshot_b64, frame_size)
+            # Рамки лиц на карточке — по самому снимку: рамка из кадра
+            # детекции (субпоток) на снимке основного потока уезжает мимо
+            # лица. Не нашлось лицо на снимке — карточка строится по
+            # объектам снимка (человек), а не по чужой рамке.
+            face_cards = await asyncio.to_thread(
+                face_shot_objects, snapshot_b64, face_probes,
+                face_holder.get() if face_holder is not None else None)
+            await publish_recognition(
+                nc, camera_id, "face", face_probes,
+                [decorated(getattr(p, "bbox", None), snapshot_card.face_caption(p),
+                            by_shot=True, shot_objects=face_cards[i])
+                 for i, p in enumerate(face_probes)],
+                frame_size)
+            await publish_recognition(
+                nc, camera_id, "plate", plate_to_send,
+                [decorated(getattr(p, "bbox", None), snapshot_card.plate_caption(p))
+                 for p in plate_to_send],
+                frame_size)
 
         if want_snapshot:
             asyncio.create_task(emit(True))
@@ -2373,6 +2614,10 @@ async def main():
                 logger.debug(f"[{camera_id[:8]}] уточнение атрибутов: {e}")
 
         snapshot_b64 = None
+        # Полный кадр и место, куда вставлен кадр зоны: нужны и после блока
+        # съёмки — по ним пересчитываются координаты рамки для карточки.
+        full = None
+        patch_rect = None
         if send_snapshot and cfg.save_snapshots:
             # Снимок делаем с ПОЛНОГО кадра основного потока, а не с кадра
             # зоны: зона — это вырезка, по ней не видно ни машины целиком,
@@ -2383,7 +2628,6 @@ async def main():
             # берётся из субпотока и для снимка мелок. Если запрос не
             # удался, берём последний кадр детекции — номер в событии
             # важнее качества снимка.
-            full = None
             # Ждём снимок под общим ограничением и с коротким таймаутом:
             # пока задача ждёт, она занимает место разбора кадра зоны, а
             # кадры зоны идут 2,5 раза в секунду и не должны копиться.
@@ -2409,10 +2653,44 @@ async def main():
                         patch = cv2.resize(img, (x2 - x1, y2 - y1))
                         snapshot_frame = full.copy()
                         snapshot_frame[y1:y2, x1:x2] = patch
+                        patch_rect = (x1, y1, x2, y2)
             jpeg = detector.encode_jpeg(snapshot_frame)
             if jpeg:
                 snapshot_b64 = base64.b64encode(jpeg).decode("ascii")
-        await publish_recognition(nc, camera_id, "plate", probes, snapshot_b64,
+
+        # Карточка события: рамка номера, увеличенный вырез и подписи.
+        # Рамка пришла из кадра зоны, а снимок — полный кадр (в него вставлен
+        # тот же кадр зоны), поэтому её координаты пересчитываются под снимок.
+        snapshots = None
+        if snapshot_b64:
+            snapshots = []
+            for p in probes:
+                bbox = getattr(p, "bbox", None)
+                shot_bbox = bbox
+                size_for_bbox = None
+                if patch_rect is not None:
+                    zx1, zy1, zx2, zy2 = patch_rect
+                    iw, ih = img.shape[1], img.shape[0]
+                    sx = (zx2 - zx1) / iw if iw else 1.0
+                    sy = (zy2 - zy1) / ih if ih else 1.0
+                    if isinstance(bbox, dict) and bbox:
+                        shot_bbox = {
+                            "x": zx1 + float(bbox.get("x", 0.0)) * sx,
+                            "y": zy1 + float(bbox.get("y", 0.0)) * sy,
+                            "w": float(bbox.get("w", 0.0)) * sx,
+                            "h": float(bbox.get("h", 0.0)) * sy,
+                        }
+                elif full is None:
+                    # Снимок — сам кадр зоны: его координаты и есть координаты
+                    # рамки.
+                    size_for_bbox = (img.shape[1], img.shape[0])
+                snapshots.append(card_snapshot(
+                    snapshot_b64,
+                    [{"bbox": shot_bbox, "label": p.text, "focus": True}],
+                    snapshot_card.plate_caption(p),
+                    size_for_bbox,
+                ))
+        await publish_recognition(nc, camera_id, "plate", probes, snapshots,
                                   plate_directions=plate_directions)
 
     async def plate_worker(worker_id: int):
@@ -2505,8 +2783,31 @@ async def main():
             go2rtc_host=go2rtc_host,
             model_path=os.getenv("AUDIO_MODEL_PATH", ""),
             voice_embedder=voice_embedder,
+            # Класс «Речь» от YAMNet уступает место настоящим фразам
+            # Whisper — но только пока распознаватель жив.
+            speech_ready=lambda: asr is not None and asr.available,
         )
         audio_task = asyncio.create_task(pipeline.run())
+
+    # Конвейер распознавания речи. Отдельный от детекции звука: свой флаг
+    # в настройках камеры (detect_speech), свой распознаватель (Whisper —
+    # тот же, что у голосовых в Telegram) и своя цена, поэтому он включён
+    # только там, где микрофон рядом с говорящим.
+    speech_task = None
+    if (config_store is not None and asr is not None
+            and os.getenv("ENABLE_SPEECH", "true").strip().lower()
+            not in ("0", "false", "no", "off")):
+        # Эмбеддер голоса создан выше (он же обслуживает ai.speaker.embed):
+        # конвейер речи берёт его, чтобы подписывать фразы говорящим.
+        speech_pipeline = SpeechPipeline(
+            nats_client=nc,
+            config_store=config_store,
+            recognizer=asr,
+            go2rtc_host=go2rtc_host,
+            language=os.getenv("SPEECH_LANGUAGE", ""),
+            embedder=speaker_embedder,
+        )
+        speech_task = asyncio.create_task(speech_pipeline.run())
 
     def plates_report() -> tuple[str, str, list[str]]:
         """Устройства, модели и замечания по номерам на текущий момент."""
@@ -2608,6 +2909,8 @@ async def main():
         report_task.cancel()
         if audio_task is not None:
             audio_task.cancel()
+        if speech_task is not None:
+            speech_task.cancel()
         await nc.close()
         logger.info("AI Detector stopped")
 

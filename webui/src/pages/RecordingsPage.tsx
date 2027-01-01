@@ -2,7 +2,8 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { Trans, useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router-dom'
 import {
-  eventsAPI, recordingsAPI, camerasAPI, archiveAPI, savedSearchAPI,
+  eventsAPI, recordingsAPI, camerasAPI, archiveAPI, savedSearchAPI, recordersAPI,
+  type Recorder, type RecorderChannel,
   type CalendarDay, type TimelineItem, type Camera, type DetectionEvent,
   type TimelineDetectionMark, type TimelineMatch, type TimelineSearchInfo,
   type SemanticMatch, type SavedSearch, type ArchiveSearchDiagnostics,
@@ -12,7 +13,7 @@ import { useToast } from '../context/ToastContext'
 import { vehicleAttrsText, vehicleFromApi } from '../utils/vehicleAttrs'
 import {
   Calendar, ChevronLeft, ChevronRight, Play, Loader2, Film, Clock,
-  X, Video, Search, RotateCcw, Bell, Save,
+  X, Video, Search, RotateCcw, Bell, Save, HardDrive,
 } from 'lucide-react'
 
 /**
@@ -38,6 +39,36 @@ const ZOOM_MAX = 24
  * даже на мощной машине. Четыре дорожки — безопасный предел.
  */
 const MAX_TRACKS = 4
+
+/**
+ * Ключ, под которым страница запоминает выбор оператора.
+ *
+ * Шкала дня — рабочий инструмент на всю смену: вкладку обновляют (или
+ * браузер её перезагружает), и каждый раз заново выбирать камеру и
+ * источник архива — лишняя работа. Храним только это: дату и фильтры
+ * оператор задаёт осознанно и от обновления страницы они не должны
+ * «оживать» устаревшими.
+ */
+const RECORDINGS_STORAGE = 'nvr.recordings.choice'
+
+/** Что запомнили с прошлого раза: выбранные камеры и источник архива. */
+function loadRecordingsChoice(): { cameras: string[]; source: 'local' | 'recorder' } {
+  try {
+    const raw = localStorage.getItem(RECORDINGS_STORAGE)
+    if (!raw) return { cameras: [], source: 'local' }
+    const parsed = JSON.parse(raw) as { cameras?: unknown; source?: unknown }
+    const cameras = Array.isArray(parsed.cameras)
+      ? parsed.cameras.filter((id): id is string => typeof id === 'string').slice(0, MAX_TRACKS)
+      : []
+    return {
+      cameras,
+      source: parsed.source === 'recorder' ? 'recorder' : 'local',
+    }
+  } catch {
+    // Приватный режим или испорченное значение: начинаем с чистого листа.
+    return { cameras: [], source: 'local' }
+  }
+}
 
 /**
  * Кнопка-чип разобранного условия поиска.
@@ -171,6 +202,9 @@ function SemanticDiagnostics({ diag, minScore, onLowerThreshold, onResetThreshol
       )}
       {reasons.includes('byname.none') && (
         <div>{t('recordingsPage.diagByNameNone')}</div>
+      )}
+      {reasons.includes('vehicle.none') && (
+        <div>{t('recordingsPage.diagVehicleNone')}</div>
       )}
 
       {(canLower || minScore !== undefined) && (
@@ -379,8 +413,49 @@ export default function RecordingsPage() {
    * Выбранные камеры. Пустой список означает «все камеры в одну дорожку» —
    * так выглядит архив по умолчанию, когда оператор ещё ничего не выбрал.
    */
-  const [selected, setSelected] = useState<string[]>([])
+  const [storedChoice] = useState(loadRecordingsChoice)
+  const [selected, setSelected] = useState<string[]>(storedChoice.cameras)
   const [tracks, setTracks] = useState<Track[]>([])
+
+  /**
+   * Источник архива: наш (MinIO) или диск подключённого регистратора.
+   *
+   * У регистратора свой архив на своём диске, и живёт он по часам
+   * устройства: записи ищутся его протоколом, а не в нашей базе.
+   * Переключатель показывается только для камеры, заведённой по каналу
+   * регистратора, — у остальных второго источника просто нет.
+   */
+  const [archiveSource, setArchiveSource] = useState<'local' | 'recorder'>(storedChoice.source)
+  // Загружен ли список регистраторов (см. эффект ниже).
+  const [recordersLoaded, setRecordersLoaded] = useState(false)
+  const [recorders, setRecorders] = useState<Recorder[]>([])
+
+  // Запоминаем выбор между загрузками страницы (см. loadRecordingsChoice).
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        RECORDINGS_STORAGE,
+        JSON.stringify({ cameras: selected, source: archiveSource }),
+      )
+    } catch {
+      // Приватный режим или переполненное хранилище — просто не запомнили.
+    }
+  }, [selected, archiveSource])
+
+  // Список регистраторов нужен только для переключателя источника: если
+  // ни одна камера не с регистратора, страница работает как раньше.
+  //
+  // Признак «список уже пришёл» нужен отдельно: до него мы ещё не знаем,
+  // заведена ли выбранная камера с регистратора, и сбрасывать сохранённый
+  // оператором источник архива было бы рано.
+  useEffect(() => {
+    let cancelled = false
+    recordersAPI.list()
+      .then((res) => { if (!cancelled) setRecorders(res.data || []) })
+      .catch(() => { /* без регистраторов архив работает как прежде */ })
+      .finally(() => { if (!cancelled) setRecordersLoaded(true) })
+    return () => { cancelled = true }
+  }, [])
 
   /**
    * Режим показа камер: все в одной дорожке или только выбранные.
@@ -390,7 +465,9 @@ export default function RecordingsPage() {
    * список — это не «все камеры», а «ничего не выбрано», и подменить одно
    * другим значило бы показать не то, что человек попросил.
    */
-  const [cameraMode, setCameraMode] = useState<'all' | 'selected'>('all')
+  const [cameraMode, setCameraMode] = useState<'all' | 'selected'>(
+    storedChoice.cameras.length > 0 ? 'selected' : 'all',
+  )
 
   // Окно внутри суток. Пустой период — весь день: поле времени можно
   // очистить, и это должно означать «без ограничения», а не «с полуночи».
@@ -428,6 +505,8 @@ export default function RecordingsPage() {
   const [semanticError, setSemanticError] = useState('')
   // Сервер искал без учёта цвета: совпадений по нему не нашлось.
   const [semanticColorRelaxed, setSemanticColorRelaxed] = useState(false)
+  // То же по марке машины: распознана она далеко не у всех событий.
+  const [semanticVehicleRelaxed, setSemanticVehicleRelaxed] = useState(false)
   // Кто разобрал фразу: модель или словарь.
   const [semanticParsedBy, setSemanticParsedBy] = useState<'llm' | 'dictionary' | ''>('')
   // Диагностика последнего поиска: чем разобрана фраза, сколько событий
@@ -436,8 +515,10 @@ export default function RecordingsPage() {
   // Порог сходства, который оператор понизил вручную («показать похожее»).
   const [semanticMinScore, setSemanticMinScore] = useState<number | undefined>(undefined)
   // Какие условия применил сервер и какие оператор снял вручную.
-  const [semanticParsed, setSemanticParsed] = useState<{ classes: string[]; colors: string[] }>({
-    classes: [], colors: [],
+  const [semanticParsed, setSemanticParsed] = useState<{
+    classes: string[]; colors: string[]; vehicle: string[]
+  }>({
+    classes: [], colors: [], vehicle: [],
   })
   const [semanticDrop, setSemanticDrop] = useState<string[]>([])
   // За сколько дней искать. Вопрос «когда была чёрная машина» почти никогда
@@ -467,6 +548,10 @@ export default function RecordingsPage() {
   // Плеер: запись, цвет дорожки и — при переходе из уведомления — секунда,
   // с которой начать просмотр.
   const [playing, setPlaying] = useState<{ item: TimelineItem; color: string; startAt?: number } | null>(null)
+  // Отдаёт ли регистратор ссылки на воспроизведение своих записей. У XM
+  // (DVRIP) их нет: записи в шкале есть, а посмотреть их нельзя — тогда
+  // честнее сказать об этом, чем открыть плеер и показать ошибку.
+  const [recorderPlayback, setRecorderPlayback] = useState(true)
   // Счётчик перезагрузки дня: после удаления записи или смены защиты шкалу
   // надо перечитать — иначе удалённый клип остался бы нарисованным.
   const [reloadToken, setReloadToken] = useState(0)
@@ -566,7 +651,19 @@ export default function RecordingsPage() {
   useEffect(() => {
     let cancelled = false
     camerasAPI.list()
-      .then((res) => { if (!cancelled) setCameras(res.data || []) })
+      .then((res) => {
+        if (cancelled) return
+        const list = res.data || []
+        setCameras(list)
+        // Камеру могли удалить, пока страница была закрыта: её идентификатор
+        // в памяти браузера уже ничего не значит.
+        setSelected((prev) => {
+          if (prev.length === 0) return prev
+          const known = new Set(list.map((c) => c.id))
+          const kept = prev.filter((id) => known.has(id))
+          return kept.length === prev.length ? prev : kept
+        })
+      })
       .catch(() => {})
     return () => { cancelled = true }
   }, [])
@@ -583,6 +680,29 @@ export default function RecordingsPage() {
     () => (cameraMode === 'selected' && selected.length > 0 ? selected.join(',') : ''),
     [cameraMode, selected],
   )
+
+  // Камера → регистратор и канал, с которых она заведена.
+  const recorderLink = useMemo(() => {
+    const map = new Map<string, { recorder: Recorder; channel: RecorderChannel }>()
+    for (const rec of recorders) {
+      for (const ch of rec.channels || []) {
+        if (ch.camera_id) map.set(ch.camera_id, { recorder: rec, channel: ch })
+      }
+    }
+    return map
+  }, [recorders])
+
+  // Источник архива регистратора доступен только одной выбранной камере:
+  // у «всех камер в одной дорожке» один источник выбрать нельзя.
+  const recorderSource = selected.length === 1 ? recorderLink.get(selected[0]) : undefined
+
+  // Выбор сбрасывается, как только камера перестала быть камерой
+  // регистратора: иначе шкала осталась бы пустой без объяснения. Но только
+  // когда список регистраторов уже пришёл: до него связей мы не знаем.
+  useEffect(() => {
+    if (!recordersLoaded) return
+    if (!recorderSource && archiveSource === 'recorder') setArchiveSource('local')
+  }, [recordersLoaded, recorderSource, archiveSource])
 
   // Дни месяца, в которые есть записи.
   //
@@ -631,6 +751,61 @@ export default function RecordingsPage() {
     const load = async () => {
       const names = new Map(cameras.map((c) => [c.id, c.name]))
       const ids = camerasKey ? camerasKey.split(',') : ['']
+
+      // Архив на диске регистратора: записи отдаёт само устройство, а не
+      // наша база, поэтому и запрос другой. Показываем только выбранную
+      // камеру — у «всех камер в одной дорожке» источника не выбрать.
+      if (archiveSource === 'recorder' && recorderSource && ids.length === 1 && ids[0]) {
+        const camID = ids[0]
+        const camName = names.get(camID) || t('recordingsPage.cameraFallback')
+        setTracks([{
+          cameraID: camID, cameraName: camName, color: TRACK_COLORS[0],
+          items: [], loading: true,
+        }])
+        try {
+          const res = await recordersAPI.timeline(
+            recorderSource.recorder.id, recorderSource.channel.number, selectedDate,
+          )
+          const dayStart = new Date(`${selectedDate}T00:00:00`).getTime()
+          const dayMs = 86400000
+          const items: TimelineItem[] = (res.data.items || []).map((it) => {
+            const start = new Date(it.start_time).getTime()
+            const end = new Date(it.end_time).getTime()
+            return {
+              id: it.id,
+              camera_id: camID,
+              camera_name: camName,
+              start_time: it.start_time,
+              end_time: it.end_time,
+              trigger_type: 'recorder',
+              trigger_detail: it.file,
+              file_path: `dvr:${recorderSource.recorder.id}:${recorderSource.channel.number}:${it.file}`,
+              start_ratio: Math.max(0, (start - dayStart) / dayMs),
+              end_ratio: Math.min(1, (end - dayStart) / dayMs),
+            }
+          })
+          if (!cancelled) {
+            setRecorderPlayback(res.data.playback !== false)
+            setTracks([{
+              cameraID: camID, cameraName: camName, color: TRACK_COLORS[0],
+              items, loading: false,
+            }])
+            // Пустой список с пояснением — не сбой: например, на
+            // регистраторе нет диска. Сказать об этом важнее, чем
+            // показать пустую шкалу без объяснений.
+            if (res.data.note) toast.info(res.data.note)
+          }
+        } catch (err: any) {
+          if (!cancelled) {
+            setTracks([{
+              cameraID: camID, cameraName: camName, color: TRACK_COLORS[0],
+              items: [], loading: false,
+            }])
+            toast.error(err.response?.data?.error || t('recordingsPage.recorderFailed'))
+          }
+        }
+        return
+      }
 
       // Сразу показываем дорожки в состоянии загрузки — оператор видит,
       // что запрос ушёл, вместо пустого места.
@@ -725,7 +900,7 @@ export default function RecordingsPage() {
     // Имена камер читаются из замыкания: список нужен только для подписи,
     // и его обновление не должно перезапускать загрузку записей.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedDate, camerasKey, timeFrom, timeTo, searchQuery, toast, detectionFilter, reloadToken])
+  }, [selectedDate, camerasKey, timeFrom, timeTo, searchQuery, toast, detectionFilter, reloadToken, archiveSource, recorderSource])
 
   /**
    * Открытие записи в момент события из уведомления.
@@ -993,10 +1168,12 @@ export default function RecordingsPage() {
       setSemanticResults(res.data.results || [])
       setSemanticDiag(res.data.diagnostics ?? null)
       setSemanticColorRelaxed(Boolean(res.data.color_relaxed))
+      setSemanticVehicleRelaxed(Boolean(res.data.vehicle_relaxed))
       setSemanticParsedBy(res.data.parsed_by ?? '')
       setSemanticParsed({
         classes: res.data.parsed?.classes ?? [],
         colors: res.data.parsed?.colors ?? [],
+        vehicle: res.data.parsed?.vehicle ?? [],
       })
     } catch (err) {
       const status = (err as { response?: { status?: number } })?.response?.status
@@ -1019,7 +1196,7 @@ export default function RecordingsPage() {
    * drop=colors, и он не применяет этот фильтр. Так «person · red» можно
    * превратить в «любой красный» или «любой person» одним кликом.
    */
-  const toggleSemanticChip = useCallback((kind: 'classes' | 'colors') => {
+  const toggleSemanticChip = useCallback((kind: 'classes' | 'colors' | 'vehicle') => {
     const next = semanticDrop.includes(kind)
       ? semanticDrop.filter((item) => item !== kind)
       : [...semanticDrop, kind]
@@ -1342,6 +1519,22 @@ export default function RecordingsPage() {
     return () => setPlaying({ item: next, color: track.color })
   }
 
+  /*
+   * Смещение внутри записи регистратора.
+   *
+   * Такую запись браузер перемотать не может: это поток RTSP, а не файл, и
+   * перемотка делается новым запросом с другого времени. Поэтому смещение
+   * живёт здесь, а ссылка и границы пересчитываются от него.
+   */
+  const playingIsDvr = Boolean(playing?.item.file_path?.startsWith('dvr:'))
+  const seekOffset = playingIsDvr ? (playing?.startAt ?? 0) : 0
+  const dvrStart = playing && playingIsDvr
+    ? new Date(new Date(playing.item.start_time).getTime() + seekOffset * 1000)
+    : null
+  const dvrDuration = dvrStart && playing
+    ? Math.max(0, (new Date(playing.item.end_time).getTime() - dvrStart.getTime()) / 1000)
+    : 0
+
   return (
     <div>
       <div className="page-header">
@@ -1474,6 +1667,37 @@ export default function RecordingsPage() {
             )
           })}
         </div>
+
+        {/* Источник архива: наш или диск регистратора.
+            Показываем всегда, когда к регистратору вообще что-то подключено:
+            иначе оператор не догадывается, что второй источник существует, —
+            он виден только у камеры, заведённой по каналу регистратора. */}
+        {recorderLink.size > 0 && (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <HardDrive size={16} style={{ color: 'var(--accent)' }} />
+            <span style={{ fontSize: 13 }}>{t('recordingsPage.archiveSource')}</span>
+            <button
+              className={`btn ${archiveSource === 'local' ? 'btn-primary' : 'btn-outline'} btn-sm`}
+              onClick={() => { setArchiveSource('local'); setPlaying(null) }}
+            >
+              {t('recordingsPage.archiveSourceLocal')}
+            </button>
+            <button
+              className={`btn ${archiveSource === 'recorder' ? 'btn-primary' : 'btn-outline'} btn-sm`}
+              disabled={!recorderSource}
+              style={recorderSource ? undefined : { opacity: 0.45, cursor: 'not-allowed' }}
+              onClick={() => { setArchiveSource('recorder'); setPlaying(null) }}
+              title={recorderSource ? recorderSource.recorder.name : t('recordingsPage.archiveSourceHint')}
+            >
+              {t('recordingsPage.archiveSourceRecorder')}
+            </button>
+            <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+              {recorderSource
+                ? `${recorderSource.recorder.name} · канал ${recorderSource.channel.number + 1}`
+                : t('recordingsPage.archiveSourceHint')}
+            </span>
+          </div>
+        )}
 
         {/* Вид записи, тип детекции и свободный запрос */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
@@ -1791,6 +2015,12 @@ export default function RecordingsPage() {
             </div>
           )}
 
+          {semanticVehicleRelaxed && (
+            <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginBottom: 8 }}>
+              {t('recordingsPage.semanticVehicleRelaxed')}
+            </div>
+          )}
+
           {/* Чем разобрана фраза, теперь видно в блоке диагностики —
               дублировать эту строку незачем. */}
           {semanticParsedBy !== '' && !semanticDiag && (
@@ -1822,7 +2052,7 @@ export default function RecordingsPage() {
           )}
 
           {(semanticParsed.classes.length > 0 || semanticParsed.colors.length > 0
-            || semanticDrop.length > 0) && (
+            || semanticParsed.vehicle.length > 0 || semanticDrop.length > 0) && (
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 }}>
               {semanticParsed.classes.map((value) => (
                 <button
@@ -1844,6 +2074,15 @@ export default function RecordingsPage() {
                   {value} ×
                 </button>
               ))}
+              {semanticParsed.vehicle.length > 0 && (
+                <button
+                  onClick={() => toggleSemanticChip('vehicle')}
+                  title={t('recordingsPage.semanticChipHint')}
+                  style={chipStyle}
+                >
+                  {semanticParsed.vehicle.join(' ')} ×
+                </button>
+              )}
               {semanticDrop.length > 0 && (
                 <button
                   onClick={() => { setSemanticDrop([]); void runSearch([]) }}
@@ -2153,10 +2392,24 @@ export default function RecordingsPage() {
           {playing && (
             <div className="card" ref={playerRef} style={{ padding: 10 }}>
               <ArchivePlayer
-                key={playing.item.id}
-                src={recordingsAPI.fileUrl(playing.item.file_path || '')}
-                startTime={playing.item.start_time}
-                durationSec={Math.max(
+                // Смещение в ключе: перемотка записи регистратора — это
+                // новый поток с другого места, значит и плеер новый.
+                key={`${playing.item.id}:${seekOffset}`}
+                src={
+                  // Запись из архива регистратора играет тот же плеер, но
+                  // поток отдаёт сам регистратор: ссылка ведёт на наш
+                  // обработчик, который читает архив устройства.
+                  playingIsDvr && recorderSource && dvrStart
+                    ? recordersAPI.streamUrl(
+                        recorderSource.recorder.id,
+                        recorderSource.channel.number,
+                        dvrStart.toISOString(),
+                        playing.item.end_time,
+                      )
+                    : recordingsAPI.fileUrl(playing.item.file_path || '')
+                }
+                startTime={dvrStart ? dvrStart.toISOString() : playing.item.start_time}
+                durationSec={dvrStart ? dvrDuration : Math.max(
                   0,
                   (new Date(playing.item.end_time).getTime() -
                     new Date(playing.item.start_time).getTime()) / 1000,
@@ -2179,14 +2432,44 @@ export default function RecordingsPage() {
                 fileNameBase={playing.item.camera_name
                   || t('recordingsPage.cameraFallback')}
                 detectionFilter={detectionFilter}
-                startAtSec={playing.startAt ?? 0}
+                // Поток регистратора стартует уже с нужного места, поэтому
+                // начальную секунду передаём только файлу.
+                startAtSec={dvrStart ? 0 : (playing.startAt ?? 0)}
+                onSeekRequest={
+                  playingIsDvr
+                    ? (sec) => setPlaying((prev) => (
+                        prev && prev.item.id === playing.item.id
+                          ? { ...prev, startAt: (prev.startAt ?? 0) + sec }
+                          : prev
+                      ))
+                    : undefined
+                }
                 onClose={() => setPlaying(null)}
                 onPrev={adjacentClip(-1)}
                 onNext={adjacentClip(1)}
-                onDownload={() => exportClip(playing.item)}
-                onSaveClip={saveClipFragment}
-                onToggleProtect={() => void toggleProtectClip(playing.item)}
-                onDelete={() => void deleteClip(playing.item)}
+                // У записи регистратора нет нашего файла: её нельзя
+                // скачать, защитить, удалить или вырезать из неё фрагмент —
+                // кнопки просто не показываем.
+                onDownload={
+                  playing.item.file_path?.startsWith('dvr:')
+                    ? undefined
+                    : () => exportClip(playing.item)
+                }
+                onSaveClip={
+                  playing.item.file_path?.startsWith('dvr:')
+                    ? undefined
+                    : saveClipFragment
+                }
+                onToggleProtect={
+                  playing.item.file_path?.startsWith('dvr:')
+                    ? undefined
+                    : () => void toggleProtectClip(playing.item)
+                }
+                onDelete={
+                  playing.item.file_path?.startsWith('dvr:')
+                    ? undefined
+                    : () => void deleteClip(playing.item)
+                }
                 protected={Boolean(playing.item.protected)}
                 busy={clipBusy}
               />
@@ -2316,7 +2599,15 @@ export default function RecordingsPage() {
                       return (
                         <button
                           key={item.id}
-                          onClick={() => setPlaying({ item, color: track.color })}
+                          onClick={() => {
+                            // Запись с регистратора, который не отдаёт
+                            // архив потоком: плеер тут бессилен.
+                            if (item.file_path?.startsWith('dvr:') && !recorderPlayback) {
+                              toast.info(t('recordingsPage.recorderNoPlayback'))
+                              return
+                            }
+                            setPlaying({ item, color: track.color })
+                          }}
                           onDoubleClick={() => exportClip(item)}
                           title={`${item.camera_name}\n${fmtTime(item.start_time)} — ${fmtTime(item.end_time)}${item.trigger_type ? `\n${triggerLabel(item.trigger_type)}` : ''}${
                             matchInfo

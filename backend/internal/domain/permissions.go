@@ -44,6 +44,13 @@ const (
 	PermPlansManage = "plans.manage"
 	// PermSwitchesManage — PoE-коммутаторы: порты, питание.
 	PermSwitchesManage = "switches.manage"
+	// PermRecordersManage — видеорегистраторы (DVR/NVR/HVR): карточки,
+	// каналы, диск и подключение каналов камерами.
+	//
+	// Отдельно от управления камерами: регистратор — чужое устройство со
+	// своими каналами и архивом, и доверять их правку тому же человеку, что
+	// настраивает камеры, не обязательно.
+	PermRecordersManage = "recorders.manage"
 	// PermSettingsManage — настройки сервера, уведомления, внешний доступ,
 	// вебхуки, обслуживание БД.
 	PermSettingsManage = "settings.manage"
@@ -94,7 +101,7 @@ var AllPermissions = []string{
 	PermEventsView, PermEventsManage, PermDetectionManage,
 	PermACSView, PermACSManage, PermACSOpen,
 	PermPlansView, PermPlansManage,
-	PermSwitchesManage, PermSettingsManage, PermLogsView, PermUsersManage,
+	PermSwitchesManage, PermRecordersManage, PermSettingsManage, PermLogsView, PermUsersManage,
 	PermSIPView, PermSIPManage,
 	PermSecurityView, PermSecurityControl, PermSecurityManage,
 }

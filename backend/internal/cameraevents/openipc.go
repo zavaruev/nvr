@@ -83,6 +83,11 @@ func (s *openIPCSource) Run(ctx context.Context, emit func(Event) error) error {
 			continue
 		}
 		for _, ev := range events {
+			// Уверенность номера по WebSocket — промежуточная: берём
+			// готовую у камеры (см. enrichPlate).
+			if ev.ObjectClass == "plate" {
+				s.enrichPlate(ctx, &ev)
+			}
 			// Номер приходит текстом, без картинки. Снимаем кадр сами:
 			// без него событие в журнале выглядит как «неизвестно что
 			// прочитало номер». Ошибка снимка не должна терять событие —
@@ -123,6 +128,8 @@ type plateRead struct {
 	Vehicle     float64           `json:"vehicle"`
 	Unconfirmed bool              `json:"unconfirmed"`
 	AgreedReads []plateAgreedRead `json:"agreedReads"`
+	// Box — рамка номера в пикселях кадра камеры: [x, y, w, h].
+	Box []float64 `json:"box"`
 }
 
 // plateAgreedRead — одно чтение из списка, которым камера сама
@@ -192,6 +199,52 @@ func (s *openIPCSource) pollPlates(ctx context.Context, emit func(Event) error) 
 			}
 		}
 		lastSeq = newLast
+	}
+}
+
+// enrichPlate уточняет событие номера по списку чтений камеры.
+//
+// Зачем. По WebSocket камера присылает чтение в процессе согласования, и
+// уверенность в нём — не та, что видит оператор в её интерфейсе: в событие
+// попадало «24 %» там, где камера показывала «Whole plate 99 %». Готовая
+// уверенность (по всему номеру) и рамка номера лежат в /api/v1/plates —
+// туда и идём за ней.
+//
+// Ошибка запроса событие не портит: остаётся то, что пришло по WebSocket.
+func (s *openIPCSource) enrichPlate(ctx context.Context, ev *Event) {
+	if ev == nil || ev.ObjectClass != "plate" {
+		return
+	}
+	text, _ := ev.Metadata["plate_text"].(string)
+	if text == "" && ev.RecognizePlate != nil {
+		text = ev.RecognizePlate.Text
+	}
+	if text == "" {
+		return
+	}
+
+	resp, err := s.fetchPlates(ctx, 0)
+	if err != nil {
+		return
+	}
+	for _, r := range resp.Reads {
+		if !strings.EqualFold(normalizePlateText(r.Text), text) {
+			continue
+		}
+		if r.Conf > 0 {
+			conf := r.Conf
+			if conf > 1 {
+				conf /= 100
+			}
+			ev.Confidence = conf
+			if ev.RecognizePlate != nil {
+				ev.RecognizePlate.Confidence = conf
+			}
+		}
+		if len(r.Box) >= 4 {
+			ev.Metadata["plate_box"] = []float64{r.Box[0], r.Box[1], r.Box[2], r.Box[3]}
+		}
+		return
 	}
 }
 

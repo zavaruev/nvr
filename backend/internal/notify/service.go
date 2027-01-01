@@ -101,6 +101,14 @@ func NewService(settings SettingsSource, files FileReader, logger Logger) *Servi
 
 // Notify отправляет уведомление о событии, не блокируя вызывающего.
 func (s *Service) Notify(ctx context.Context, ev Event) {
+	// Сценарий явно попросил видео события: уведомление ждёт готовый клип,
+	// как обычное уведомление при включённой отправке видео. Если запись не
+	// включена и клипа не будет, по таймауту сообщение уйдёт без видео —
+	// молча потерять тревогу нельзя.
+	if ev.Attachment == domain.NotifyAttachClip {
+		s.NotifyWaitingClip(ctx, ev)
+		return
+	}
 	go s.send(context.Background(), ev)
 }
 
@@ -308,7 +316,7 @@ func (s *Service) send(ctx context.Context, ev Event) {
 	// В журнале при этом были только записи telegram — выглядело так,
 	// будто канал MAX вообще не настроен.
 	tgCfg := settings.Notifications.Telegram
-	if tgCfg.Enabled {
+	if tgCfg.Enabled && len(ev.Channels) == 0 && ev.wantsChannel("telegram") {
 		if d := RuleFromConfig(tgCfg).Decide(ev); !d.Send {
 			s.writeLog(ctx, domain.NotificationLogRecord{
 				Channel:    "telegram",
@@ -425,24 +433,41 @@ func (s *Service) deliver(
 		return // выключенный канал не пишем в журнал: это не отказ
 	}
 
-	if d := rule.Decide(ev); !d.Send {
-		// Причину отказа пишем в журнал: без неё оператор не поймёт,
-		// почему при включённых уведомлениях ничего не приходит.
-		s.writeLog(ctx, domain.NotificationLogRecord{
-			Channel:    channelName,
-			EventType:  ev.Type,
-			CameraID:   &ev.CameraID,
-			CameraName: ev.CameraName,
-			DedupKey:   key,
-			Status:     domain.NotifyStatusSkip,
-			Error:      d.Reason,
-		})
+	// Каналы и вложение, выбранные сценарием. Пустой список каналов — «как
+	// настроено»: уведомление идёт по обычным правилам всех каналов.
+	if !ev.wantsChannel(channelName) {
 		return
+	}
+	// Что прикрепить: «текст» снимает вложения, «снимок» и «видео» — дают
+	// нужное, даже если канал обычно шлёт другое. Пусто — как настроено.
+	rule = applyAttachment(rule, ev.Attachment)
+
+	// Явный список каналов — решение сценария, оно главнее фильтров «о чём
+	// сообщать» и окна молчания в настройках канала: иначе сценарий молча
+	// терялся бы из-за галочки «только номера» в канале. Темп задаёт пауза
+	// самого сценария (cooldown_sec/plate_cooldown_sec), а не канал.
+	if len(ev.Channels) == 0 {
+		if d := rule.Decide(ev); !d.Send {
+			// Причину отказа пишем в журнал: без неё оператор не поймёт,
+			// почему при включённых уведомлениях ничего не приходит.
+			s.writeLog(ctx, domain.NotificationLogRecord{
+				Channel:    channelName,
+				EventType:  ev.Type,
+				CameraID:   &ev.CameraID,
+				CameraName: ev.CameraName,
+				DedupKey:   key,
+				Status:     domain.NotifyStatusSkip,
+				Error:      d.Reason,
+			})
+			return
+		}
 	}
 
 	// Отсечение повторов: за проезжающую машину детектор срабатывает
 	// много раз, и без паузы оператор получил бы десяток сообщений.
-	if rule.RepeatMinutes > 0 {
+	// У явно выбранного сценарием канала пауза своя (у сценария), иначе
+	// канал съел бы первое же срабатывание после предыдущей тревоги.
+	if len(ev.Channels) == 0 && rule.RepeatMinutes > 0 {
 		since := time.Now().Add(-time.Duration(rule.RepeatMinutes) * time.Minute)
 		if recent, err := s.logger.HasRecentNotification(ctx, channelName, key, since); err == nil && recent {
 			return

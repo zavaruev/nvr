@@ -55,6 +55,12 @@ interface Props {
   onToggleProtect?: () => void
   /** Удалить запись вместе с файлом. Подтверждение спрашивает страница. */
   onDelete?: () => void
+  /**
+   * Перемотка запросами: поток с регистратора нельзя перемотать средствами
+   * браузера, поэтому плеер сообщает странице нужную секунду, а та просит
+   * новую ссылку с этого места.
+   */
+  onSeekRequest?: (seconds: number) => void
   protected?: boolean
   /** Идёт запрос по записи (защита/удаление) — кнопки неактивны. */
   busy?: boolean
@@ -164,6 +170,7 @@ export default function ArchivePlayer({
   onDownload,
   onToggleProtect,
   onDelete,
+  onSeekRequest,
   protected: isProtected = false,
   busy = false,
   fileNameBase,
@@ -245,16 +252,24 @@ export default function ArchivePlayer({
   }, [])
 
   const seekBy = useCallback((delta: number) => {
+    if (onSeekRequest) {
+      onSeekRequest(Math.max(0, Math.min(duration, current + delta)))
+      return
+    }
     const v = videoRef.current
     if (!v) return
     v.currentTime = Math.max(0, Math.min(v.duration || duration, v.currentTime + delta))
-  }, [duration])
+  }, [duration, current, onSeekRequest])
 
   const seekTo = useCallback((seconds: number) => {
+    if (onSeekRequest) {
+      onSeekRequest(Math.max(0, Math.min(duration, seconds)))
+      return
+    }
     const v = videoRef.current
     if (!v) return
     v.currentTime = Math.max(0, Math.min(v.duration || duration, seconds))
-  }, [duration])
+  }, [duration, onSeekRequest])
 
   /**
    * Сдвиг на один кадр.
@@ -567,7 +582,9 @@ export default function ArchivePlayer({
         onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
         onLoadedMetadata={(e) => {
           const d = e.currentTarget.duration
-          if (Number.isFinite(d) && d > 0) setDuration(d)
+          // У потока регистратора длительность в метаданных — размер уже
+          // принятого буфера (растёт по мере просмотра), а не длина записи.
+          if (!onSeekRequest && Number.isFinite(d) && d > 0) setDuration(d)
 
           // Перематываемся на момент события. Делаем это здесь, а не в
           // обработчике времени: до загрузки метаданных файл не знает своей

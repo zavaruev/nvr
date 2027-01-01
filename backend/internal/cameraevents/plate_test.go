@@ -1,8 +1,17 @@
 package cameraevents
 
 import (
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/nvr/backend/internal/domain"
 )
 
 // Чтение номера камерой: камера присылает готовый текст, серверу остаётся
@@ -142,5 +151,53 @@ func TestNewPlateEventsBaseline(t *testing.T) {
 	}
 	if last != 7 {
 		t.Errorf("lastSeq = %d", last)
+	}
+}
+
+// Уверенность номера по WebSocket — промежуточная (в событие попадало 24 %
+// там, где камера показывает «Whole plate 99 %»). Готовую уверенность и
+// рамку номера отдаёт /api/v1/plates — оттуда её и берём.
+func TestEnrichPlateConfidence(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/plates" {
+			http.NotFound(w, r)
+			return
+		}
+		io.WriteString(w, `{"reads":[{"seq":3,"text":"E217HY147","conf":99,`+
+			`"vehicle":24,"box":[1532,86,687,428]}],"newest":3}`)
+	}))
+	defer srv.Close()
+
+	host, portText, err := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("адрес сервера: %v", err)
+	}
+	port, _ := strconv.Atoi(portText)
+	src := &openIPCSource{cam: domain.Camera{Name: "на гараже", IP: host}, port: port}
+
+	ev := Event{
+		ObjectClass:    "plate",
+		Confidence:     0.24,
+		Metadata:       map[string]any{"plate_text": "E217HY147"},
+		RecognizePlate: &PlateProbe{Text: "E217HY147", Confidence: 0.24},
+	}
+	src.enrichPlate(context.Background(), &ev)
+
+	if ev.Confidence < 0.98 {
+		t.Fatalf("уверенность = %v, ожидалось 0.99", ev.Confidence)
+	}
+	if ev.RecognizePlate == nil || ev.RecognizePlate.Confidence < 0.98 {
+		t.Fatalf("уверенность пробы не обновлена: %+v", ev.RecognizePlate)
+	}
+	if box, ok := ev.Metadata["plate_box"].([]float64); !ok || len(box) != 4 {
+		t.Fatalf("рамка номера не сохранена: %v", ev.Metadata["plate_box"])
+	}
+
+	// Событие другого номера не должно получить чужую уверенность.
+	other := Event{ObjectClass: "plate", Confidence: 0.24,
+		Metadata: map[string]any{"plate_text": "А000АА77"}}
+	src.enrichPlate(context.Background(), &other)
+	if other.Confidence != 0.24 {
+		t.Fatalf("чужой номер изменил уверенность: %v", other.Confidence)
 	}
 }

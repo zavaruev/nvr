@@ -283,6 +283,14 @@ func main() {
 	switchRepo := postgres.NewSwitchRepo(db)
 	switchSvc := service.NewSwitchService(switchRepo, "", 0)
 
+	// Видеорегистраторы: чужие DVR/NVR/HVR со своими каналами и архивом.
+	//
+	// Опрашиваются фоново, как и коммутаторы: каналы на регистраторе меняет
+	// человек у устройства, а не наш интерфейс, и узнать об этом можно только
+	// опросом.
+	dvrRepo := postgres.NewRecorderRepo(db)
+	dvrSvc := service.NewDVRService(dvrRepo, cameraSvc)
+
 	// Доступ к камерам по их собственным протоколам.
 	//
 	// Способ обращения выбирается по производителю и проверяется опросом:
@@ -867,6 +875,20 @@ func main() {
 		}
 	}
 
+	// Вектор говорящего по загруженному звуку: эталон голоса можно
+	// записать не только из уже случившейся фразы, но и файлом —
+	// голосовым из мессенджера или записью с телефона. Модель в детекторе.
+	var voiceEmbedder handlers.VoiceEmbedder
+	if cfg.NatsURL != "" {
+		sp, spErr := natspkg.NewSpeakerEmbedder(cfg.NatsURL)
+		if spErr != nil {
+			log.Warn().Err(spErr).Msg("записать эталон голоса из файла не получится: нет связи с NATS")
+		} else {
+			defer sp.Close()
+			voiceEmbedder = sp
+		}
+	}
+
 	// Вектор лица по снимку. Нужен, когда оператор называет человека,
 	// которого система видела раньше: у событий до миграции 063 вектор
 	// не сохранён, и его приходится досчитывать в детекторе.
@@ -897,15 +919,17 @@ func main() {
 
 	// Голосовой вектор для картотеки: считает детектор, там же CAMPPlus.
 	// Отдельный клиент от подписчика аудио: тот только принимает события,
-	// а здесь нужен запрос-ответ на ai.voice.embed.
-	var voiceEmbedder *natspkg.VoiceEmbedder
+	// а здесь нужен запрос-ответ на ai.voice.embed. Имя отличено от
+	// апстримного voiceEmbedder (эталон голоса из файла): это два разных
+	// клиента к разным темам NATS, и общее имя дало бы переопределение.
+	var voiceCardEmbedder *natspkg.VoiceEmbedder
 	if cfg.NatsURL != "" {
 		ve, veErr := natspkg.NewVoiceEmbedder(cfg.NatsURL)
 		if veErr != nil {
 			log.Warn().Err(veErr).Msg("картотека голосов недоступна: нет связи с NATS")
 		} else {
 			defer ve.Close()
-			voiceEmbedder = ve
+			voiceCardEmbedder = ve
 		}
 	}
 
@@ -1293,6 +1317,7 @@ func main() {
 		TrackStore:        trackStore,
 		DecisionStore:     decisionStore,
 		SwitchSvc:         switchSvc,
+		DVRService:        dvrSvc,
 		CameraAPISvc:      cameraAPISvc,
 		CameraFirmwareSvc: cameraFirmwareSvc,
 		CameraSIPSvc:      cameraSIPSvc,
@@ -1306,23 +1331,24 @@ func main() {
 		WGManager:         wgManager,
 		DB:                db,
 		// nil допустим: тогда поиск по описанию отвечает «модель недоступна».
-		Embedder:         embedder,
-		FaceEmbedder:     faceEmbedder,
-		FaceAnalyzer:     faceAnalyzer,
-		RecognitionSvc:   recognitionSvc,
-		VoiceEmbedder:    voiceEmbedder,
-		VoiceSvc:         voiceSvc,
-		TelegramSpeaker:  tgSpeaker,
-		TelegramBot:      tgBot,
-		LLM:              llmClient,
-		SavedSearchSvc:   savedSearchSvc,
-		WatchSvc:         watchSvc,
-		Go2rtcAPI:        cfg.Go2rtcAPI,
-		Go2rtcPublicHost: cfg.Go2rtcPublicHost,
-		NatsURL:          cfg.NatsURL,
-		Scanner:          scanner,
-		VideoRepo:        videoRepo,
-		StorageSvc:       storageSvc,
+		Embedder:          embedder,
+		FaceEmbedder:      faceEmbedder,
+		FaceAnalyzer:      faceAnalyzer,
+		RecognitionSvc:    recognitionSvc,
+		VoiceCardEmbedder: voiceCardEmbedder,
+		VoiceSvc:          voiceSvc,
+		VoiceEmbedder:     voiceEmbedder,
+		TelegramSpeaker:   tgSpeaker,
+		TelegramBot:       tgBot,
+		LLM:               llmClient,
+		SavedSearchSvc:    savedSearchSvc,
+		WatchSvc:          watchSvc,
+		Go2rtcAPI:         cfg.Go2rtcAPI,
+		Go2rtcPublicHost:  cfg.Go2rtcPublicHost,
+		NatsURL:           cfg.NatsURL,
+		Scanner:           scanner,
+		VideoRepo:         videoRepo,
+		StorageSvc:        storageSvc,
 		// Поток, из которого вырезается зона номеров: интерфейс рисует зону
 		// по тому же кадру, иначе она сдвигается.
 		PlateSourceStream: cfg.PlateSourceStream,
@@ -1391,6 +1417,10 @@ func main() {
 	pollCtx, stopPolling := context.WithCancel(context.Background())
 	defer stopPolling()
 	go switchSvc.RunPolling(pollCtx)
+
+	// Тот же цикл для регистраторов: их карточка должна быть свежей и без
+	// открытой страницы — по ней видно, идёт ли запись и есть ли диск.
+	go dvrSvc.RunPolling(pollCtx)
 
 	go func() {
 		log.Info().Int("port", cfg.Port).Msg("server starting")

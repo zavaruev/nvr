@@ -459,6 +459,8 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 			search.Colors = nil
 		case "classes":
 			search.Classes = nil
+		case "vehicle":
+			search.Vehicle = nil
 		}
 	}
 
@@ -517,7 +519,7 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 				lexicalHits = hits
 			}
 		}
-		return fuseResults(vectorHits, lexicalHits, 0), nil
+		return exactFirst(fuseResults(vectorHits, lexicalHits, 0)), nil
 	}
 
 	// Статистика окна нужна только для объяснения пустой выдачи: сколько
@@ -536,13 +538,33 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Марка или модель названа, а совпадений нет: повторяем без неё, но
+	// только когда остались другие признаки запроса. Причина в том, что
+	// марка и модель пишутся только у событий, где их узнал движок mm2, и в
+	// его таблице 1234 пары — ВАЗ-2110 там нет вовсе. Ослаблять условие для
+	// запроса «ваз 2110» без остальных признаков нельзя: вернулись бы
+	// полсотни случайных машин, то есть ровно тот шум, из-за которого поиск
+	// перестают считать поиском.
+	vehicleRelaxed := false
+	relaxedSearch := search
+	if len(all) == 0 && len(search.Vehicle) > 0 &&
+		(len(search.Classes) > 0 || len(search.Colors) > 0 || len(search.Kinds) > 0) {
+		relaxed := search
+		relaxed.Vehicle = nil
+		if relaxedAll, relaxedErr := collect(relaxed); relaxedErr == nil && len(relaxedAll) > 0 {
+			all = relaxedAll
+			vehicleRelaxed = true
+			relaxedSearch = relaxed
+		}
+	}
+
 	// Цвет назван, а совпадений нет: повторяем без него и сообщаем об этом.
 	// Причина в том, что цвет считается по вырезу, а не по одежде, и на
 	// ночных кадрах его нет вовсе. Молча вернуть пустоту здесь хуже, чем
 	// показать похожие кадры с пометкой «цвет не совпал».
 	colorRelaxed := false
 	if len(all) == 0 && len(search.Colors) > 0 {
-		relaxed := search
+		relaxed := relaxedSearch
 		relaxed.Colors = nil
 		if relaxedAll, relaxedErr := collect(relaxed); relaxedErr == nil && len(relaxedAll) > 0 {
 			all = relaxedAll
@@ -576,6 +598,10 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	if parsedColors == nil {
 		parsedColors = []string{}
 	}
+	parsedVehicle := search.Vehicle
+	if parsedVehicle == nil {
+		parsedVehicle = []string{}
+	}
 
 	// Считаем не «или/или», а по существу: сколько кадров прошло по вектору
 	// (у них есть сходство) и сколько по точным признакам. Один и тот же кадр
@@ -606,18 +632,20 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 		ColorRelaxed:    colorRelaxed,
 		LLMRetryAfterMs: h.llmRetryAfterMs(),
 	}
-	diag.Reasons = explainEmpty(diag, parsedClasses, parsedColors, byName)
+	diag.Reasons = explainEmpty(diag, parsedClasses, parsedColors, parsedVehicle, byName)
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"query":         query,
-		"model":         model,
-		"total":         total,
-		"offset":        offset,
-		"color_relaxed": colorRelaxed,
-		"parsed_by":     parsedBy,
+		"query":           query,
+		"model":           model,
+		"total":           total,
+		"offset":          offset,
+		"color_relaxed":   colorRelaxed,
+		"vehicle_relaxed": vehicleRelaxed,
+		"parsed_by":       parsedBy,
 		"parsed": map[string]any{
 			"classes": parsedClasses,
 			"colors":  parsedColors,
+			"vehicle": parsedVehicle,
 		},
 		"diagnostics": diag,
 		"results":     results,
@@ -732,8 +760,8 @@ func (h *ArchiveSearchHandler) llmRetryAfterMs() int64 {
 //
 // Пишем только то, что действительно объясняет ситуацию: пустые причины
 // хуже, чем никаких, — оператор перестаёт читать подсказки.
-func explainEmpty(d searchDiagnostics, classes, colors []string, byName bool) []string {
-	reasons := make([]string, 0, 4)
+func explainEmpty(d searchDiagnostics, classes, colors, vehicle []string, byName bool) []string {
+	reasons := make([]string, 0, 5)
 
 	if d.Engine != "llm" && d.ParseError != "" {
 		reasons = append(reasons, "lang.model_down")
@@ -747,11 +775,17 @@ func explainEmpty(d searchDiagnostics, classes, colors []string, byName bool) []
 		if d.BestScore > 0 && d.BestScore < d.Threshold {
 			reasons = append(reasons, "below.threshold")
 		}
-		if d.Engine == "dictionary" && len(classes) == 0 && len(colors) == 0 {
+		if d.Engine == "dictionary" && len(classes) == 0 && len(colors) == 0 && len(vehicle) == 0 {
 			reasons = append(reasons, "parse.nothing")
 		}
 		if byName {
 			reasons = append(reasons, "byname.none")
+		}
+		if len(vehicle) > 0 {
+			// Марка и модель есть в запросе, а кадров нет: движок mm2
+			// узнаёт марку только у части событий с номером, и его
+			// таблица пар (1234) не покрывает весь парк.
+			reasons = append(reasons, "vehicle.none")
 		}
 	}
 	if d.WindowEvents > 0 && d.EventsWithVec == 0 && d.LexicalHits > 0 {
@@ -1022,6 +1056,23 @@ func fuseResults(vectorHits, lexicalHits []SemanticResult, limit int) []Semantic
 	return results
 }
 
+// exactFirst поднимает наверх события, найденные по точным признакам.
+//
+// RRF считает вес по месту в списке и не знает, что «совпало по классу,
+// цвету или марке» — однозначный факт, а «косинус 0.25» — догадка CLIP.
+// Из-за равенства весов точное попадание стояло рядом с десятками
+// «похожих» кадров: «тойота камри» показывала Toyota Camry второй, а первой —
+// человека с 25% сходства. Внутри каждой группы порядок RRF сохраняется.
+func exactFirst(hits []SemanticResult) []SemanticResult {
+	sort.SliceStable(hits, func(i, j int) bool {
+		if hits[i].Lexical != hits[j].Lexical {
+			return hits[i].Lexical
+		}
+		return false
+	})
+	return hits
+}
+
 // pgVectorDims — размерность вектора текущей модели (ViT-B-32).
 //
 // Колонка pgvector объявлена как vector(512). Запрос другой длины база не
@@ -1070,6 +1121,11 @@ func (h *ArchiveSearchHandler) vectorHits(ctx context.Context,
 			continue
 		}
 		if len(search.Colors) > 0 && !containsValue(search.Colors, candidate.color) {
+			continue
+		}
+		// Марка и модель — тоже жёстко: вектор машины не несёт марки, и
+		// без проверки «шкода октавия» выдавала бы любые машины.
+		if len(search.Vehicle) > 0 && !vehicleTextMatches(candidate.vehicle, search.Vehicle) {
 			continue
 		}
 		cos := vector.Cosine(queryVector, candidate.vector)
@@ -1134,6 +1190,16 @@ func (h *ArchiveSearchHandler) pgVectorHits(ctx context.Context,
 		query += " AND " + colorMatchCondition("e.", next)
 		args = append(args, search.Colors)
 		next++
+	}
+	if len(search.Vehicle) > 0 {
+		// Марка или модель — жёсткое условие и для векторов: CLIP про
+		// «тойота камри» ничего не знает, и без него выдача заполняется
+		// любыми машинами с сходством 25–30%.
+		if vehicleCond, vehicleArgs, vehicleNext := vehicleMatchCondition("e.", search.Vehicle, next); vehicleCond != "" {
+			query += " AND " + vehicleCond
+			args = append(args, vehicleArgs...)
+			next = vehicleNext
+		}
 	}
 
 	// Порядок по расстоянию: pgvector использует HNSW-индекс только когда
@@ -1239,7 +1305,25 @@ type semanticCandidate struct {
 	objectClass  string
 	snapshotPath string
 	color        string
-	vector       []float32
+	// vehicle — марка и модель строкой («toyota camry»): по ним векторная
+	// выдача отсекается так же, как по классу и цвету.
+	vehicle string
+	vector  []float32
+}
+
+// vehicleTextMatches сообщает, есть ли каждое слово марки/модели в строке
+// признаков машины.
+//
+// Сравнение то же, что в SQL (ILIKE '%слово%'): слова проверяются по
+// отдельности, чтобы «шкода октавия» не искалась одной подстрокой.
+func vehicleTextMatches(vehicle string, words []string) bool {
+	text := strings.ToLower(vehicle)
+	for _, word := range words {
+		if !strings.Contains(text, strings.ToLower(word)) {
+			return false
+		}
+	}
+	return true
 }
 
 // candidates читает события окна вместе с их векторами.
@@ -1253,7 +1337,9 @@ func (h *ArchiveSearchHandler) candidates(
 	query := `
 		SELECT e.id, e.camera_id, COALESCE(c.name, ''), e.timestamp,
 		       e.object_class, COALESCE(e.snapshot_path, ''),
-		       COALESCE(e.metadata->>'color', ''), em.vector
+		       COALESCE(e.metadata->>'color', ''),
+		       COALESCE(e.metadata->>'vehicle_make', '') || ' ' ||
+		       COALESCE(e.metadata->>'vehicle_model', ''), em.vector
 		FROM detection_events e
 		JOIN event_embeddings em ON em.event_id = e.id
 		LEFT JOIN cameras c ON c.id = e.camera_id
@@ -1282,7 +1368,7 @@ func (h *ArchiveSearchHandler) candidates(
 		)
 		if scanErr := rows.Scan(&candidate.eventID, &candidate.cameraID, &candidate.cameraName,
 			&candidate.timestamp, &candidate.objectClass, &candidate.snapshotPath,
-			&candidate.color, &raw); scanErr != nil {
+			&candidate.color, &candidate.vehicle, &raw); scanErr != nil {
 			log.Warn().Err(scanErr).Msg("не удалось прочитать вектор события")
 			continue
 		}
@@ -1718,12 +1804,27 @@ func intersectCameras(requested, allowed []uuid.UUID) []uuid.UUID {
 	return result
 }
 
+// vehicleBrandAliases — как называть марку в терминах движка mm2.
+//
+// В таблице пар mm2 (1234 пары, 127 марок) нет ни «ВАЗ», ни «VAZ» — там
+// «Lada». Языковая модель на «ваз 2110» уже отвечает lada (пример есть в
+// задании), но её ответ не гарантия: словарь доводит самые частые русские
+// названия, чтобы поиск не зависел от того, как модель перевела строку.
+var vehicleBrandAliases = map[string]string{
+	"ваз":     "lada",
+	"vaz":     "lada",
+	"лада":    "lada",
+	"москвич": "moskvitch",
+	"уаз":     "uaz",
+}
+
 // normalizeVehicleWords приводит марку и модель к тому виду, в котором их
 // хранит движок атрибутики: латиница, нижний регистр.
 //
 // Перевод делает модель, а не мы: таблицы соответствий «камри» → «camry»
 // не существует, и придумывать её — значит гарантированно отставать от
-// списка моделей.
+// списка моделей. Здесь остаются только частые русские названия марок,
+// которых в таблице моделей нет под своим написанием.
 func normalizeVehicleWords(raw []string) []string {
 	out := make([]string, 0, len(raw))
 	seen := make(map[string]struct{}, len(raw))
@@ -1731,6 +1832,9 @@ func normalizeVehicleWords(raw []string) []string {
 		word := strings.ToLower(strings.TrimSpace(item))
 		if len([]rune(word)) < 2 {
 			continue
+		}
+		if alias, ok := vehicleBrandAliases[word]; ok {
+			word = alias
 		}
 		if _, ok := seen[word]; ok {
 			continue

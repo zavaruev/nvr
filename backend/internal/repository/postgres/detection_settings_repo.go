@@ -194,6 +194,10 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 	// после запроса {"enabled":true}). Два шага в одной транзакции дают
 	// ровно то, что обещал PATCH: «не переданное» остаётся прежним,
 	// «переданное» применяется и на свежей строке.
+	//
+	// Транзакция — это ещё и атомарность: если обновление не удастся
+	// (отменили запрос, порвалась связь), строка с умолчаниями не останется
+	// в базе вместо присланных значений.
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("update detection settings: %w", err)

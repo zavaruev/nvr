@@ -27,19 +27,36 @@ type RecognitionService struct {
 	mu      sync.RWMutex
 	faces   []faceEntry
 	plates  map[string]domain.KnownPlate
+	voices  []voiceEntry
 	facesAt time.Time
 	// facesGen растёт при каждой инвалидации. Чтение БД занимает время, и
 	// без поколения refresh, начатый ДО записи сэмпла, отметил бы кэш свежим
 	// уже ПОСЛЕ неё — новый кадр остался бы невидим до истечения TTL.
 	facesGen uint64
 	platesAt time.Time
+	voicesAt time.Time
+}
+
+// voiceEntry — эталон голоса в кэше вместе с вектором.
+type voiceEntry struct {
+	id        uuid.UUID
+	name      string
+	userID    *uuid.UUID
+	userName  string
+	embedding []float32
+	norm      float64
 }
 
 // faceEntry — лицо в кэше вместе с эмбеддингом.
 type faceEntry struct {
-	id        uuid.UUID
-	name      string
-	blocked   bool
+	id      uuid.UUID
+	name    string
+	blocked bool
+	// userID и userName — пользователь сервера, к которому привязано лицо
+	// в справочнике. Как и у номеров: по ним работают условие сценария
+	// «Пользователи» и подстановка {user}.
+	userID    *uuid.UUID
+	userName  string
 	embedding []float32
 	// norm — заранее посчитанная норма вектора: экономит вычисления
 	// при сравнении с каждым событием.
@@ -56,6 +73,9 @@ type RecognitionRepository interface {
 	ListFaces(ctx context.Context, withDisabled bool) ([]domain.KnownFace, error)
 	ListPlates(ctx context.Context, withDisabled bool) ([]domain.KnownPlate, error)
 	GetRecognitionSettings(ctx context.Context) (*domain.RecognitionSettings, error)
+	// Голосовые отпечатки: эталоны голосов и их векторы.
+	VoiceEmbeddings(ctx context.Context) (map[string][]float32, error)
+	ListVoices(ctx context.Context, withDisabled bool) ([]domain.VoicePrint, error)
 }
 
 func NewRecognitionService(repo RecognitionRepository) *RecognitionService {
@@ -93,9 +113,17 @@ func (s *RecognitionService) MatchFace(ctx context.Context, embedding []float32)
 	}
 
 	out := domain.MatchResult{
-		Type: domain.MatchKnown,
-		ID:   best.id,
-		Name: best.name,
+		Type:       domain.MatchKnown,
+		ID:         best.id,
+		Name:       best.name,
+		Similarity: best.similarity,
+	}
+	// Привязанный к лицу пользователь едет вместе с совпадением: так же,
+	// как у номеров, сценарий отличает «пришла Катя» от «пришло лицо из
+	// справочника без учётной записи».
+	if best.userID != nil {
+		out.UserID = best.userID
+		out.UserName = best.userName
 	}
 	if best.blocked && cfg.Faces.AlertBlocked {
 		out.Type = domain.MatchBlocked
@@ -104,6 +132,52 @@ func (s *RecognitionService) MatchFace(ctx context.Context, embedding []float32)
 		Str("name", best.name).
 		Float64("similarity", best.similarity).
 		Msg("распознавание лиц: найдено совпадение")
+	return out
+}
+
+// MatchVoice ищет владельца голоса по вектору фразы.
+//
+// Устроено как MatchFace: косинусная близость, порог из настроек
+// (server_settings.voice_recognition), необязательная привязка к
+// пользователю сервера — по ней работает условие сценария «Пользователи».
+// Тип совпадения только known/unknown: «заблокированных» голосов нет.
+func (s *RecognitionService) MatchVoice(ctx context.Context, embedding []float32) domain.MatchResult {
+	if len(embedding) == 0 {
+		return domain.MatchResult{Type: domain.MatchUnknown}
+	}
+
+	cfg, err := s.repo.GetRecognitionSettings(ctx)
+	if err != nil {
+		log.Warn().Err(err).Msg("узнавание по голосу: не удалось прочитать настройки")
+		return domain.MatchResult{Type: domain.MatchUnknown}
+	}
+	if !cfg.Voices.Enabled {
+		return domain.MatchResult{Type: domain.MatchUnknown}
+	}
+
+	best := s.bestVoiceMatch(embedding)
+	if best == nil {
+		log.Debug().Int("dim", len(embedding)).Msg("узнавание по голосу: эталонов для сравнения нет")
+		return domain.MatchResult{Type: domain.MatchUnknown}
+	}
+	log.Debug().Str("name", best.name).Float64("similarity", best.similarity).
+		Float64("threshold", cfg.Voices.Threshold).Msg("узнавание по голосу: лучшее совпадение")
+	if best.similarity < cfg.Voices.Threshold {
+		return domain.MatchResult{Type: domain.MatchUnknown}
+	}
+
+	out := domain.MatchResult{
+		Type:       domain.MatchKnown,
+		ID:         best.id,
+		Name:       best.name,
+		Similarity: best.similarity,
+	}
+	if best.userID != nil {
+		out.UserID = best.userID
+		out.UserName = best.userName
+	}
+	log.Debug().Str("name", best.name).Float64("similarity", best.similarity).
+		Msg("узнавание по голосу: найдено совпадение")
 	return out
 }
 
@@ -159,6 +233,8 @@ type faceMatch struct {
 	id         uuid.UUID
 	name       string
 	blocked    bool
+	userID     *uuid.UUID
+	userName   string
 	similarity float64
 }
 
@@ -218,7 +294,8 @@ func (s *RecognitionService) bestFaceMatch(embedding []float32) *faceMatch {
 		}
 		sim := cosineSimilarity(embedding, targetNorm, e.embedding, e.norm)
 		if best == nil || sim > best.similarity {
-			best = &faceMatch{id: e.id, name: e.name, blocked: e.blocked, similarity: sim}
+			best = &faceMatch{id: e.id, name: e.name, blocked: e.blocked, similarity: sim,
+				userID: e.userID, userName: e.userName}
 		}
 	}
 	return best
@@ -299,6 +376,8 @@ func (s *RecognitionService) refreshFaces() []faceEntry {
 				id:        f.ID,
 				name:      f.Name,
 				blocked:   f.IsBlocked,
+				userID:    f.UserID,
+				userName:  f.UserName,
 				embedding: emb,
 				norm:      vectorNorm(emb),
 			})
@@ -343,6 +422,85 @@ func (s *RecognitionService) refreshPlatesIfStale(ctx context.Context) {
 	s.plates = next
 	s.platesAt = time.Now()
 	s.mu.Unlock()
+}
+
+// bestVoiceMatch ищет самый похожий эталон голоса в кэше.
+func (s *RecognitionService) bestVoiceMatch(embedding []float32) *faceMatch {
+	entries := s.loadVoices()
+	if len(entries) == 0 {
+		return nil
+	}
+	targetNorm := vectorNorm(embedding)
+	if targetNorm == 0 {
+		return nil
+	}
+
+	var best *faceMatch
+	for _, e := range entries {
+		if len(e.embedding) != len(embedding) {
+			// Векторы разных моделей несравнимы — пропускаем.
+			continue
+		}
+		sim := cosineSimilarity(embedding, targetNorm, e.embedding, e.norm)
+		if best == nil || sim > best.similarity {
+			best = &faceMatch{id: e.id, name: e.name, similarity: sim,
+				userID: e.userID, userName: e.userName}
+		}
+	}
+	return best
+}
+
+// loadVoices возвращает кэш эталонов голоса, обновляя его при необходимости.
+func (s *RecognitionService) loadVoices() []voiceEntry {
+	s.mu.RLock()
+	expired := time.Since(s.voicesAt) > s.cacheTTL
+	voices := s.voices
+	s.mu.RUnlock()
+	if !expired {
+		return voices
+	}
+	return s.refreshVoices()
+}
+
+// refreshVoices перечитывает справочник голосов и кэширует векторы.
+func (s *RecognitionService) refreshVoices() []voiceEntry {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	voices, err := s.repo.ListVoices(ctx, false)
+	if err != nil {
+		log.Warn().Err(err).Msg("не удалось обновить кэш голосов")
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		return s.voices
+	}
+	embeddings, err := s.repo.VoiceEmbeddings(ctx)
+	if err != nil {
+		log.Warn().Err(err).Msg("не удалось загрузить векторы голосов")
+		embeddings = map[string][]float32{}
+	}
+
+	entries := make([]voiceEntry, 0, len(voices))
+	for _, v := range voices {
+		emb := embeddings[v.ID.String()]
+		if len(emb) == 0 {
+			continue
+		}
+		entries = append(entries, voiceEntry{
+			id:        v.ID,
+			name:      v.Name,
+			userID:    v.UserID,
+			userName:  v.UserName,
+			embedding: emb,
+			norm:      vectorNorm(emb),
+		})
+	}
+
+	s.mu.Lock()
+	s.voices = entries
+	s.voicesAt = time.Now()
+	s.mu.Unlock()
+	return entries
 }
 
 // --- Математика сравнения лиц ---

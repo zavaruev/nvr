@@ -17,6 +17,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/nvr/backend/internal/domain"
+	"github.com/nvr/backend/internal/dvr"
 )
 
 // Пассивное обнаружение камер.
@@ -46,6 +47,9 @@ const (
 	SourceWSD   = "wsd"   // WS-Discovery (ONVIF)
 	SourceMDNS  = "mdns"  // mDNS: openipc.local и службы _onvif/_rtsp
 	SourcePeers = "peers" // реестр соседей OpenIPC
+	// SourceDVRIP — устройство ответило на поиск регистраторов Xiongmai
+	// (DVRIP, UDP 34569). Это не камера: регистратор заводится отдельно.
+	SourceDVRIP = "dvrip"
 )
 
 // passiveHit — устройство, о котором рассказала сеть.
@@ -63,6 +67,16 @@ type passiveHit struct {
 	// ONVIFURL — адрес службы устройства из ProbeMatches. Пустой, если
 	// устройство найдено только через mDNS или реестр соседей.
 	ONVIFURL string
+
+	// Recorder — устройство ответило на поиск регистраторов Xiongmai.
+	// Такое устройство — не камера: у него свои каналы и свой архив.
+	Recorder bool
+	// Serial — серийный номер из ответа службы обнаружения.
+	Serial string
+	// Channels — сколько каналов насчитал сам регистратор.
+	Channels int
+	// DVRPort — порт DVRIP (обычно 34567).
+	DVRPort int
 }
 
 // addSource добавляет источник, не повторяя уже записанный.
@@ -99,6 +113,18 @@ func (p *passiveIndex) add(h passiveHit) {
 	if cur.Name == "" {
 		cur.Name = h.Name
 	}
+	if h.Recorder {
+		cur.Recorder = true
+	}
+	if cur.Serial == "" {
+		cur.Serial = h.Serial
+	}
+	if cur.Channels == 0 {
+		cur.Channels = h.Channels
+	}
+	if cur.DVRPort == 0 {
+		cur.DVRPort = h.DVRPort
+	}
 	if cur.Model == "" {
 		cur.Model = h.Model
 	}
@@ -128,24 +154,63 @@ func (p *passiveIndex) ips() []string {
 // запуск сложил бы их тайм-ауты, и скан стал бы медленнее, чем был.
 // Общий срок — discoveryWindow: за это время отвечают даже камеры,
 // которые ждут первого запроса (спящий mDNS-ответчик).
-func (s *CameraScanner) discoverPassive(ctx context.Context) *passiveIndex {
+func (s *CameraScanner) discoverPassive(ctx context.Context, targets []string) *passiveIndex {
 	idx := newPassiveIndex()
 
 	type result struct {
 		hits []passiveHit
 	}
-	results := make(chan result, 3)
+	results := make(chan result, 4)
 
 	go func() { results <- result{hits: discoverWSD(ctx, discoveryWindow)} }()
 	go func() { results <- result{hits: discoverMDNS(ctx, discoveryWindow)} }()
 	go func() { results <- result{hits: s.discoverPeers(ctx, discoveryWindow)} }()
+	// Регистраторы Xiongmai отвечают на свой широковещательный запрос
+	// (DVRIP, порт 34569) без пароля — тем же окном ожидания, что и
+	// остальные пассивные механизмы.
+	go func() { results <- result{hits: discoverDVRIP(ctx, targets)} }()
 
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		for _, h := range (<-results).hits {
 			idx.add(h)
 		}
 	}
 	return idx
+}
+
+// discoverDVRIP ищет в сети регистраторы Xiongmai.
+//
+// Запрос широковещательный плюс адресный по подсети: широковещание режут
+// некоторые коммутаторы и контейнеры, а перебор адресов подсети — надёжный
+// запасной путь. Устройства отвечают без пароля, поэтому находка ничего не
+// подбирает и не требует учётных данных.
+func discoverDVRIP(ctx context.Context, targets []string) []passiveHit {
+	ctx, cancel := context.WithTimeout(ctx, discoveryWindow)
+	defer cancel()
+
+	found, err := dvr.Discover(ctx, dvr.DiscoverOptions{
+		Timeout: discoveryWindow,
+		Targets: targets,
+	})
+	if err != nil {
+		log.Debug().Err(err).Msg("поиск регистраторов DVRIP не удался")
+		return nil
+	}
+	hits := make([]passiveHit, 0, len(found))
+	for _, f := range found {
+		hits = append(hits, passiveHit{
+			IP:       f.IP,
+			Name:     f.Name,
+			Serial:   f.Serial,
+			Channels: f.Channels,
+			DVRPort:  f.TCPPort,
+			Recorder: true,
+			// Источник один: служба обнаружения. Прочие механизмы про
+			// регистраторы не знают.
+			Sources: []string{SourceDVRIP},
+		})
+	}
+	return hits
 }
 
 // discoveryWindow — сколько ждём пассивных ответов.
@@ -727,6 +792,16 @@ func cameraFromPassive(ip string, hit *passiveHit) *domain.DiscoveredCamera {
 
 	for _, src := range hit.Sources {
 		switch src {
+		case SourceDVRIP:
+			// Регистратор — не камера: помечаем вид устройства, чтобы
+			// интерфейс предложил завести его в разделе «Регистраторы».
+			cam.Vendor = string(domain.VendorXiongmai)
+			cam.VendorName = "Xiongmai"
+			cam.HowFound = "dvrip"
+			cam.DeviceType = domain.DeviceTypeRecorder
+			cam.Serial = hit.Serial
+			cam.Channels = hit.Channels
+			cam.Online = true
 		case SourcePeers:
 			// В реестре соседей бывают и чужие ONVIF-камеры: подписываем
 			// OpenIPC только тех, кто сам так представился.

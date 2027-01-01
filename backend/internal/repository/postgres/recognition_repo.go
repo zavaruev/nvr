@@ -30,19 +30,38 @@ var ErrNotFound = errors.New("запись не найдена")
 
 // --- Лица ---
 
+// faceSelect — чтение записи справочника лиц вместе с именем привязанного
+// пользователя.
+//
+// Тот же приём, что у номеров (plateSelect): имя берём JOIN-ом, чтобы
+// переименование учётной записи было видно сразу, а не оставалось старым.
+// Пользователь необязателен, поэтому LEFT JOIN.
+const faceSelect = `
+	SELECT f.id, f.name, f.note, COALESCE(f.photo_path,''), f.is_blocked, f.enabled,
+	       COALESCE(f.honorific,''), COALESCE(f.telegram_chat_ids,''),
+	       COALESCE(f.tts_voice,''),
+	       f.created_at, f.updated_at, f.embedding IS NOT NULL,
+	       f.user_id, COALESCE(u.username,'')
+	FROM known_faces f
+	LEFT JOIN users u ON u.id = f.user_id`
+
+// scanFace разбирает строку, прочитанную запросом faceSelect.
+func scanFace(row rowScanner) (domain.KnownFace, error) {
+	var f domain.KnownFace
+	err := row.Scan(&f.ID, &f.Name, &f.Note, &f.PhotoPath, &f.IsBlocked, &f.Enabled,
+		&f.Honorific, &f.TelegramChatIDs, &f.TTSVoice,
+		&f.CreatedAt, &f.UpdatedAt, &f.HasEmbedding, &f.UserID, &f.UserName)
+	return f, err
+}
+
 // ListFaces возвращает справочник лиц. withDisabled управляет показом
 // отключённых записей — по умолчанию они скрыты.
 func (r *RecognitionRepo) ListFaces(ctx context.Context, withDisabled bool) ([]domain.KnownFace, error) {
-	q := `
-		SELECT id, name, note, COALESCE(photo_path,''), is_blocked, enabled,
-		       COALESCE(honorific,''), COALESCE(telegram_chat_ids,''),
-		       COALESCE(tts_voice,''),
-		       created_at, updated_at, embedding IS NOT NULL
-		FROM known_faces`
+	q := faceSelect
 	if !withDisabled {
-		q += ` WHERE enabled = true`
+		q += ` WHERE f.enabled = true`
 	}
-	q += ` ORDER BY name`
+	q += ` ORDER BY f.name`
 
 	rows, err := r.db.Query(ctx, q)
 	if err != nil {
@@ -52,10 +71,8 @@ func (r *RecognitionRepo) ListFaces(ctx context.Context, withDisabled bool) ([]d
 
 	out := make([]domain.KnownFace, 0)
 	for rows.Next() {
-		var f domain.KnownFace
-		if err := rows.Scan(&f.ID, &f.Name, &f.Note, &f.PhotoPath, &f.IsBlocked,
-			&f.Enabled, &f.Honorific, &f.TelegramChatIDs, &f.TTSVoice,
-			&f.CreatedAt, &f.UpdatedAt, &f.HasEmbedding); err != nil {
+		f, err := scanFace(rows)
+		if err != nil {
 			return nil, fmt.Errorf("scan face: %w", err)
 		}
 		out = append(out, f)
@@ -68,17 +85,9 @@ func (r *RecognitionRepo) ListFaces(ctx context.Context, withDisabled bool) ([]d
 // Нужен совместимому /enroll: внешние сервисы присылают имя, а не UUID,
 // и повторный enroll того же человека не должен заводить вторую карточку.
 func (r *RecognitionRepo) GetFaceByName(ctx context.Context, name string) (*domain.KnownFace, error) {
-	var f domain.KnownFace
-	err := r.db.QueryRow(ctx, `
-		SELECT id, name, note, COALESCE(photo_path,''), is_blocked, enabled,
-		       COALESCE(honorific,''), COALESCE(telegram_chat_ids,''),
-		       COALESCE(tts_voice,''),
-		       created_at, updated_at, embedding IS NOT NULL
-		FROM known_faces WHERE lower(name) = lower($1)
-		ORDER BY created_at LIMIT 1`, name,
-	).Scan(&f.ID, &f.Name, &f.Note, &f.PhotoPath, &f.IsBlocked, &f.Enabled,
-		&f.Honorific, &f.TelegramChatIDs, &f.TTSVoice,
-		&f.CreatedAt, &f.UpdatedAt, &f.HasEmbedding)
+	f, err := scanFace(r.db.QueryRow(ctx, faceSelect+`
+		WHERE lower(f.name) = lower($1)
+		ORDER BY f.created_at LIMIT 1`, name))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -90,16 +99,7 @@ func (r *RecognitionRepo) GetFaceByName(ctx context.Context, name string) (*doma
 
 // GetFace возвращает одну запись справочника лиц.
 func (r *RecognitionRepo) GetFace(ctx context.Context, id uuid.UUID) (*domain.KnownFace, error) {
-	var f domain.KnownFace
-	err := r.db.QueryRow(ctx, `
-		SELECT id, name, note, COALESCE(photo_path,''), is_blocked, enabled,
-		       COALESCE(honorific,''), COALESCE(telegram_chat_ids,''),
-		       COALESCE(tts_voice,''),
-		       created_at, updated_at, embedding IS NOT NULL
-		FROM known_faces WHERE id = $1`, id,
-	).Scan(&f.ID, &f.Name, &f.Note, &f.PhotoPath, &f.IsBlocked, &f.Enabled,
-		&f.Honorific, &f.TelegramChatIDs, &f.TTSVoice,
-		&f.CreatedAt, &f.UpdatedAt, &f.HasEmbedding)
+	f, err := scanFace(r.db.QueryRow(ctx, faceSelect+` WHERE f.id = $1`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -114,11 +114,11 @@ func (r *RecognitionRepo) CreateFace(ctx context.Context, f *domain.KnownFace, e
 	return r.db.QueryRow(ctx, `
 		INSERT INTO known_faces
 		    (name, note, photo_path, embedding, is_blocked, enabled,
-		     honorific, telegram_chat_ids, tts_voice)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		     honorific, telegram_chat_ids, tts_voice, user_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 		RETURNING id, created_at, updated_at`,
 		f.Name, f.Note, nullIfEmpty(f.PhotoPath), embeddingToFloats(embedding),
-		f.IsBlocked, true, f.Honorific, f.TelegramChatIDs, f.TTSVoice,
+		f.IsBlocked, true, f.Honorific, f.TelegramChatIDs, f.TTSVoice, f.UserID,
 	).Scan(&f.ID, &f.CreatedAt, &f.UpdatedAt)
 }
 
@@ -157,6 +157,20 @@ func (r *RecognitionRepo) UpdateFace(ctx context.Context, id uuid.UUID, req doma
 	}
 	if req.Embedding != nil {
 		add("embedding", embeddingToFloats(req.Embedding))
+	}
+	// Пустая строка — отвязать лицо от пользователя (в базу пишем NULL),
+	// «не прислали поле» уже отсеяно указателем. Точно так же у номеров.
+	if req.UserID != nil {
+		raw := strings.TrimSpace(*req.UserID)
+		if raw == "" {
+			add("user_id", nil)
+		} else {
+			uid, err := uuid.Parse(raw)
+			if err != nil {
+				return fmt.Errorf("неверный идентификатор пользователя")
+			}
+			add("user_id", uid)
+		}
 	}
 
 	if len(sets) == 0 {
@@ -211,6 +225,18 @@ func (r *RecognitionRepo) MergeFaces(ctx context.Context, target uuid.UUID,
 		target, sources); err != nil {
 		return 0, fmt.Errorf("merge faces samples: %w", err)
 	}
+	// Привязка к пользователю переезжает на основную запись, если у неё
+	// своей нет: привязать могли дубль, а после объединения сценарий
+	// «пришла Катя» должен продолжать срабатывать.
+	if _, err := tx.Exec(ctx, `
+		UPDATE known_faces t
+		SET user_id = s.user_id, updated_at = now()
+		FROM known_faces s
+		WHERE t.id = $1 AND s.id = ANY($2)
+		  AND t.user_id IS NULL AND s.user_id IS NOT NULL`,
+		target, sources); err != nil {
+		return 0, fmt.Errorf("merge faces user: %w", err)
+	}
 
 	if _, err := tx.Exec(ctx,
 		`DELETE FROM known_faces WHERE id = ANY($1)`, sources); err != nil {
@@ -248,6 +274,18 @@ func (r *RecognitionRepo) MergePlates(ctx context.Context, target uuid.UUID,
 		WHERE matched_id = ANY($3)`, target, name, sources)
 	if err != nil {
 		return 0, fmt.Errorf("merge plates events: %w", err)
+	}
+
+	// То же, что у лиц: привязка дубля к пользователю не должна
+	// потеряться при объединении.
+	if _, err := tx.Exec(ctx, `
+		UPDATE known_plates t
+		SET user_id = s.user_id, updated_at = now()
+		FROM known_plates s
+		WHERE t.id = $1 AND s.id = ANY($2)
+		  AND t.user_id IS NULL AND s.user_id IS NOT NULL`,
+		target, sources); err != nil {
+		return 0, fmt.Errorf("merge plates user: %w", err)
 	}
 
 	if _, err := tx.Exec(ctx,
@@ -531,11 +569,15 @@ func (r *RecognitionRepo) GetRecognitionSettings(ctx context.Context) (*domain.R
 		// если оператор не хочет ошибочных марок в журнале.
 		Plates: domain.PlateRecognitionSettings{Threshold: 0.75, Region: "ru", SnapshotUnknown: true, AlertBlocked: true,
 			VehicleAttributes: true},
+		// Голос: включён по умолчанию — если эталонов нет, сравнение всё равно
+		// не найдёт совпадения. Порог 0.5 — середина между «один голос» и
+		// «разные голоса» по замеру на синтезе (см. VoiceRecognitionSettings).
+		Voices: domain.VoiceRecognitionSettings{Enabled: true, Threshold: 0.6},
 	}
 
 	rows, err := r.db.Query(ctx, `
 		SELECT key, value FROM server_settings
-		WHERE key IN ('face_recognition', 'plate_recognition')`)
+		WHERE key IN ('face_recognition', 'plate_recognition', 'voice_recognition')`)
 	if err != nil {
 		return nil, fmt.Errorf("get recognition settings: %w", err)
 	}
@@ -554,6 +596,10 @@ func (r *RecognitionRepo) GetRecognitionSettings(ctx context.Context) (*domain.R
 			}
 		case "plate_recognition":
 			if err := decodeJSON(raw, &out.Plates); err != nil {
+				return nil, err
+			}
+		case "voice_recognition":
+			if err := decodeJSON(raw, &out.Voices); err != nil {
 				return nil, err
 			}
 		}
@@ -576,10 +622,14 @@ func (r *RecognitionRepo) UpdateRecognitionSettings(ctx context.Context, req dom
 	if req.Plates != nil {
 		cur.Plates = *req.Plates
 	}
+	if req.Voices != nil {
+		cur.Voices = *req.Voices
+	}
 
 	for key, val := range map[string]any{
 		"face_recognition":  cur.Faces,
 		"plate_recognition": cur.Plates,
+		"voice_recognition": cur.Voices,
 	} {
 		if _, err := r.db.Exec(ctx, `
 			INSERT INTO server_settings (key, value, updated_at)

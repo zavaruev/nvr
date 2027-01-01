@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/nvr/backend/internal/domain"
+	"github.com/nvr/backend/internal/dvr"
 	"github.com/rs/zerolog/log"
 )
 
@@ -190,7 +191,13 @@ func (s *CameraScanner) Scan(ctx context.Context, req domain.ScanRequest) (*doma
 	// сами назвались по WS-Discovery, mDNS или через реестр соседей,
 	// находятся за полторы секунды. Их адреса добавляются к списку живых,
 	// и перебор подсети для них уже не нужен.
-	passive := s.discoverPassive(ctx)
+	// Адреса подсети нужны и для поиска регистраторов: широковещательный
+	// запрос режут некоторые коммутаторы, и тогда остаётся адресный перебор.
+	targets := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		targets = append(targets, ip.String())
+	}
+	passive := s.discoverPassive(ctx, targets)
 	if n := len(passive.ips()); n > 0 {
 		log.Info().Int("passive", n).Msg("устройства ответили сами — WS-Discovery, mDNS или реестр соседей")
 	}
@@ -276,7 +283,30 @@ func (s *CameraScanner) Scan(ctx context.Context, req domain.ScanRequest) (*doma
 			if hit != nil {
 				onvifHint = hit.ONVIFURL
 			}
+			// Регистратор Xiongmai — не камера: у него свои каналы и свой
+			// архив, и заводить его надо в разделе «Регистраторы». Опрос
+			// камерными протоколами для него пропускаем — он всё равно
+			// ничего не даст (веб-интерфейс у XM свой, ONVIF обычно нет),
+			// зато учётные данные подбираем: без входа регистратор не
+			// расскажет модель, прошивку и число каналов.
+			if hit != nil && hit.Recorder {
+				rec := cameraFromPassive(ipStr, hit)
+				if rec == nil {
+					rec = &domain.DiscoveredCamera{IP: ipStr}
+				}
+				s.probeRecorderCredentials(camCtx, rec, req.Username, req.Password)
+				rec.Online = true
+				if mac := s.getMAC(ipStr); mac != "" && rec.MAC == "" {
+					rec.MAC = mac
+				}
+				mu.Lock()
+				result.Cameras = append(result.Cameras, *rec)
+				mu.Unlock()
+				return
+			}
+
 			cam := s.probeCamera(camCtx, ipStr, req.Username, req.Password, onvifHint)
+
 			if cam == nil && hit != nil {
 				// Устройство назвалось само, но на протокольные запросы не
 				// ответило: закрыт HTTP, другие учётные данные или это вовсе
@@ -302,6 +332,67 @@ func (s *CameraScanner) Scan(ctx context.Context, req domain.ScanRequest) (*doma
 
 	log.Info().Int("found", result.Found).Str("subnet", req.Subnet).Msg("scan complete")
 	return result, nil
+}
+
+// probeRecorderCredentials подбирает учётные данные регистратора Xiongmai и
+// заодно узнаёт модель, прошивку и число каналов.
+//
+// Перебор тот же, что у камер: сканер для того и нужен, чтобы оператор не
+// вводил логин и пароль под каждое устройство вручную. Но здесь он ещё и
+// обязателен: модель и прошивку регистратор сообщает только после входа, а
+// без них карточка найденного устройства пустая.
+func (s *CameraScanner) probeRecorderCredentials(ctx context.Context, rec *domain.DiscoveredCamera,
+	hintUser, hintPass string) {
+	creds := make([]credentialPair, 0, len(defaultCredentialList)+5)
+	if hintUser != "" || hintPass != "" {
+		creds = append(creds, credentialPair{hintUser, hintPass})
+	}
+	// Заводские пары XM: у большинства регистраторов логин admin, пароль
+	// пустой или admin.
+	creds = append(creds,
+		credentialPair{"admin", ""},
+		credentialPair{"admin", "admin"},
+		credentialPair{"admin", "12345"},
+		credentialPair{"admin", "123456"},
+	)
+	creds = append(creds, defaultCredentialList...)
+
+	for _, cr := range creds {
+		if ctx.Err() != nil {
+			return
+		}
+		client, err := dvr.Open(dvr.Config{
+			Vendor:   dvr.VendorXiongmai,
+			Host:     rec.IP,
+			Port:     34567,
+			Username: cr.Username,
+			Password: cr.Password,
+			Timeout:  3 * time.Second,
+		})
+		if err != nil {
+			continue
+		}
+		info, err := client.Info(ctx)
+		client.Close()
+		if err != nil {
+			continue
+		}
+		rec.Username = cr.Username
+		rec.Password = cr.Password
+		if info.Model != "" {
+			rec.Model = info.Model
+		}
+		if info.Firmware != "" {
+			rec.Firmware = info.Firmware
+		}
+		if info.Serial != "" {
+			rec.Serial = info.Serial
+		}
+		if info.Channels > 0 {
+			rec.Channels = info.Channels
+		}
+		return
+	}
 }
 
 // subnetReachable проверяет, доходит ли сервер до подсети.
@@ -352,9 +443,13 @@ func (s *CameraScanner) subnetReachable(ctx context.Context, ipnet *net.IPNet, i
 	if limit > 5 {
 		limit = 5
 	}
-	for _, ip := range ips[1:limit] {
-		if check(ip) {
-			return true
+	// Срез с 1: подсеть из одного адреса (/31, /32) даёт пустой диапазон —
+	// без проверки это паника, а не пустой результат.
+	if limit > 1 {
+		for _, ip := range ips[1:limit] {
+			if check(ip) {
+				return true
+			}
 		}
 	}
 
@@ -1859,6 +1954,10 @@ type isapiDeviceInfo struct {
 	SerialNumber    string   `xml:"serialNumber"`
 	MacAddress      string   `xml:"macAddress"`
 	Manufacturer    string   `xml:"manufacturer"`
+	// DeviceType — вид устройства по мнению самого Hikvision: IPCamera,
+	// NVR, DVR. Нужен, чтобы регистратор не показывался в списке камерой:
+	// у NVR каналы свои, а «потока регистратора» не существует.
+	DeviceType string `xml:"deviceType"`
 }
 
 func (s *CameraScanner) probeHikvision(ctx context.Context, ip, username, password string) *domain.DiscoveredCamera {
@@ -1899,6 +1998,32 @@ func (s *CameraScanner) probeHikvision(ctx context.Context, ip, username, passwo
 	}
 	if cam.MAC == "" {
 		cam.MAC = s.getMAC(ip)
+	}
+
+	// Регистратор (NVR/DVR) — не камера: у него свои каналы и свой архив,
+	// и заводить его надо в разделе «Регистраторы». Потоков «у самого
+	// регистратора» нет — есть потоки каналов.
+	if deviceType := strings.TrimSpace(info.DeviceType); deviceType != "" &&
+		!strings.EqualFold(deviceType, "IPCamera") {
+		cam.DeviceType = domain.DeviceTypeRecorder
+		cam.Serial = info.SerialNumber
+		cam.MainStream = ""
+		cam.SubStream = ""
+		cam.Snapshot = ""
+		// Сколько каналов — по списку IP-каналов (InputProxy).
+		if body, ok := s.httpGetXML(ctx,
+			fmt.Sprintf("http://%s/ISAPI/ContentMgmt/InputProxy/channels", ip),
+			username, password); ok && body != nil {
+			var list struct {
+				Channels []struct {
+					ID int `xml:"id"`
+				} `xml:"InputProxyChannel"`
+			}
+			if xml.Unmarshal(append([]byte(`<?xml version="1.0"?>`), body...), &list) == nil {
+				cam.Channels = len(list.Channels)
+			}
+		}
+		return cam
 	}
 
 	// RTSP URL Hikvision: rtsp://ip:554/Streaming/Channels/101 (main), /102 (sub)

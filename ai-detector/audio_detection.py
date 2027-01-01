@@ -237,6 +237,24 @@ class YamNetClassifier:
         return events
 
 
+def encode_wav(pcm: np.ndarray, sample_rate: int = SAMPLE_RATE) -> bytes:
+    """PCM float32 (-1..1) → WAV 16-бит моно.
+
+    Нужен для прослушивания событий: браузер играет WAV без внешних
+    библиотек, а 16 кГц моно 16 бит — 32 КБ на секунду: короткая фраза
+    уезжает в событие одним куском и не требует отдельного запроса.
+    """
+    samples = np.clip(np.asarray(pcm, dtype=np.float32), -1.0, 1.0)
+    data = (samples * 32767.0).astype(np.int16)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(sample_rate)
+        w.writeframes(data.tobytes())
+    return buf.getvalue()
+
+
 def loudness_db(pcm: np.ndarray) -> float:
     """
     Средняя громкость фрагмента в дБFS (отрицательное число, 0 = предел).
@@ -264,10 +282,14 @@ class AudioCapture:
     Декодирование делает ffmpeg: он стабильно работает и уже есть в образе.
     """
 
-    def __init__(self, rtsp_url: str, sample_rate: int = SAMPLE_RATE):
+    def __init__(self, rtsp_url: str, sample_rate: int = SAMPLE_RATE, blocks=None):
         self.rtsp_url = rtsp_url
         self.sample_rate = sample_rate
         self._buffer: deque[float] = deque(maxlen=int(BUFFER_SECONDS * sample_rate))
+        # blocks — очередь, куда кладём блоки звука по 0.25 с: она нужна
+        # речевому конвейеру, которому нужен непрерывный поток, а не
+        # скользящее окно классификатора. None — никто не слушает.
+        self._blocks = blocks
         self._proc: Optional[subprocess.Popen] = None
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()
@@ -327,6 +349,19 @@ class AudioCapture:
                     samples /= 32768.0
                     with self._lock:
                         self._buffer.extend(samples.tolist())
+                    if self._blocks is not None:
+                        # Очередь полна — значит распознавание не успевает.
+                        # Старый блок выбрасываем: разбирать запоздавшие
+                        # фразы хуже, чем потерять одну.
+                        if self._blocks.full():
+                            try:
+                                self._blocks.get_nowait()
+                            except Exception:
+                                pass
+                        try:
+                            self._blocks.put_nowait(samples)
+                        except Exception:
+                            pass
             except Exception as e:
                 if not self._stop.is_set():
                     logger.warning(f"ошибка чтения звука {self.rtsp_url}: {e}")

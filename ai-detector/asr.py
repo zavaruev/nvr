@@ -162,6 +162,30 @@ class SpeechRecognizer:
         if samples.size == 0 or duration <= 0:
             raise ValueError("в записи нет звука")
 
+        result = self.transcribe_pcm(samples, language)
+        result["duration"] = round(float(duration), 2)
+        return result
+
+    def transcribe_pcm(self, samples, language: str | None = None) -> dict:
+        """Распознаёт речь из готовых сэмплов (моно float32 16 кГц).
+
+        Отдельно от transcribe: звук с камеры приходит потоком PCM, и
+        заворачивать фразу в OGG ради того, чтобы ffmpeg тут же разобрал её
+        обратно, — лишняя работа на каждой фразе.
+
+        Confidence — единица минус средняя вероятность «это не речь»
+        (no_speech_prob у Whisper). Это оценка «модель уверена, что тут
+        говорят», а не «процент правильности текста»: точности распознавания
+        Whisper числом не отдаёт.
+        """
+        if not self.available:
+            raise RuntimeError("модель распознавания речи не загружена")
+
+        if samples is None or len(samples) == 0:
+            raise ValueError("в записи нет звука")
+        samples = np.asarray(samples, dtype=np.float32)
+        duration = samples.size / float(SAMPLE_RATE)
+
         lang = language or self.language
         segments, info = self._model.transcribe(
             samples,
@@ -178,18 +202,24 @@ class SpeechRecognizer:
         )
 
         parts: list[str] = []
+        no_speech: list[float] = []
         for seg in segments:
             text = (seg.text or "").strip()
             if text:
                 parts.append(text)
+            p = getattr(seg, "no_speech_prob", None)
+            if p is not None:
+                no_speech.append(float(p))
 
-        # Уверенность не отдаём: у Whisper нет одной вероятности на фразу,
-        # а средняя по логарифмам в «проценты» не переводится. Бот опирается
-        # на пустоту текста, а не на придуманное число.
+        confidence = 0.0
+        if no_speech:
+            confidence = max(0.0, min(1.0, 1.0 - sum(no_speech) / len(no_speech)))
+
         return {
             "text": " ".join(parts).strip(),
             "language": getattr(info, "language", lang) or lang or "",
             "duration": round(float(duration), 2),
+            "confidence": round(confidence, 3),
         }
 
 

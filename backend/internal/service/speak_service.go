@@ -610,6 +610,23 @@ func streamG711(ctx context.Context, session *Backchannel, audio []byte) error {
 var fallbackPattern = regexp.MustCompile(`\{([a-z_]+)\|([^}]*)\}`)
 
 func RenderSpeakText(tpl string, vars map[string]string) string {
+	// Речь не читает переносы строк и лишние пробелы: склеиваем всё
+	// в одну строку, иначе паузы появляются посреди фразы.
+	return renderTemplate(tpl, vars, true)
+}
+
+// RenderNotifyText подставляет значения в шаблон текста уведомления.
+//
+// От RenderSpeakText отличается тем, что переносы строк сохраняются:
+// сообщение в мессенджере читают глазами, и несколько строк в нём
+// нормальны («Кто: …», «Куда: …»), а склеивание в одну строку сделало бы
+// текст нечитаемым.
+func RenderNotifyText(tpl string, vars map[string]string) string {
+	return renderTemplate(tpl, vars, false)
+}
+
+// renderTemplate — общая подстановка {name} и {name|запасное} в шаблон.
+func renderTemplate(tpl string, vars map[string]string, collapse bool) string {
 	if tpl == "" {
 		return ""
 	}
@@ -640,7 +657,9 @@ func RenderSpeakText(tpl string, vars map[string]string) string {
 	for _, k := range []string{"camera", "object", "name", "plate", "time", "detail", "card", "user"} {
 		out = strings.ReplaceAll(out, "{"+k+"}", "")
 	}
-	out = strings.Join(strings.Fields(out), " ")
+	if collapse {
+		out = strings.Join(strings.Fields(out), " ")
+	}
 	return strings.TrimSpace(out)
 }
 

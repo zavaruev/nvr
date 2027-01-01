@@ -31,6 +31,12 @@ func (s *faceSampleRepoStub) GetRecognitionSettings(context.Context) (*domain.Re
 		Enabled: true, Threshold: 0.5,
 	}}, nil
 }
+func (s *faceSampleRepoStub) VoiceEmbeddings(context.Context) (map[string][]float32, error) {
+	return nil, nil
+}
+func (s *faceSampleRepoStub) ListVoices(context.Context, bool) ([]domain.VoicePrint, error) {
+	return nil, nil
+}
 
 func TestMatchFaceUsesTheBestSample(t *testing.T) {
 	id := uuid.New()

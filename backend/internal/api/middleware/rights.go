@@ -148,6 +148,9 @@ var routeRules = []Rule{
 	{Prefix: "/api/v1/webhooks", Perm: domain.PermSettingsManage},
 	{Prefix: "/api/v1/rtsp", Perm: domain.PermSettingsManage},
 	{Prefix: "/api/v1/switches", Perm: domain.PermSwitchesManage},
+	// Регистраторы: карточка устройства, его каналы и диск. Как и у
+	// коммутаторов, право своё: это чужое устройство в сети, а не камера.
+	{Prefix: "/api/v1/recorders", Perm: domain.PermRecordersManage},
 
 	// Обновления сервера. Установка перезапускает контейнеры, поэтому право
 	// то же, что и на прочие настройки сервера, — отдельного разрешения не

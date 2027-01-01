@@ -299,27 +299,16 @@ func (s archiveSearch) where(alias string, nextArg int) (string, []any) {
 		nextArg = vehiclePlaceholder
 	}
 
-	// Марка и модель, переведённые моделью из русского запроса. Проверяем
-	// и метаданные, и признаки: первые есть всегда, вторые — когда атрибут
-	// прошёл настройку приёма и попал в поиск.
-	parsedVehicleConds := make([]string, 0, len(s.Vehicle))
-	parsedVehicleArgs := make([]any, 0, len(s.Vehicle))
-	parsedVehiclePlaceholder := nextArg
-	for _, word := range s.Vehicle {
-		if len([]rune(word)) < 2 {
-			continue
-		}
-		ph := strconv.Itoa(parsedVehiclePlaceholder)
-		parsedVehicleConds = append(parsedVehicleConds,
-			"(COALESCE("+alias+"metadata->>'vehicle_make','') ILIKE $"+ph+
-				" OR COALESCE("+alias+"metadata->>'vehicle_model','') ILIKE $"+ph+")")
-		parsedVehicleArgs = append(parsedVehicleArgs, "%"+word+"%")
-		parsedVehiclePlaceholder++
-	}
-	if len(parsedVehicleConds) > 0 {
-		anyParts = append(anyParts, "("+strings.Join(parsedVehicleConds, " AND ")+")")
-		args = append(args, parsedVehicleArgs...)
-		nextArg = parsedVehiclePlaceholder
+	// Марка и модель, переведённые моделью из русского запроса.
+	vehicleCond, vehicleArgs, vehicleNext := vehicleMatchCondition(alias, s.Vehicle, nextArg)
+	if vehicleCond != "" {
+		// В общий OR условие входит наравне с остальными: иначе строка с
+		// совпавшей маркой не прошла бы проверку OR, где подпись по-русски
+		// и текст заведомо не совпадают («тойота камри» против «Toyota
+		// Camry» в подписи).
+		anyParts = append(anyParts, vehicleCond)
+		args = append(args, vehicleArgs...)
+		nextArg = vehicleNext
 	}
 
 	// Имя или владельца из справочника ищем и по частям: оператор помнит
@@ -347,19 +336,42 @@ func (s archiveSearch) where(alias string, nextArg int) (string, []any) {
 	// к полнотекстовому индексу с русской морфологией — поэтому падежи
 	// совпадают.
 	captionPlaceholder := nextArg
-	anyParts = append(anyParts, "EXISTS (SELECT 1 FROM event_captions ec WHERE ec.event_id = "+
-		alias+"id AND ec.fts @@ websearch_to_tsquery('russian', $"+strconv.Itoa(captionPlaceholder)+"))")
+	anyParts = append(anyParts, captionMatchCondition(alias, captionPlaceholder))
 	args = append(args, s.Query)
 	nextArg++
 
 	condition := "(" + strings.Join(anyParts, " OR ") + ")"
+
+	// Марка или модель названа — это обязательное условие, а не «одна из
+	// трактовок»: оператор, пишущий «шкода октавия», хочет эту машину, а не
+	// всё, где эти слова встретились по отдельности. Без AND запрос
+	// «тойота камри» приносил полсотни кадров «по смыслу»: одна совпавшая
+	// подпись перебивала требование марки.
+	if vehicleCond != "" {
+		condition += " AND " + vehicleCond
+	}
 
 	// Цвет и класс вместе — цвет становится обязательным поверх всего
 	// остального: «красная машина» значит машина И красная. Один цвет
 	// без класса остаётся в общем OR, иначе запрос «красная» не нашёл бы
 	// ничего: слова «красная» в metadata.color нет, там лежит «red».
 	if classPlaceholder >= 0 && colorPlaceholder >= 0 {
-		condition += " AND " + colorMatchCondition(alias, colorPlaceholder)
+		colorCond := colorMatchCondition(alias, colorPlaceholder)
+		if hasVehicleClass(s.Classes) {
+			// Цвет машины по пикселям ошибается: бордовая на пасмурном
+			// кадре у классификатора становится pink, и запрос «красная
+			// машина» её терял. Подпись кадра — то же описание словами
+			// оператора («Красная машина на улице»), поэтому считаем её
+			// подтверждением цвета. Класс при этом обязателен: иначе
+			// цвет «подтвердил» бы человек из кадра, где машина просто
+			// упомянута в подписи.
+			if byCaption := colorCaptionCondition(alias, s.Colors, s.Classes); byCaption != "" {
+				colorCond = "(" + colorCond + " OR (" +
+					alias + "object_class = ANY($" + strconv.Itoa(classPlaceholder) + ") AND " +
+					byCaption + "))"
+			}
+		}
+		condition += " AND " + colorCond
 	}
 
 	// Кузов обязателен всегда, даже без класса: слово «седан» названо —
@@ -372,20 +384,147 @@ func (s archiveSearch) where(alias string, nextArg int) (string, []any) {
 	return " AND " + condition, args
 }
 
+// vehicleColorClasses — классы транспорта, у которых цвет половины выреза
+// ничего не говорит о цвете объекта.
+//
+// Половины придуманы для одежды человека (верх — платье, низ — брюки), а у
+// машины рамка прямоугольная и захватывает фон: 29.12.2026 в верхнюю
+// половину серой машины попал бордовый забор (color_top=red), в нижнюю
+// половину чёрной — стоп-сигнал (color_bottom=red). После этого запрос
+// «красная машина» показывал кадры, где красных машин нет вовсе. Цвет
+// машины берём целиком: metadata.color, metadata.vehicle_color и признаки
+// color/vehicle_color.
+var vehicleColorClasses = []string{"car", "truck", "bus", "motorcycle", "bicycle", "plate"}
+
+// hasVehicleClass сообщает, есть ли среди классов запроса транспорт.
+func hasVehicleClass(classes []string) bool {
+	for _, class := range classes {
+		for _, vehicle := range vehicleColorClasses {
+			if class == vehicle {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// captionMatchCondition — условие «подпись кадра совпала с запросом».
+//
+// Русская морфология в индексе: падежи и окончания оператора и описания
+// кадра сходятся без ручного подбора слов.
+func captionMatchCondition(alias string, placeholder int) string {
+	return "EXISTS (SELECT 1 FROM event_captions ec WHERE ec.event_id = " +
+		alias + "id AND ec.fts @@ websearch_to_tsquery('russian', $" +
+		strconv.Itoa(placeholder) + "))"
+}
+
+// colorCaptionCondition — условие «в подписи кадра цвет назван применительно
+// к объекту этого класса».
+//
+// Сравнивается не вся фраза оператора, а слова цвета (и класса) — «красная
+// машина ваз 2110» должна находить кадр «Красная машина на улице», хотя
+// слов «ваз 2110» в подписи нет. Слова склеены в пару через <-> (рядом в
+// тексте, в любом порядке): запрос «красная машина» подтверждается кадром
+// «Красная машина на улице», но не «женщина с красным пакетом рядом с
+// машиной» — там красный относится к пакету, а не к машине.
+func colorCaptionCondition(alias string, colors, classes []string) string {
+	pairs := make([]string, 0, 8)
+	for _, color := range colors {
+		for _, known := range archiveColorWords {
+			if known.name != color {
+				continue
+			}
+			for _, colorStem := range known.stems {
+				for _, classStem := range classCaptionStems(classes) {
+					colorWord := tsqueryStem(colorStem)
+					classWord := tsqueryStem(classStem)
+					pairs = append(pairs,
+						"("+colorWord+" <-> "+classWord+")",
+						"("+classWord+" <-> "+colorWord+")")
+				}
+			}
+		}
+	}
+	if len(pairs) == 0 {
+		return ""
+	}
+	return "EXISTS (SELECT 1 FROM event_captions cf WHERE cf.event_id = " + alias +
+		"id AND cf.fts @@ to_tsquery('russian', '" + strings.Join(pairs, " | ") + "'))"
+}
+
+// classCaptionStems — стемы, которыми в подписи называют класс объекта.
+//
+// Берутся из того же словаря, что и разбор запроса: подпись пишет
+// «машина» там, где оператор пишет «автомобиль».
+func classCaptionStems(classes []string) []string {
+	out := make([]string, 0, len(classes)*3)
+	for _, synonym := range archiveSynonyms {
+		for _, class := range classes {
+			if synonym.class != class {
+				continue
+			}
+			out = append(out, synonym.stems...)
+		}
+	}
+	return out
+}
+
+// tsqueryStem — стем для to_tsquery.
+//
+// Кавычка в tsquery сломала бы весь запрос, а в словаре стемов их нет:
+// подстраховка на случай правки словаря.
+func tsqueryStem(stem string) string {
+	return strings.ReplaceAll(stem, "'", "''")
+}
+
+// vehicleMatchCondition — условие «марка или модель машины совпала».
+//
+// Слова проверяются каждое отдельно: «шкода октавия» — это шкода И октавия,
+// а не подстрока «шкода октавия» в одном поле. Источник один — metadata:
+// поля vehicle_make и vehicle_model пишет движок mm2, а в event_attributes
+// их нет (туда попадают только признаки, разрешённые настройкой приёма).
+//
+// Возвращает фрагмент, аргументы и номер следующего плейсхолдера: тем же
+// условием пользуется векторная выдача — без него «шкода октавия» приносила
+// бы полсотни машин, похожих по вектору, но другой марки.
+func vehicleMatchCondition(alias string, words []string, nextArg int) (string, []any, int) {
+	conds := make([]string, 0, len(words))
+	args := make([]any, 0, len(words))
+	for _, word := range words {
+		if len([]rune(word)) < 2 {
+			continue
+		}
+		ph := strconv.Itoa(nextArg)
+		conds = append(conds,
+			"(COALESCE("+alias+"metadata->>'vehicle_make','') ILIKE $"+ph+
+				" OR COALESCE("+alias+"metadata->>'vehicle_model','') ILIKE $"+ph+")")
+		args = append(args, "%"+word+"%")
+		nextArg++
+	}
+	if len(conds) == 0 {
+		return "", nil, nextArg
+	}
+	return "(" + strings.Join(conds, " AND ") + ")", args, nextArg
+}
+
 // colorMatchCondition собирает условие «цвет совпал» по всем источникам.
 //
 // Цвет хранится в двух местах: metadata.color — общий доминирующий цвет
 // выреза, и event_attributes — цвет верхней и нижней половины объекта.
 // Без второго «красное платье» находилось только когда красного было
 // больше половины всего выреза: тёмные брюки и фон перебивали платье.
+// Половины же для транспорта отключены — см. vehicleColorClasses.
 // alias — префикс колонок ("e." или ""), placeholder — номер аргумента.
 func colorMatchCondition(alias string, placeholder int) string {
 	ref := "$" + strconv.Itoa(placeholder) + "::text[]"
+	vehicleList := "'{" + strings.Join(vehicleColorClasses, ",") + "}'::text[]"
 	return "(" + alias + "metadata->>'color' = ANY(" + ref + ")" +
 		" OR " + alias + "metadata->>'vehicle_color' = ANY(" + ref + ")" +
 		" OR EXISTS (SELECT 1 FROM event_attributes ca WHERE ca.event_id = " +
-		alias + "id AND ca.name IN ('color', 'color_top', 'color_bottom', 'vehicle_color')" +
-		" AND ca.value = ANY(" + ref + ")))"
+		alias + "id AND ca.value = ANY(" + ref + ")" +
+		" AND (ca.name IN ('color', 'vehicle_color')" +
+		" OR (ca.name IN ('color_top', 'color_bottom')" +
+		" AND COALESCE(" + alias + "object_class, '') <> ALL(" + vehicleList + ")))))"
 }
 
 // kindMatchCondition собирает условие «тип кузова совпал» по источникам.

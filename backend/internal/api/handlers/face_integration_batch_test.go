@@ -81,6 +81,12 @@ func (r *batchRepo) ListPlates(context.Context, bool) ([]domain.KnownPlate, erro
 func (r *batchRepo) GetRecognitionSettings(context.Context) (*domain.RecognitionSettings, error) {
 	return &domain.RecognitionSettings{Faces: domain.FaceRecognitionSettings{Enabled: true, Threshold: 0.35}}, nil
 }
+func (r *batchRepo) VoiceEmbeddings(context.Context) (map[string][]float32, error) {
+	return nil, nil
+}
+func (r *batchRepo) ListVoices(context.Context, bool) ([]domain.VoicePrint, error) {
+	return nil, nil
+}
 
 type storageStub struct {
 	deleted []string

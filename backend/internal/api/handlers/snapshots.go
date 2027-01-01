@@ -143,3 +143,51 @@ func (h *SnapshotHandler) GetACS(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "private, max-age=86400")
 	w.Write(data)
 }
+
+// AudioClip отдаёт звук события аудиодетекции (WAV).
+// GET /api/v1/audio/events/{id}/clip?jwt=<token>
+//
+// Вне JWT-группы по той же причине, что и снимок: звук проигрывается тегом
+// <audio>, который не передаёт заголовок Authorization, и токен идёт в
+// query. Право на камеру проверяет guard — как у снимка.
+func (h *SnapshotHandler) AudioClip(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid id"})
+		return
+	}
+
+	var clipPath *string
+	var cameraID uuid.UUID
+	if err := h.db.QueryRow(r.Context(),
+		`SELECT camera_id, clip_path FROM audio_events WHERE id = $1`, id).
+		Scan(&cameraID, &clipPath); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "event not found"})
+		return
+	}
+	if !h.guard.Allows(r, cameraID) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "event not found"})
+		return
+	}
+	if clipPath == nil || *clipPath == "" {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "clip not saved for this event"})
+		return
+	}
+	if h.storage == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "storage unavailable"})
+		return
+	}
+
+	data, _, err := h.storage.ReadStoredFile(r.Context(), *clipPath)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "clip file not found"})
+		return
+	}
+
+	// WAV 16 кГц моно: браузер играет его во всех распространённых сборках,
+	// а формат файла фиксирован детектором (см. audio_detection.encode_wav).
+	w.Header().Set("Content-Type", "audio/wav")
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("Cache-Control", "private, max-age=86400")
+	w.Write(data)
+}

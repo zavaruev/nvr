@@ -29,14 +29,17 @@ type VoiceService struct {
 	threshold float64
 
 	mu      sync.RWMutex
-	entries []voiceEntry
+	entries []voiceCardEntry
 	at      time.Time
 	// gen растёт при инвалидации: refresh, начатый до записи сэмпла, не должен
 	// отметить кэш свежим после неё -- иначе новый голос невидим до TTL.
 	gen uint64
 }
 
-type voiceEntry struct {
+// voiceCardEntry — голос картотеки в кэше вместе с вектором. Имя отличено
+// от апстримного voiceEntry (эталоны голосов в RecognitionService) — это
+// два разных справочника в одном пакете.
+type voiceCardEntry struct {
 	id        uuid.UUID
 	name      string
 	blocked   bool
@@ -68,7 +71,7 @@ func (s *VoiceService) MatchVoice(_ context.Context, embedding []float32) domain
 		return domain.MatchResult{Type: domain.MatchUnknown}
 	}
 
-	var best *voiceEntry
+	var best *voiceCardEntry
 	bestSim := 0.0
 	for i := range entries {
 		e := &entries[i]
@@ -129,7 +132,7 @@ func (s *VoiceService) Invalidate() {
 	s.mu.Unlock()
 }
 
-func (s *VoiceService) load() []voiceEntry {
+func (s *VoiceService) load() []voiceCardEntry {
 	s.mu.RLock()
 	expired := time.Since(s.at) > s.cacheTTL
 	entries := s.entries
@@ -140,7 +143,7 @@ func (s *VoiceService) load() []voiceEntry {
 	return s.refresh()
 }
 
-func (s *VoiceService) refresh() []voiceEntry {
+func (s *VoiceService) refresh() []voiceCardEntry {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -163,13 +166,13 @@ func (s *VoiceService) refresh() []voiceEntry {
 		samples = map[string][][]float32{}
 	}
 
-	entries := make([]voiceEntry, 0, len(faces))
+	entries := make([]voiceCardEntry, 0, len(faces))
 	for _, f := range faces {
 		for _, emb := range samples[f.ID.String()] {
 			if len(emb) == 0 {
 				continue
 			}
-			entries = append(entries, voiceEntry{
+			entries = append(entries, voiceCardEntry{
 				id: f.ID, name: f.Name, blocked: f.IsBlocked,
 				embedding: emb, norm: vectorNorm(emb),
 			})

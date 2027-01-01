@@ -35,9 +35,11 @@ type voiceSampleRepo interface {
 	VoiceSampleCounts(ctx context.Context) (map[string]int, error)
 }
 
-// voiceEmbedder считает вектор говорящего: реализуется NATS-клиентом,
-// который спрашивает ai-detector.
-type VoiceEmbedder interface {
+// voiceCardEmbedder считает вектор говорящего для голосовой картотеки:
+// реализуется NATS-клиентом, который спрашивает ai-detector. Имя отличено
+// от апстримного handlers.VoiceEmbedder (эталон голоса из файла) — сигнатуры
+// разные и в одном пакете не уживаются.
+type VoiceCardEmbedder interface {
 	Embed(ctx context.Context, raw []byte, pcm16 bool, sampleRate int) (domain.VoiceEmbedReply, error)
 }
 
@@ -52,7 +54,7 @@ type VoiceMatcher interface {
 // идентификация и совместимый с identity фасад профилей.
 type VoiceRegistryHandler struct {
 	repo     voiceSampleRepo
-	embedder VoiceEmbedder
+	embedder VoiceCardEmbedder
 	voices   VoiceMatcher
 
 	maxSamples  int
@@ -63,7 +65,7 @@ type VoiceRegistryHandler struct {
 	maxClip     float64
 }
 
-func NewVoiceRegistryHandler(repo voiceSampleRepo, embedder VoiceEmbedder, voices VoiceMatcher) *VoiceRegistryHandler {
+func NewVoiceRegistryHandler(repo voiceSampleRepo, embedder VoiceCardEmbedder, voices VoiceMatcher) *VoiceRegistryHandler {
 	return &VoiceRegistryHandler{
 		repo:        repo,
 		embedder:    embedder,

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
-  facesAPI, voicesAPI,
+  facesAPI, voiceCardAPI,
   type KnownFace, type VoiceSample,
 } from '../api/client'
 import { useAsync } from '../hooks/useApi'
@@ -85,7 +85,7 @@ export default function PeoplePage() {
 
   const loadVoices = async (faceID: string) => {
     try {
-      const reply = await voicesAPI.samples(faceID)
+      const reply = await voiceCardAPI.samples(faceID)
       setVoiceSamples(reply.data.samples)
     } catch {
       // Человек без голосовых сэмплов -- норма, а не ошибка страницы.
@@ -154,7 +154,7 @@ export default function PeoplePage() {
     if (!draft?.id || voiceFiles.length === 0) return
     setVoiceBusy(true)
     try {
-      const reply = await voicesAPI.enroll(draft.id, voiceFiles)
+      const reply = await voiceCardAPI.enroll(draft.id, voiceFiles)
       // Отклонённые файлы -- не ошибка запроса: показываем итог, чтобы
       // оператор видел, почему часть записей не попала в галерею.
       success(t('peoplePage.voiceAccepted', {
@@ -174,7 +174,7 @@ export default function PeoplePage() {
   const removeVoiceSample = async (sample: VoiceSample) => {
     if (!draft?.id) return
     try {
-      await voicesAPI.deleteSample(draft.id, sample.id)
+      await voiceCardAPI.deleteSample(draft.id, sample.id)
       success(t('peoplePage.voiceDeleted'))
       await loadVoices(draft.id)
       await refetch()

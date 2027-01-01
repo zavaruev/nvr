@@ -29,6 +29,7 @@ import IntercomAccountPage from './pages/IntercomAccountPage'
 import AccessPage from './pages/AccessPage'
 import PlansPage from './pages/PlansPage'
 import SwitchesPage from './pages/SwitchesPage'
+import RecordersPage from './pages/RecordersPage'
 import SettingsPage from './pages/SettingsPage'
 import NotificationsPage from './pages/NotificationsPage'
 import TelegramBotPage from './pages/TelegramBotPage'
@@ -320,6 +321,17 @@ export default function App() {
                   element={
                     <RequirePermission perm="switches.manage">
                       <SwitchesPage />
+                    </RequirePermission>
+                  }
+                />
+                {/* Регистраторы — рядом с коммутаторами: тоже устройства в
+                    сети, только со своими каналами и диском. Отсюда канал
+                    подключается камерой сервера. */}
+                <Route
+                  path="/recorders"
+                  element={
+                    <RequirePermission perm="recorders.manage">
+                      <RecordersPage />
                     </RequirePermission>
                   }
                 />

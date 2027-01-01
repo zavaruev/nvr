@@ -157,6 +157,17 @@ type SecurityRule struct {
 	// чтений, и открывать ворота на каждое чтение нельзя. Ноль — пауза
 	// только общая (CooldownSec) на камеру.
 	PlateCooldownSec int `json:"plate_cooldown_sec"`
+	// SpeechPatterns — условие по словам: стоп-слово или фраза, которую
+	// надо услышать («караул», «открой калитку»). Сравнение по словам и
+	// без учёта регистра, «*» внутри слова — любая его часть. Пусто —
+	// условия по словам нет (сценарий по речи сработает на любую фразу).
+	SpeechPatterns []string `json:"speech_patterns"`
+	// RequireFaceSec — «и владельца в кадре»: сколько секунд назад на этой
+	// же камере должно быть распознано известное лицо (то же, что у
+	// владельца голоса, если он известен). Ноль — лицо не проверяется.
+	// Нужно для голосовых команд на дверь: голос можно записать, и одному
+	// голосу открытие двери доверять нельзя.
+	RequireFaceSec int `json:"require_face_sec"`
 	// AnyMode — выполнять правило в любом режиме охраны, включая «снято
 	// с охраны»: открытие ворот по своему номеру — сценарий, а не реакция
 	// на тревогу, и работает независимо от того, стоит ли объект на охране.
@@ -176,10 +187,26 @@ type SecurityRule struct {
 	// «заехал во двор» и «выехал со двора» на одной камере.
 	Directions []string `json:"directions"`
 	// UserIDs — пользователи сервера, к которым привязан распознанный номер
-	// в справочнике номеров. Пусто — любой. Условие отвечает на «приехал
-	// пользователь Катя», не требуя перечислять её номера шаблонами: связь
-	// номера с учётной записью ведётся в справочнике номеров.
+	// в справочнике номеров или лицо в справочнике лиц. Пусто — любой.
+	// Условие отвечает на «приехал пользователь Катя» / «пришла Катя»,
+	// не требуя перечислять её номера шаблонами: связь ведётся в справочниках.
 	UserIDs []uuid.UUID `json:"user_ids"`
+	// FaceIDs — конкретные лица из справочника лиц, по которым работает
+	// сценарий. Пусто — не важно. Сравниваются идентификаторы, а не имена:
+	// лицо могут переименовать или объединить дубль, а сценарий не должен
+	// из-за этого перестать срабатывать. Условие работает только для
+	// опознанных событий: нераспознанное лицо ни к какой записи не привязано.
+	FaceIDs []uuid.UUID `json:"face_ids"`
+	// MinSimilarity — минимальная похожесть совпадения со справочником
+	// (0..1); ноль — условие не задано. Нужно там, где по одному факту
+	// совпадения решение принимать нельзя: 30.12.2026 «himik лицо» открыл
+	// калитку по чужому человеку с похожестью 0.40 при общем пороге 0.3.
+	// У события без опознанной записи (unknown) условие не выполнено.
+	MinSimilarity float64 `json:"min_similarity"`
+	// MinConfidence — минимальная уверенность детекции события (0..1);
+	// ноль — не проверять. У лица это оценка детектора лиц (та самая,
+	// что лежит в confidence события), у объекта — детектора объектов.
+	MinConfidence float64 `json:"min_confidence"`
 	// Weekdays — дни недели, в которые сценарий работает; 0 = воскресенье …
 	// 6 = суббота. Пусто — все дни.
 	Weekdays []int `json:"weekdays"`
@@ -203,6 +230,64 @@ type SecurityRule struct {
 	// LastTriggerDetail — камера и что распознали при последнем
 	// срабатывании. Пусто у правил, сработавших до появления счётчика.
 	LastTriggerDetail string `json:"last_trigger_detail,omitempty"`
+}
+
+// SecurityRuleHit — одна сработка сценария: когда, по какому кадру и что
+// сценарий сделал.
+//
+// Событие хранится ссылкой, а не копией: снимок, класс и подпись уже есть
+// в журнале событий, и дублировать их значит платить за историю втрое.
+// EventID пуст у события СКУД — снимка там нет.
+type SecurityRuleHit struct {
+	ID          int64     `json:"id"`
+	RuleID      uuid.UUID `json:"rule_id"`
+	RuleName    string    `json:"rule_name"`
+	At          time.Time `json:"at"`
+	CameraID    uuid.UUID `json:"camera_id,omitempty"`
+	CameraName  string    `json:"camera_name"`
+	EventID     string    `json:"event_id,omitempty"`
+	ObjectClass string    `json:"object_class,omitempty"`
+	MatchedID   uuid.UUID `json:"matched_id,omitempty"`
+	MatchedName string    `json:"matched_name,omitempty"`
+	PlateText   string    `json:"plate_text,omitempty"`
+	// Similarity — похожесть совпадения со справочником (0 — совпадения не
+	// было либо источник его не считает: у СКУД и у внешних сигналов).
+	Similarity float64 `json:"similarity"`
+	// Confidence — уверенность детекции события (0 у СКУД и внешних).
+	Confidence float64 `json:"confidence"`
+	// Detail — краткая подробность срабатывания («домофон · himik»).
+	Detail string `json:"detail"`
+	// Actions — что выполнил сценарий: ключ — действие (speak, open_door,
+	// notify, record, ptz, http, home_assistant), значение — подробность
+	// (текст фразы, дверь, канал). Пустая карта — действий не было.
+	Actions map[string]string `json:"actions"`
+	// SnapshotURL — ссылка на снимок события; пусто, если события нет.
+	SnapshotURL string    `json:"snapshot_url,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// SecurityRuleReject — пропущенное событие сценария: событие подходило
+// правилу по всем условиям, но не прошло числовой порог уверенности или
+// похожести либо попало в паузу.
+//
+// Живёт только в памяти движка (не в базе): вопрос «почему лицо распознали,
+// а сценарий не сработал» задают сразу после события, и хранить ради него
+// поток чужих событий в базе незачем. Detail — готовая строка с числами:
+// «похожесть 0.45 ниже порога 0.50».
+type SecurityRuleReject struct {
+	RuleID      uuid.UUID `json:"rule_id"`
+	RuleName    string    `json:"rule_name"`
+	At          time.Time `json:"at"`
+	CameraID    uuid.UUID `json:"camera_id,omitempty"`
+	CameraName  string    `json:"camera_name,omitempty"`
+	EventID     uuid.UUID `json:"event_id,omitempty"`
+	ObjectClass string    `json:"object_class,omitempty"`
+	MatchedID   uuid.UUID `json:"matched_id,omitempty"`
+	MatchedName string    `json:"matched_name,omitempty"`
+	PlateText   string    `json:"plate_text,omitempty"`
+	Similarity  float64   `json:"similarity"`
+	Confidence  float64   `json:"confidence"`
+	Detail      string    `json:"detail"`
 }
 
 // SecurityActions — что сделать при срабатывании.
@@ -301,9 +386,41 @@ type SecuritySpeakAction struct {
 
 // SecurityNotifyAction — уведомление (push, Telegram).
 type SecurityNotifyAction struct {
-	// Detail — текст события. Пусто — соберётся из события.
+	// Detail — текст события. Пусто — соберётся из события. Понимает те же
+	// подстановки, что и фраза озвучки: {camera}, {object}, {name}, {user},
+	// {plate}, {time}, {detail}, {card}.
 	Detail string `json:"detail,omitempty"`
+	// Channels — каналы доставки: telegram, max, push. Пусто — во все
+	// включённые каналы по их правилам (как было раньше): сценарий не
+	// спорит с настройками каналов, а лишь добавляет событие в их поток.
+	// Явно перечисленные каналы — решение сценария: уведомление уйдёт в них
+	// даже если тип события выключен в фильтрах канала — оператор настроил
+	// его здесь осознанно.
+	Channels []string `json:"channels,omitempty"`
+	// Attachment — что прикрепить к уведомлению: text — только текст,
+	// snapshot — снимок события, clip — видео события. Пусто — как
+	// настроено у канала. В мобильное приложение файл не прикрепляется
+	// (там только текст и переход на событие), поэтому для push выбор
+	// вложения ни на что не влияет.
+	Attachment string `json:"attachment,omitempty"`
 }
+
+// Допустимые значения SecurityNotifyAction.Attachment.
+//
+// Пустая строка означает «как настроено у канала» и замены не даёт:
+// сценарий может ничего не указывать и вести себя как раньше.
+const (
+	NotifyAttachText     = "text"
+	NotifyAttachSnapshot = "snapshot"
+	NotifyAttachClip     = "clip"
+)
+
+// Допустимые значения SecurityNotifyAction.Channels.
+const (
+	NotifyChannelTelegram = "telegram"
+	NotifyChannelMax      = "max"
+	NotifyChannelPush     = "push"
+)
 
 // SecurityPTZAction — поворот камеры в пресет.
 type SecurityPTZAction struct {

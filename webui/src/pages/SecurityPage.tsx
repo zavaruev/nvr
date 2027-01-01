@@ -838,12 +838,19 @@ function RulesCard({ modes, zones, cameras, canManage }: {
         object_classes: draft.object_classes,
         match_types: draft.match_types,
         plate_patterns: draft.plate_patterns,
+        // Шаблоны слов едут обратно тем же значением: их правит страница
+        // «Сценарии», и сохранение из «Охраны» не должно их стирать.
+        speech_patterns: draft.speech_patterns || [],
+        require_face_sec: draft.require_face_sec || 0,
         plate_cooldown_sec: draft.plate_cooldown_sec,
         any_mode: draft.any_mode,
         camera_ids: draft.camera_ids,
         colors: draft.colors,
         directions: draft.directions,
         user_ids: draft.user_ids,
+        face_ids: draft.face_ids,
+        min_similarity: draft.min_similarity || 0,
+        min_confidence: draft.min_confidence || 0,
         weekdays: draft.weekdays,
         time_from: draft.time_from,
         time_to: draft.time_to,
@@ -875,8 +882,12 @@ function RulesCard({ modes, zones, cameras, canManage }: {
   const empty = (): SecurityRule => ({
     id: '', name: '', mode_codes: [], zone_ids: [], source: 'detection',
     object_classes: [], match_types: [],
-    plate_patterns: [], plate_cooldown_sec: 0, any_mode: false,
-    camera_ids: [], colors: [], directions: [], user_ids: [], weekdays: [], time_from: '', time_to: '',
+    plate_patterns: [], speech_patterns: [], require_face_sec: 0, plate_cooldown_sec: 0, any_mode: false,
+    camera_ids: [], colors: [], directions: [], user_ids: [], face_ids: [], weekdays: [], time_from: '', time_to: '',
+    // Пороги уверенности задаются на странице «Сценарии»: здесь они только
+    // едут обратно тем же значением, иначе сохранение из «Охраны» стёрло бы
+    // порог, выставленный в сценарии.
+    min_similarity: 0, min_confidence: 0,
     actions: { record: { pre_sec: 10, post_sec: 30 } },
     cooldown_sec: 60, active: true, created_at: '',
   })

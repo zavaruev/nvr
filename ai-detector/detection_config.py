@@ -104,11 +104,18 @@ class DetectionConfig:
     # Какие звуковые события искать. Пусто — искать все поддерживаемые.
     audio_events: list[str] = field(default_factory=list)
     audio_threshold: float = 0.5
-    # Idle: путь звука в go2rtc — <cameraID>_audio. Нужен для подключения.
+    # Распознавание речи (Whisper) — отдельный флаг от детекции звука:
+    # Whisper дороже классификатора и нужен там, где микрофон рядом с
+    # говорящим (домофон, вход), а не на всех камерах сразу.
+    speech_enabled: bool = False
 
     @property
     def wants_audio(self) -> bool:
         return self.audio_enabled
+
+    @property
+    def wants_speech(self) -> bool:
+        return self.speech_enabled
 
     @property
     def wants_objects(self) -> bool:
@@ -233,7 +240,8 @@ class DetectionConfigStore:
                            COALESCE(d.vehicle_attributes, false) AS vehicle_attributes,
                            COALESCE(a.enabled AND a.detect_audio, false) AS audio_enabled,
                            COALESCE(a.audio_events, ARRAY[]::text[]) AS audio_events,
-                           COALESCE(a.audio_threshold, 0.5) AS audio_threshold
+                           COALESCE(a.audio_threshold, 0.5) AS audio_threshold,
+                           COALESCE(a.detect_speech, false) AS speech_enabled
                     FROM detection_settings d
                     LEFT JOIN audio_settings a ON a.camera_id = d.camera_id
                 """)
@@ -275,6 +283,7 @@ class DetectionConfigStore:
                         audio_enabled=bool(row.get("audio_enabled")),
                         audio_events=list(row.get("audio_events") or []),
                         audio_threshold=float(row.get("audio_threshold") or 0.5),
+                        speech_enabled=bool(row.get("speech_enabled")),
                     )
                 return out
 

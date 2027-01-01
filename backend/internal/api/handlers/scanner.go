@@ -19,6 +19,12 @@ type ScannerHandler struct {
 	// заведённая абонентом, показывалась в сканере новой — и оператор
 	// создавал второй абонент с тем же номером.
 	sipRepo *postgres.SipRepo
+	// recorders — сверка найденных регистраторов с заведёнными.
+	//
+	// Регистраторы живут в своей таблице, а не среди камер: без сверки уже
+	// заведённый регистратор показывался бы в сканере новым, и оператор
+	// заводил бы его второй раз.
+	recorders *postgres.RecorderRepo
 }
 
 func NewScannerHandler(scanner *service.CameraScanner) *ScannerHandler {
@@ -29,6 +35,40 @@ func NewScannerHandler(scanner *service.CameraScanner) *ScannerHandler {
 func (h *ScannerHandler) WithSipAccounts(repo *postgres.SipRepo) *ScannerHandler {
 	h.sipRepo = repo
 	return h
+}
+
+// WithRecorders подключает сверку регистраторов с уже заведёнными.
+func (h *ScannerHandler) WithRecorders(repo *postgres.RecorderRepo) *ScannerHandler {
+	h.recorders = repo
+	return h
+}
+
+// markKnownRecorders помечает регистраторы, которые уже заведены в системе.
+func (h *ScannerHandler) markKnownRecorders(ctx context.Context, result *domain.ScanResult) {
+	if h.recorders == nil || result == nil || len(result.Cameras) == 0 {
+		return
+	}
+	list, err := h.recorders.List(ctx)
+	if err != nil {
+		// Сверка — дополнение к списку: без неё страница остаётся полезной.
+		return
+	}
+	byHost := make(map[string]string, len(list))
+	for _, rec := range list {
+		if rec.Host != "" {
+			byHost[rec.Host] = rec.ID.String()
+		}
+	}
+	for i := range result.Cameras {
+		cam := &result.Cameras[i]
+		if cam.DeviceType != domain.DeviceTypeRecorder {
+			continue
+		}
+		if id, ok := byHost[cam.IP]; ok {
+			cam.AlreadyAdded = true
+			cam.AddedID = id
+		}
+	}
 }
 
 // markKnownIntercoms помечает домофоны, которые уже заведены абонентами SIP.
@@ -85,6 +125,7 @@ func (h *ScannerHandler) Scan(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		h.markKnownIntercoms(r.Context(), merged)
+		h.markKnownRecorders(r.Context(), merged)
 		writeJSON(w, http.StatusOK, merged)
 		return
 	}
@@ -96,6 +137,7 @@ func (h *ScannerHandler) Scan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.markKnownIntercoms(r.Context(), result)
+	h.markKnownRecorders(r.Context(), result)
 	writeJSON(w, http.StatusOK, result)
 }
 

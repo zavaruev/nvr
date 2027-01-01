@@ -1,9 +1,11 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { useNavigate } from 'react-router-dom'
 import {
   scannerAPI,
   camerasAPI,
   sipAPI,
+  recordersAPI,
   type DiscoveredCamera,
   type ScanResult,
   type StreamProbeResult,
@@ -12,11 +14,12 @@ import {
 } from '../api/client'
 import { useToast } from '../context/ToastContext'
 import { streamProbeText } from '../utils/streamProbe'
-import { Search, Wifi, Plus, Check, Loader2, Camera, PlugZap, Volume2, VolumeX, XCircle, PhoneCall, X } from 'lucide-react'
+import { Search, Wifi, Plus, Check, Loader2, Camera, PlugZap, Volume2, VolumeX, XCircle, PhoneCall, X, HardDrive } from 'lucide-react'
 
 export default function ScannerPage() {
   const toast = useToast()
   const { t } = useTranslation()
+  const navigate = useNavigate()
   const [subnet, setSubnet] = useState('192.168.1.0/24')
   const [username, setUsername] = useState('root')
   const [password, setPassword] = useState('')
@@ -127,6 +130,39 @@ export default function ScannerPage() {
   // Способ управления поворотом, выбранный оператором для каждой камеры.
   // Показываем выбор только PTZ-камерам: остальным он ни к чему.
   const [ptzModes, setPtzModes] = useState<Record<string, string>>({})
+
+  // Найденный регистратор заводится не камерой, а в разделе «Регистраторы»:
+  // там сразу видно его каналы, диск и часы, а канал подключается одной
+  // кнопкой. Поэтому после заведения переходим туда, а не в список камер.
+  const handleAddRecorder = async (cam: DiscoveredCamera) => {
+    setAdding((s) => new Set(s).add(cam.ip))
+    try {
+      await recordersAPI.create({
+        name: cam.model
+          ? `Регистратор ${cam.model}`
+          : `Регистратор ${cam.ip}`,
+        vendor: cam.vendor || 'xiongmai',
+        host: cam.ip,
+        // Учётные данные — если сканер их подобрал (регистратор сообщает
+        // модель и число каналов только после входа).
+        username: cam.username || '',
+        password: cam.password || '',
+      })
+      setAdded((s) => new Set(s).add(cam.ip))
+      toast.success(t('scannerPage.recorderAdded', { ip: cam.ip }))
+      navigate('/recorders')
+    } catch (err: any) {
+      toast.error(
+        err.response?.data?.error || t('scannerPage.recorderAddFailed'),
+      )
+    } finally {
+      setAdding((s) => {
+        const ns = new Set(s)
+        ns.delete(cam.ip)
+        return ns
+      })
+    }
+  }
 
   const handleAdd = async (cam: DiscoveredCamera) => {
     // Домофон — не камера: открываем форму заведения абонента SIP,
@@ -360,6 +396,16 @@ export default function ScannerPage() {
                             </span>
                           </div>
                         )}
+                        {/* Регистратор — не камера: у него свои каналы и
+                            архив, заводится он в разделе «Регистраторы». */}
+                        {cam.device_type === 'recorder' && (
+                          <div style={{ marginTop: 4 }}>
+                            <span className="badge badge-recording">
+                              <HardDrive size={12} />
+                              {t('scannerPage.recorderBadge')}
+                            </span>
+                          </div>
+                        )}
                       </td>
                       <td>{cam.model || '—'}</td>
                       <td style={{ fontSize: 13, color: 'var(--text-secondary)' }}>{cam.firmware || '—'}</td>
@@ -370,6 +416,14 @@ export default function ScannerPage() {
                         {cam.device_type === 'intercom' ? (
                           <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                             {t('scannerPage.sipOnly')}
+                          </span>
+                        ) : cam.device_type === 'recorder' ? (
+                          // Поток проверяется уже у канала, а не у самого
+                          // регистратора: каналов у него может быть восемь.
+                          <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                            {cam.channels
+                              ? t('scannerPage.recorderChannels', { n: cam.channels })
+                              : t('scannerPage.recorderBadge')}
                           </span>
                         ) : !probe ? (
                           <button
@@ -404,7 +458,20 @@ export default function ScannerPage() {
                             устройства с базой по MAC и адресу. Своя
                             сверка в интерфейсе была бы неточной — она
                             видела бы только текущую страницу. */}
-                        {cam.already_added ? (
+                        {cam.device_type === 'recorder' && !cam.already_added ? (
+                          <button
+                            className="btn btn-primary btn-sm"
+                            onClick={() => handleAddRecorder(cam)}
+                            disabled={adding.has(cam.ip)}
+                          >
+                            {adding.has(cam.ip) ? (
+                              <Loader2 size={14} style={{ animation: 'spin 0.8s linear infinite' }} />
+                            ) : (
+                              <Plus size={14} />
+                            )}
+                            {t('scannerPage.recorderAdd')}
+                          </button>
+                        ) : cam.already_added ? (
                           <span className="badge badge-online" title={t('scannerPage.alreadyAdded')}>
                             <Check size={14} />
                             {t('scannerPage.addedBadge')}
@@ -528,6 +595,8 @@ const HOW_FOUND_KEYS: Record<string, string> = {
   isapi: 'scannerPage.howIsapi',
   cgi: 'scannerPage.howCgi',
   http_headers: 'scannerPage.howHttpHeaders',
+  // Регистратор Xiongmai: ответил на широковещательный поиск DVRIP.
+  dvrip: 'scannerPage.howDvrip',
 }
 
 /** Подписи к причинам, по которым камер не нашлось. */
@@ -544,6 +613,7 @@ const SOURCE_KEYS: Record<string, string> = {
   wsd: 'scannerPage.sourceWsd',
   mdns: 'scannerPage.sourceMdns',
   peers: 'scannerPage.sourcePeers',
+  dvrip: 'scannerPage.sourceDvrip',
 }
 
 function sourceText(t: (key: string) => string, code: string): string {
