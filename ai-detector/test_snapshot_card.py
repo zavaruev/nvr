@@ -102,6 +102,32 @@ def test_object_caption_without_metadata_is_short():
     assert "человек" in lines[0]
 
 
+def test_object_caption_has_speed_and_direction():
+    # Замер скорости по двум рубежам: число и направление лежат в
+    # метаданных (speed_kmh, speed_dir), а не в кадре — на карточке они
+    # нужны, потому что именно её смотрят в журнале.
+    lines = snapshot_card.object_caption({
+        "object_class": "car",
+        "confidence": 0.88,
+        "metadata": {"speed_kmh": 73.4, "speed_dir": "backward"},
+    })
+    assert len(lines) == 2
+    assert "скорость: 73 км/ч" in lines[1]
+    assert "направление: назад" in lines[1]
+
+
+def test_object_caption_ignores_zero_speed():
+    # Ноль — замера нет (обычная детекция машины), строку не рисуем.
+    lines = snapshot_card.object_caption({
+        "object_class": "car",
+        "confidence": 0.5,
+        "metadata": {"speed_kmh": 0, "speed_dir": "forward"},
+    })
+    text = "\n".join(lines)
+    assert "скорость" not in text
+    assert "направление: вперёд" in text
+
+
 def test_plate_caption_prints_plate_make_and_color():
     class Vehicle:
         make = "Toyota"

@@ -326,3 +326,45 @@ func TestParseClockParam(t *testing.T) {
 		}
 	}
 }
+
+// Речь ищется по сказанным словам: классы и цвета из разбора запроса к ней
+// отношения не имеют, служебные слова вопроса в фразе не звучат, а короткие
+// («в», «на») совпали бы с чем угодно.
+func TestSpeechSearchPhrase(t *testing.T) {
+	cases := []struct {
+		query string
+		want  string
+	}{
+		{"кролик", "кролик"},
+		{"кто говорил про кролика", "кролика"},
+		// Класс и цвет — тоже слова: их могли сказать вслух.
+		{"красная машина", "красная машина"},
+		{"машина во дворе", "машина дворе"},
+		{"", ""},
+		{"в на и", ""},
+		{"КРОЛИК!", "кролик"},
+		// Повторы не нужны: слово во фразе одно и то же.
+		{"кролик кролик", "кролик"},
+	}
+	for _, c := range cases {
+		got := speechSearchPhrase(parseArchiveSearch(c.query))
+		if got != c.want {
+			t.Errorf("speechSearchPhrase(%q) = %q, ожидалось %q", c.query, got, c.want)
+		}
+	}
+}
+
+// Условие поиска по речи обязано быть полнотекстовым с русской морфологией:
+// Whisper записал «кролика», оператор ищет «кролик».
+func TestSpeechMatchCondition(t *testing.T) {
+	cond := speechMatchCondition("a.", 3)
+	if !strings.Contains(cond, "to_tsvector('russian'") {
+		t.Fatalf("условие без русской морфологии: %s", cond)
+	}
+	if !strings.Contains(cond, "a.transcript") {
+		t.Fatalf("условие не по тексту фразы: %s", cond)
+	}
+	if !strings.Contains(cond, "$3") {
+		t.Fatalf("условие без плейсхолдера запроса: %s", cond)
+	}
+}

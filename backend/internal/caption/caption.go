@@ -14,6 +14,7 @@ package caption
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nvr/backend/internal/domain"
 	"github.com/nvr/backend/internal/live"
 	"github.com/nvr/backend/internal/llm"
 	"github.com/rs/zerolog/log"
@@ -101,8 +103,32 @@ type job struct {
 	// Передаются в промпт зрячей модели, чтобы подпись называла ту же
 	// машину, что лежит в признаках события. Пусто у событий без
 	// атрибутов — тогда подпись считается как раньше.
-	facts    []string
+	facts []string
+	// class — класс объекта события: по нему решается, спрашивать ли у
+	// модели номер. На кадре с человеком или собакой номера неоткуда
+	// взяться, и вопрос о нём — приглашение его выдумать.
+	class    string
 	queuedAt time.Time
+}
+
+// vehicleClasses — классы, на кадре которых может быть автомобильный номер.
+//
+// «plate» здесь не для красоты: событие о номере приходит отдельным классом,
+// и именно у него на карточке вырез номера.
+var vehicleClasses = map[string]bool{
+	"car": true, "truck": true, "bus": true, "motorcycle": true, "plate": true,
+}
+
+// captionModeFor выбирает задание для модели по событию.
+//
+// Номер спрашиваем только у кадров с машиной: на остальных он был бы
+// выдумкой, а признаки машины (марка, цвет, скорость) в задание идут всегда,
+// когда они есть — по ним подпись называет ту же машину, что лежит в событии.
+func captionModeFor(class string, facts []string) llm.CaptionMode {
+	if len(facts) > 0 || vehicleClasses[class] {
+		return llm.CaptionModeAll
+	}
+	return llm.CaptionModeDescribe
 }
 
 // New собирает клиент подписей. nil llm означает «подписи выключены» —
@@ -164,7 +190,7 @@ func (c *Client) Backfill(ctx context.Context, since time.Duration, limit int) (
 	}
 
 	rows, err := c.db.Query(ctx, `
-		SELECT e.id, e.camera_id, e.snapshot_path
+		SELECT e.id, e.camera_id, e.snapshot_path, e.metadata, e.object_class
 		FROM detection_events e
 		LEFT JOIN event_captions cap ON cap.event_id = e.id
 		WHERE cap.event_id IS NULL
@@ -182,11 +208,13 @@ func (c *Client) Backfill(ctx context.Context, since time.Duration, limit int) (
 		id     uuid.UUID
 		camera uuid.UUID
 		path   string
+		meta   []byte
+		class  string
 	}
 	var items []pending
 	for rows.Next() {
 		var p pending
-		if err := rows.Scan(&p.id, &p.camera, &p.path); err != nil {
+		if err := rows.Scan(&p.id, &p.camera, &p.path, &p.meta, &p.class); err != nil {
 			return 0, err
 		}
 		items = append(items, p)
@@ -211,7 +239,17 @@ func (c *Client) Backfill(ctx context.Context, since time.Duration, limit int) (
 			continue
 		}
 		before := c.dropped.Load()
-		c.Submit(p.id, p.camera.String(), jpeg, nil)
+		// Признаки берём из самого события: подпись, посчитанная задним
+		// числом, должна говорить то же, что и живая — марку, цвет и
+		// скорость из замера.
+		var facts []string
+		if len(p.meta) > 0 {
+			var meta map[string]any
+			if err := json.Unmarshal(p.meta, &meta); err == nil {
+				facts = domain.EventFacts(meta)
+			}
+		}
+		c.Submit(p.id, p.camera.String(), jpeg, facts, p.class)
 		if c.dropped.Load() == before {
 			queued++
 		}
@@ -238,7 +276,7 @@ func (c *Client) WithPublisher(p Publisher) *Client {
 // Неблокирующий: если очередь полна, задание отбрасывается и это видно в
 // журнале по счётчику. Ждать здесь нельзя — обработчик события держит
 // NATS-сообщение и задерживает остальные.
-func (c *Client) Submit(eventID uuid.UUID, cameraID string, jpeg []byte, facts []string) {
+func (c *Client) Submit(eventID uuid.UUID, cameraID string, jpeg []byte, facts []string, class string) {
 	if c == nil || len(jpeg) == 0 {
 		return
 	}
@@ -248,7 +286,7 @@ func (c *Client) Submit(eventID uuid.UUID, cameraID string, jpeg []byte, facts [
 		return
 	}
 	select {
-	case c.queue <- job{eventID: eventID, cameraID: cameraID, jpeg: jpeg, facts: facts, queuedAt: time.Now()}:
+	case c.queue <- job{eventID: eventID, cameraID: cameraID, jpeg: jpeg, facts: facts, class: class, queuedAt: time.Now()}:
 	default:
 		if dropped := c.dropped.Add(1); dropped%50 == 1 {
 			log.Warn().Int64("dropped", dropped).
@@ -272,7 +310,8 @@ func (c *Client) worker() {
 		// и одно зависшее задание не должно останавливать очередь.
 		started := time.Now()
 		ctx, cancel := context.WithTimeout(context.Background(), captionTimeout)
-		text, err := c.llm.CaptionImageFacts(ctx, item.jpeg, c.model, item.facts)
+		res, err := c.llm.CaptionFrame(ctx, item.jpeg, c.model, item.facts,
+			captionModeFor(item.class, item.facts))
 		cancel()
 		if err != nil {
 			// Модель недоступна, занята или вернула ошибку — событие
@@ -293,7 +332,12 @@ func (c *Client) worker() {
 		}
 		c.failures.Store(0)
 		c.lastDuration.Store(time.Since(started).Milliseconds())
-		c.save(item.eventID, item.cameraID, text)
+		// Номер пишем в событие до подписи: он бывает нужен и без неё —
+		// ради него по архиву ищут.
+		if len(res.Plates) > 0 {
+			c.savePlates(item.eventID, res.Plates)
+		}
+		c.save(item.eventID, item.cameraID, res.Description)
 	}
 }
 
@@ -372,6 +416,53 @@ func (c *Client) save(eventID uuid.UUID, cameraID, text string) {
 	// и без неё описание ушло бы всем, кому разрешён журнал.
 	if tag.RowsAffected() > 0 {
 		c.notify(eventID, cameraID, text)
+	}
+}
+
+// savePlates записывает номер, прочитанный зрячей моделью, в событие.
+//
+// Три правила, и все ради точности поиска по архиву:
+//
+//  1. Только если у события нет номера от OCR. Он прочитан движком
+//     распознавания по полному кадру и лежит в plate_text; второй текст
+//     рядом с тем же номером ничего не добавляет, а при расхождении поиск
+//     начинает находить не то.
+//  2. Только первый номер: два номера на одном кадре — это две машины, и
+//     непонятно, к какой относится событие.
+//  3. С пометкой plate_source = vlm. Поиск ищет по plate_text и находит
+//     такой номер так же, как прочитанный OCR, а пометка говорит оператору,
+//     что номер прочитала модель по снимку — ему можно верить меньше.
+//
+// Условие «номера ещё нет» проверяется в самом запросе: подпись считается в
+// фоне, и событие к этому моменту уже могло получить номер от OCR.
+func (c *Client) savePlates(eventID uuid.UUID, plates []string) {
+	if c == nil || c.db == nil || len(plates) == 0 {
+		return
+	}
+	plate := plates[0]
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tag, err := c.db.Exec(ctx, `
+		UPDATE detection_events
+		SET metadata = COALESCE(metadata, '{}'::jsonb)
+			|| jsonb_build_object('plate_text', $2::text, 'plate_source', 'vlm')
+		WHERE id = $1 AND COALESCE(metadata->>'plate_text', '') = ''
+	`, eventID, plate)
+	if err != nil {
+		log.Warn().Err(err).Str("event_id", eventID.String()[:8]).
+			Msg("не удалось сохранить номер, прочитанный моделью")
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		// У события уже есть номер от OCR — не трогаем.
+		return
+	}
+	log.Info().Str("event_id", eventID.String()[:8]).Str("номер", plate).
+		Msg("номер прочитан зрячей моделью")
+	if len(plates) > 1 {
+		log.Debug().Strs("номера", plates).Str("event_id", eventID.String()[:8]).
+			Msg("модель назвала несколько номеров — сохранён первый")
 	}
 }
 

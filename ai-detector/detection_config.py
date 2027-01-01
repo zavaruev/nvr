@@ -15,6 +15,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 
 from plate_confirm import edit_distance_at_most_one
+from speed import SpeedConfig
 
 logger = logging.getLogger("ai-detector.settings")
 
@@ -108,6 +109,15 @@ class DetectionConfig:
     # Whisper дороже классификатора и нужен там, где микрофон рядом с
     # говорящим (домофон, вход), а не на всех камерах сразу.
     speech_enabled: bool = False
+    # Оценка скорости машин по двум рубежам на кадре (detection_settings.speed):
+    # две линии поперёк дороги и реальное расстояние между ними. Пустая
+    # калибровка — скорость не считается.
+    speed: SpeedConfig = field(default_factory=SpeedConfig)
+
+    @property
+    def wants_speed(self) -> bool:
+        """Настроена ли калибровка скорости и включена ли она."""
+        return self.speed.usable
 
     @property
     def wants_audio(self) -> bool:
@@ -238,6 +248,7 @@ class DetectionConfigStore:
                            d.face_min_confidence, d.face_requires_person,
                            COALESCE(d.class_thresholds, '{}'::jsonb) AS class_thresholds,
                            COALESCE(d.vehicle_attributes, false) AS vehicle_attributes,
+                           COALESCE(d.speed, '{}'::jsonb) AS speed,
                            COALESCE(a.enabled AND a.detect_audio, false) AS audio_enabled,
                            COALESCE(a.audio_events, ARRAY[]::text[]) AS audio_events,
                            COALESCE(a.audio_threshold, 0.5) AS audio_threshold,
@@ -284,6 +295,7 @@ class DetectionConfigStore:
                         audio_events=list(row.get("audio_events") or []),
                         audio_threshold=float(row.get("audio_threshold") or 0.5),
                         speech_enabled=bool(row.get("speech_enabled")),
+                        speed=SpeedConfig.from_dict(row.get("speed")),
                     )
                 return out
 
@@ -685,6 +697,21 @@ def bbox_center(bbox: dict, frame_w: int, frame_h: int) -> dict:
     return {
         "x": (bbox.get("x", 0) + bbox.get("w", 0) / 2) / w,
         "y": (bbox.get("y", 0) + bbox.get("h", 0) / 2) / h,
+    }
+
+
+def bbox_bottom_center(bbox: dict, frame_w: int, frame_h: int) -> dict:
+    """Середина нижней стороны рамки в долях кадра — точка касания дороги.
+
+    Для оценки скорости берём именно её, а не центр: центр рамки “плавает”
+    вместе с её высотой (машина ближе — рамка выше), а рубежи проведены по
+    дороге, и пересекает их та часть машины, что едет по асфальту.
+    """
+    w = max(1, frame_w)
+    h = max(1, frame_h)
+    return {
+        "x": (bbox.get("x", 0) + bbox.get("w", 0) / 2) / w,
+        "y": (bbox.get("y", 0) + bbox.get("h", 0)) / h,
     }
 
 

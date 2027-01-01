@@ -3,6 +3,8 @@ package telegrambot
 import (
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 // searchPhrase решает, искать ли по архиву. Ошибка здесь означает либо
@@ -91,5 +93,53 @@ func TestTrimSentence(t *testing.T) {
 	got := trimSentence(long, 30)
 	if len([]rune(got)) > 31 {
 		t.Errorf("обрезанный текст длиннее предела: %q", got)
+	}
+}
+
+// «Найди кролик» — поиск по архиву, а не просьба прислать видео с камеры.
+//
+// Основа «ролик» пряталась внутри слова «кролик», и помощник уходил в
+// «Не понял, с какой камеры» вместо поиска по сказанным словам.
+func TestMediaIntentDoesNotEatSpeechWord(t *testing.T) {
+	cameras := []Camera{{ID: uuid.New(), Name: "кухня", Enabled: true}}
+	if intent, ok := parseMediaIntent("найди кролик", cameras); ok {
+		t.Fatalf("вопрос про кролика принят за просьбу видео: %+v", intent)
+	}
+	// Настоящая просьба про ролик при этом работает.
+	if _, ok := parseMediaIntent("пришли ролик с кухни", cameras); !ok {
+		t.Fatal("просьба прислать ролик перестала разбираться")
+	}
+}
+
+// hasWordRoot: основа с начала слова совпадает, внутри чужого слова — нет.
+func TestHasWordRoot(t *testing.T) {
+	cases := []struct {
+		text string
+		root string
+		want bool
+	}{
+		{"пришли ролик", "ролик", true},
+		{"найди кролик", "ролик", false},
+		{"видео с кухни", "видео", true},
+		{"записи за вчера", "запис", true},
+		{"ролик", "ролик", true},
+	}
+	for _, c := range cases {
+		if got := hasWordRoot(c.text, c.root); got != c.want {
+			t.Errorf("hasWordRoot(%q, %q) = %v, ожидалось %v", c.text, c.root, got, c.want)
+		}
+	}
+}
+
+// Вопрос «кто говорил про кролика» должен превращаться в поиск по слову
+// «кролика»: слова разговора и предлог в записи Whisper не встречаются, и с
+// ними поиск по речи не находил ничего.
+func TestSearchPhraseDropsTalkWords(t *testing.T) {
+	phrase, _, ok := searchPhrase("кто говорил про кролика")
+	if !ok {
+		t.Fatal("вопрос про сказанное слово не распознан как поиск")
+	}
+	if phrase != "кролика" {
+		t.Fatalf("фраза для поиска: %q, ожидалось %q", phrase, "кролика")
 	}
 }

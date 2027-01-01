@@ -43,10 +43,23 @@ type Event struct {
 	// главнее фильтров канала (см. deliver).
 	Channels []string
 	// Attachment — что прикрепить помимо текста: text (только текст),
-	// snapshot (снимок события), clip (видео события). Пусто — как
-	// настроено у канала. В мобильное приложение файл не прикрепляется
-	// (там только текст), для push выбор вложения ни на что не влияет.
+	// snapshot (снимок события), clip (видео события), audio (звук
+	// сказанной фразы). Пусто — как настроено у канала. В мобильное
+	// приложение файл не прикрепляется (там только текст), для push выбор
+	// вложения ни на что не влияет.
 	Attachment string
+	// EventID — запись в журнале, по которой событие можно открыть. Для
+	// события речи это audio_events.id, для детекции — detection_events.id.
+	// Уходит в push: по нему приложение открывает нужный экран.
+	EventID uuid.UUID
+	// AudioPath — путь к звуку фразы в хранилище (audio_events.clip_path).
+	// Есть только у события речи и только когда сценарий попросил
+	// вложение «звук».
+	AudioPath string
+	// AudioData — тот же звук, перекодированный в OGG/Opus для голосового
+	// сообщения. Заполняет сервис при отправке: канал не должен знать про
+	// ffmpeg и форматы мессенджеров.
+	AudioData []byte
 }
 
 // wantsChannel сообщает, должен ли событие уйти в этот канал.
@@ -79,6 +92,11 @@ func applyAttachment(rule Rule, attachment string) Rule {
 		rule.SendSnapshot, rule.SendClip = true, false
 	case domain.NotifyAttachClip:
 		rule.SendSnapshot, rule.SendClip = false, true
+	case domain.NotifyAttachAudio:
+		// Вместо снимка и видео — сама фраза. Остальные вложения снимаем:
+		// сценарий «услышали слово — прислать голосовое» не должен
+		// получить ещё и снимок из настроек канала.
+		rule.SendSnapshot, rule.SendClip = false, false
 	}
 	return rule
 }

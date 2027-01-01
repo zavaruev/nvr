@@ -222,6 +222,26 @@ func hasAny(text string, roots ...string) bool {
 	return false
 }
 
+// hasWordRoot ищет основы слов с начала слова, а не подстрокой.
+//
+// Нужна там, где короткая основа легко прячется в чужом слове: «ролик» в
+// «кролике», «кадр» в «кадрах» (уже слово), «запис» в «записках». Текст
+// должен быть уже приведён к нижнему регистру и без знаков препинания
+// (normalized).
+func hasWordRoot(text string, roots ...string) bool {
+	for _, root := range roots {
+		for i := 0; i+len(root) <= len(text); i++ {
+			if text[i:i+len(root)] != root {
+				continue
+			}
+			if i == 0 || text[i-1] == ' ' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // normalized приводит вопрос к нижнему регистру без знаков препинания:
 // «Сколько машин, сегодня?» и «сколько машин сегодня» — один вопрос.
 func normalized(text string) string {

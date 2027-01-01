@@ -3,14 +3,17 @@ package telegrambot
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/nvr/backend/internal/textsearch"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog/log"
 )
 
 // PGStore читает сведения для сводки из PostgreSQL.
@@ -208,6 +211,83 @@ func cameraArg(cameraID uuid.UUID) any {
 	return cameraID
 }
 
+// speechEvents ищет фразы, в которых прозвучали слова запроса.
+//
+// Возвращает события речи в том же виде, что и события детекции: в Caption
+// лежит сказанная фраза, в Matched — узнанный голос. Снимка у речи нет —
+// поиск покажет запись вокруг этого момента (см. ClipAt).
+func (s *PGStore) speechEvents(
+	ctx context.Context, query string, since, until time.Time, limit int, cameraID uuid.UUID,
+) ([]Event, error) {
+	phrase := speechQueryWords(query)
+	if phrase == "" {
+		return nil, nil
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	var untilArg any
+	if !until.IsZero() {
+		untilArg = until
+	}
+
+	rows, err := s.db.Query(ctx, `
+		SELECT a.id, a.camera_id, a.timestamp, COALESCE(c.name, 'камера без имени'),
+		       COALESCE(a.transcript, ''),
+		       COALESCE(a.metadata->'speaker'->>'name', '')
+		  FROM audio_events a
+		  LEFT JOIN cameras c ON c.id = a.camera_id
+		 WHERE a.timestamp >= $1
+		   AND ($4::timestamptz IS NULL OR a.timestamp <= $4::timestamptz)
+		   AND ($2::uuid IS NULL OR a.camera_id = $2)
+		   AND a.event_class = 'speech'
+		   AND COALESCE(a.transcript, '') <> ''
+		   AND to_tsvector('russian', a.transcript) @@ websearch_to_tsquery('russian', $3)
+		 ORDER BY a.timestamp DESC
+		 LIMIT $5`, since, cameraArg(cameraID), phrase, untilArg, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]Event, 0, limit)
+	for rows.Next() {
+		var e Event
+		if scanErr := rows.Scan(&e.ID, &e.CameraID, &e.Time, &e.Camera,
+			&e.Caption, &e.Matched); scanErr != nil {
+			return nil, scanErr
+		}
+		e.Class = "speech"
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// speechQueryWords — слова запроса, которые могут прозвучать в речи.
+//
+// Служебные слова вопроса («кто», «говорил», «про») выброшены: в сказанной
+// фразе их нет, а требование их совпадения не нашло бы ничего. Короткие
+// слова тоже мимо — «в», «на», «и» встречаются где угодно.
+func speechQueryWords(query string) string {
+	words := make([]string, 0, 4)
+	seen := make(map[string]bool, 4)
+	for _, raw := range strings.Fields(strings.ToLower(query)) {
+		word := strings.TrimFunc(raw, func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		})
+		if len([]rune(word)) < 3 || seen[word] {
+			continue
+		}
+		if searchStopWords[word] || searchQuestionWords[word] || searchSystemWords[word] {
+			continue
+		}
+		seen[word] = true
+		words = append(words, word)
+	}
+	return strings.Join(words, " ")
+}
+
 // SearchEvents ищет события по словам запроса за период.
 //
 // Зачем не сводка. Сводка отвечает на «что сейчас», а вопрос «найди шкода
@@ -371,6 +451,26 @@ func (s *PGStore) SearchEventsIn(ctx context.Context, query string, since, until
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+
+	// Речь: фразы, в которых прозвучали слова запроса.
+	//
+	// Распознанная речь лежит в другой таблице (audio_events), и раньше
+	// помощник о ней не знал вовсе: на вопрос «найди, где говорили про
+	// кролика» он отвечал «ничего не нашёл», хотя фразы в журнале есть.
+	// Совпадение слов — полнотекстовое с русской морфологией: человек
+	// пишет «кролик», а Whisper записал «кролика».
+	speech, speechErr := s.speechEvents(ctx, query, since, until, limit, cameraID)
+	if speechErr != nil {
+		log.Warn().Err(speechErr).Str("query", query).Msg("помощник: поиск по речи не удался")
+	} else if len(speech) > 0 {
+		out = append(out, speech...)
+		sort.SliceStable(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
+		if len(out) > limit {
+			out = out[:limit]
+		}
+		return out, nil
+	}
+
 	if len(out) > 0 {
 		return out, nil
 	}

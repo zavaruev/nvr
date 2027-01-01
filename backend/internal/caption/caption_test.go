@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nvr/backend/internal/live"
+	"github.com/nvr/backend/internal/llm"
 )
 
 // recorder — подписка на шину событий для проверки публикации.
@@ -73,4 +74,39 @@ func TestBackfillGuard(t *testing.T) {
 	if n, err := c.Backfill(context.Background(), time.Hour, 5); n != 0 || err != nil {
 		t.Fatalf("без загрузчика и базы: n=%d err=%v", n, err)
 	}
+}
+
+// Режим задания выбирается по классу: номер спрашивают только у кадров
+// с машиной. На кадре с человеком вопрос о номере — приглашение его
+// выдумать, а поиск по архиву потом находит чужое событие.
+func TestCaptionModeFor(t *testing.T) {
+	vehicle := []string{"car", "truck", "bus", "motorcycle", "plate"}
+	for _, class := range vehicle {
+		if got := captionModeFor(class, nil); got != llm.CaptionModeAll {
+			t.Errorf("класс %q: режим %v, ожидался «всё» (с номерами)", class, got)
+		}
+	}
+	other := []string{"person", "dog", "face", "external", ""}
+	for _, class := range other {
+		if got := captionModeFor(class, nil); got != llm.CaptionModeDescribe {
+			t.Errorf("класс %q: режим %v, ожидался «описание»", class, got)
+		}
+	}
+	// Признаки машины (марка, цвет, скорость) важнее класса: с ними
+	// задание всегда полное.
+	facts := []string{"признаки машины, определённые по номеру:", "цвет кузова: белый"}
+	if got := captionModeFor("person", facts); got != llm.CaptionModeAll {
+		t.Errorf("с признаками режим %v, ожидался «всё»", got)
+	}
+}
+
+// Сохранение номера без базы и без номеров не должно падать: подпись
+// считается в фоне, и ошибка записи не имеет права уронить очередь.
+func TestSavePlatesWithoutDb(t *testing.T) {
+	var nilClient *Client
+	nilClient.savePlates(uuid.New(), []string{"A123BC77"})
+
+	client := &Client{}
+	client.savePlates(uuid.New(), []string{"A123BC77"})
+	client.savePlates(uuid.New(), nil)
 }

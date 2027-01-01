@@ -73,6 +73,12 @@ var (
 		"left":      "видна слева",
 		"right":     "видна справа",
 	}
+	// speedDirectionNames — направление проезда по рубежам камеры
+	// (metadata.speed_dir): от рубежа A к рубежу B — вперёд.
+	speedDirectionNames = map[string]string{
+		"forward":  "вперёд",
+		"backward": "назад",
+	}
 )
 
 // VehicleFacts переводит атрибуты машины в фразы для промпта зрячей модели.
@@ -135,6 +141,45 @@ func VehicleFacts(meta map[string]any) []string {
 	// Первая строка — что это вообще за описание: без неё модель принимает
 	// список за часть задания и начинает его пересказывать.
 	return append([]string{"признаки машины, определённые по номеру:"}, facts...)
+}
+
+// EventFacts — всё, что система уже знает об объекте события и что должна
+// повторить подпись кадра: признаки машины и замер скорости.
+//
+// Скорость в кадре не видна: зрячая модель по картинке её не посчитает
+// никогда, а в подписи она нужна — по описанию события ищут и читают его.
+// Поэтому число передаётся как проверенный факт — так же, как марка и цвет.
+func EventFacts(meta map[string]any) []string {
+	facts := VehicleFacts(meta)
+	speed := metaNumber(meta, "speed_kmh")
+	if speed <= 0 {
+		return facts
+	}
+	if len(facts) == 0 {
+		// Своего заголовка у замера нет, а без него модель принимает
+		// список за часть задания — так же, как у признаков машины.
+		facts = []string{"замер по камере (проверенные данные):"}
+	}
+	facts = append(facts, fmt.Sprintf("скорость автомобиля: %.0f км/ч", speed))
+	if dir := translateVehicleWord(speedDirectionNames,
+		vehicleText(meta, "speed_dir")); dir != "" {
+		facts = append(facts, "направление проезда: "+dir)
+	}
+	return facts
+}
+
+// metaNumber достаёт числовой признак из метаданных: JSON отдаёт его
+// как float64.
+func metaNumber(meta map[string]any, key string) float64 {
+	switch v := meta[key].(type) {
+	case float64:
+		return v
+	case float32:
+		return float64(v)
+	case int:
+		return float64(v)
+	}
+	return 0
 }
 
 // vehicleText достаёт строковый признак события.

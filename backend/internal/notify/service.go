@@ -340,6 +340,15 @@ func (s *Service) send(ctx context.Context, ev Event) {
 	// один раз, а не по разу на канал.
 	clipData, clipMB, clipErr := s.readClip(ctx, ev, settings)
 
+	// Звук сказанной фразы: читаем и перекодируем один раз на все каналы.
+	// Ошибка не отменяет уведомление — оно уйдёт текстом.
+	if audioData, audioErr := s.readAudio(ctx, ev); audioErr != nil {
+		log.Warn().Err(audioErr).Str("audio", ev.AudioPath).
+			Msg("звук фразы не приложен к уведомлению")
+	} else {
+		ev.AudioData = audioData
+	}
+
 	// Каналы проверяются независимо: выключенный Telegram не должен
 	// мешать отправке в MAX, и наоборот.
 	s.deliver(ctx, ev, key, "telegram", RuleFromConfig(settings.Notifications.Telegram), clipData, clipMB, clipErr,
@@ -413,6 +422,37 @@ func (s *Service) readClip(ctx context.Context, ev Event, settings *domain.Serve
 		return nil, sizeMB, fmt.Errorf("клип %d МБ превышает лимит %d МБ", sizeMB, limitMB)
 	}
 	return data, sizeMB, nil
+}
+
+// readAudio читает звук фразы и перекодирует его в голосовое (OGG/Opus).
+//
+// Только когда сценарий попросил именно звук: остальные уведомления о речи
+// не должны тратить время на декодирование того, что никто не увидит.
+// Предел 8 МБ — страховка от неожиданно длинной фразы: двенадцать секунд
+// WAV — это меньше 400 КБ, всё остальное уже не фраза.
+func (s *Service) readAudio(ctx context.Context, ev Event) ([]byte, error) {
+	if ev.AudioPath == "" || ev.Attachment != domain.NotifyAttachAudio {
+		return nil, nil
+	}
+	if s.files == nil {
+		return nil, fmt.Errorf("хранилище недоступно")
+	}
+
+	wav, size, err := s.files.ReadStoredFile(ctx, ev.AudioPath)
+	if err != nil {
+		return nil, fmt.Errorf("не удалось прочитать звук фразы: %w", err)
+	}
+	if len(wav) == 0 {
+		return nil, fmt.Errorf("звук фразы пуст")
+	}
+	if size > 8<<20 {
+		return nil, fmt.Errorf("звук фразы %d КБ — слишком длинный для уведомления", size>>10)
+	}
+	ogg, err := voiceOGG(wav)
+	if err != nil {
+		return nil, err
+	}
+	return ogg, nil
 }
 
 // deliver отправляет событие в один канал.
@@ -684,12 +724,16 @@ func buildMessage(ev Event) string {
 		b.WriteString("Распознано лицо")
 	case string(domain.TriggerLine):
 		b.WriteString("Пересечена линия")
+	case string(domain.TriggerSpeed):
+		b.WriteString("Скорость машины")
 	case string(domain.TriggerACS):
 		b.WriteString("Событие доступа")
 	case string(domain.TriggerExternal):
 		b.WriteString("Внешний сигнал")
 	case "audio":
 		b.WriteString("Звуковое событие")
+	case "speech":
+		b.WriteString("Распознана речь")
 	default:
 		b.WriteString("Обнаружен объект")
 	}
@@ -705,6 +749,13 @@ func buildMessage(ev Event) string {
 			b.WriteString("Номер: <b>" + html.EscapeString(ev.Detail) + "</b>\n")
 		case string(domain.TriggerFace):
 			b.WriteString("Человек: <b>" + html.EscapeString(ev.Detail) + "</b>\n")
+		case "speech":
+			// Фраза — главное в сообщении о речи, поэтому отдельной
+			// строкой и жирным: по ней оператор и понимает, что случилось.
+			b.WriteString("Фраза: <b>" + html.EscapeString(ev.Detail) + "</b>\n")
+		case string(domain.TriggerSpeed):
+			// Скорость — то же главное число, отдельной строкой.
+			b.WriteString("Скорость: <b>" + html.EscapeString(ev.Detail) + "</b>\n")
 		default:
 			b.WriteString("Детали: " + html.EscapeString(ev.Detail) + "\n")
 		}

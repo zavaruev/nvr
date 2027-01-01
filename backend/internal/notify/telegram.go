@@ -231,13 +231,25 @@ func (t *Telegram) SendVideoWithButton(ctx context.Context, token, chatID string
 // голосом подходит лучше, чем sendAudio: audio показывается как трек с
 // обложкой, а голосовое — как речь.
 func (t *Telegram) SendVoice(ctx context.Context, token, chatID string, voice []byte, caption string) error {
+	return t.SendVoiceWithButton(ctx, token, chatID, voice, caption, nil)
+}
+
+// SendVoiceWithButton отправляет голосовое с подписью и кнопкой.
+//
+// Кнопка здесь та же, что у снимка и видео: «Открыть в архиве». Фраза
+// сказана в конкретную минуту, и оператору нужно попасть в неё, а не искать
+// по всему дню.
+func (t *Telegram) SendVoiceWithButton(ctx context.Context, token, chatID string, voice []byte, caption string, btn *LinkButton) error {
 	fields := map[string]string{"chat_id": chatID}
 	if caption != "" {
 		fields["caption"] = caption
 		fields["parse_mode"] = "HTML"
 	}
+	if markup := linkMarkup(btn); markup != "" {
+		fields["reply_markup"] = markup
+	}
 
-	body, contentType, err := multipartBody("voice", "answer.ogg", voice, fields)
+	body, contentType, err := multipartBody("voice", "phrase.ogg", voice, fields)
 	if err != nil {
 		return err
 	}

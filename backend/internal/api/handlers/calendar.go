@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -468,6 +469,117 @@ func jsonZoneName(loc *time.Location) string {
 //	from_time,to_time — окно внутри суток (HH:MM); пусто — весь день
 //	detection_class  — типы детекций через запятую (plate,face,line,motion,object)
 //	q                — свободный запрос для поиска по объектам («машина», «А123»)
+//
+// ArchiveMatch — запись архива, внутри которой нашлись события под запрос
+// оператора. Одна запись может содержать и кадры, и сказанные слова:
+// счётчик и списки складываются.
+type ArchiveMatch struct {
+	RecordingID   string   `json:"recording_id"`
+	CameraID      string   `json:"camera_id"`
+	Count         int      `json:"count"`
+	Kinds         []string `json:"kinds"`
+	ObjectClasses []string `json:"object_classes"`
+	FirstTime     string   `json:"first_time"`
+	LastTime      string   `json:"last_time"`
+}
+
+// appendSpeechMatches добавляет к найденным записям те, где прозвучали слова
+// запроса, и возвращает число найденных фраз.
+//
+// Запрос идёт по audio_events: у речи своя таблица (event_class='speech'),
+// и в detection_events её нет вовсе. Совпадение слов — полнотекстовое с
+// русской морфологией: оператор пишет «кролик», а Whisper записал «кролика».
+// Запись ищется по времени фразы: клип, внутри которого она прозвучала, и
+// есть ответ на вопрос «где это было слышно».
+func (h *RecordingHandler) appendSpeechMatches(
+	ctx context.Context, from, to time.Time, cameras []uuid.UUID,
+	query string, zoneLoc *time.Location, matches *[]ArchiveMatch,
+) (int, error) {
+	speechQuery := `
+		SELECT r.id, a.camera_id, count(*) AS cnt,
+		       min(a.timestamp) AS first_ts, max(a.timestamp) AS last_ts
+		FROM audio_events a
+		JOIN recordings r ON r.camera_id = a.camera_id
+		     AND a.timestamp >= r.start_time AND a.timestamp < r.end_time
+		WHERE a.timestamp >= $1 AND a.timestamp < $2
+		  AND a.event_class = 'speech'`
+	args := []any{from.UTC(), to.UTC()}
+	argIdx := 3
+	if len(cameras) > 0 {
+		speechQuery += ` AND a.camera_id = ANY($` + strconv.Itoa(argIdx) + `::uuid[])`
+		args = append(args, cameras)
+		argIdx++
+	}
+	speechQuery += ` AND ` + speechMatchCondition("a.", argIdx)
+	args = append(args, query)
+	speechQuery += ` GROUP BY r.id, a.camera_id ORDER BY min(a.timestamp) LIMIT 500`
+
+	rows, err := h.db.Query(ctx, speechQuery, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	index := make(map[string]int, len(*matches))
+	for i, m := range *matches {
+		index[m.RecordingID] = i
+	}
+
+	total := 0
+	for rows.Next() {
+		var (
+			recID    string
+			cameraID string
+			count    int
+			firstTS  time.Time
+			lastTS   time.Time
+		)
+		if scanErr := rows.Scan(&recID, &cameraID, &count, &firstTS, &lastTS); scanErr != nil {
+			log.Warn().Err(scanErr).Msg("не удалось прочитать результат поиска по речи")
+			continue
+		}
+		total += count
+		first := firstTS.In(zoneLoc).Format(time.RFC3339)
+		last := lastTS.In(zoneLoc).Format(time.RFC3339)
+
+		if i, ok := index[recID]; ok {
+			(*matches)[i].Count += count
+			(*matches)[i].Kinds = appendUniqueString((*matches)[i].Kinds, "speech")
+			(*matches)[i].ObjectClasses = appendUniqueString((*matches)[i].ObjectClasses, domain.ObjectClassSpeech)
+			if first < (*matches)[i].FirstTime {
+				(*matches)[i].FirstTime = first
+			}
+			if last > (*matches)[i].LastTime {
+				(*matches)[i].LastTime = last
+			}
+			continue
+		}
+		index[recID] = len(*matches)
+		*matches = append(*matches, ArchiveMatch{
+			RecordingID: recID,
+			CameraID:    cameraID,
+			Count:       count,
+			Kinds:       []string{"speech"},
+			ObjectClasses: []string{
+				domain.ObjectClassSpeech,
+			},
+			FirstTime: first,
+			LastTime:  last,
+		})
+	}
+	return total, rows.Err()
+}
+
+// appendUniqueString добавляет значение, если его ещё нет в списке.
+func appendUniqueString(list []string, value string) []string {
+	for _, item := range list {
+		if item == value {
+			return list
+		}
+	}
+	return append(list, value)
+}
+
 func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 	dateStr := r.URL.Query().Get("date")
 	if dateStr == "" {
@@ -756,22 +868,67 @@ func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Отметки речи: где в течение суток звучали слова запроса.
+	//
+	// Отдельным запросом, потому что фразы лежат в audio_events. Без
+	// отметок шкала оставалась пустой: оператор ввёл слово, нашёл клип в
+	// списке, но на сутках не видел, в каком месте его искать.
+	if search.Query != "" {
+		speechMarkQuery := `
+			SELECT camera_id, floor(extract(epoch FROM (timestamp - $1)) / $3)::int AS bucket,
+			       count(*)
+			FROM audio_events
+			WHERE timestamp >= $1 AND timestamp < $2
+			  AND event_class = 'speech'`
+		speechMarkArgs := []any{windowStart.UTC(), windowEnd.UTC(), bucketSeconds}
+		speechMarkArgIdx := 4
+		if len(cameraIDs) > 0 {
+			speechMarkQuery += ` AND camera_id = ANY($` + strconv.Itoa(speechMarkArgIdx) + `::uuid[])`
+			speechMarkArgs = append(speechMarkArgs, cameraIDs)
+			speechMarkArgIdx++
+		}
+		speechMarkQuery += ` AND ` + speechMatchCondition("", speechMarkArgIdx)
+		speechMarkArgs = append(speechMarkArgs, search.Query)
+		speechMarkQuery += ` GROUP BY 1, 2`
+
+		speechMarkRows, speechMarkErr := h.db.Query(r.Context(), speechMarkQuery, speechMarkArgs...)
+		if speechMarkErr != nil {
+			log.Error().Err(speechMarkErr).Msg("не удалось получить отметки речи")
+		} else {
+			defer speechMarkRows.Close()
+			for speechMarkRows.Next() {
+				var (
+					cameraID    string
+					bucketIndex int
+					count       int
+				)
+				if scanErr := speechMarkRows.Scan(&cameraID, &bucketIndex, &count); scanErr != nil {
+					log.Warn().Err(scanErr).Msg("не удалось прочитать отметку речи")
+					continue
+				}
+				startRatio := float64(bucketIndex) * bucketSeconds / daySeconds
+				endRatio := startRatio + bucketSeconds/daySeconds
+				if endRatio > 1 {
+					endRatio = 1
+				}
+				marks = append(marks, map[string]any{
+					"camera_id":   cameraID,
+					"kind":        "speech",
+					"class":       "speech",
+					"count":       count,
+					"start_ratio": startRatio,
+					"end_ratio":   endRatio,
+				})
+			}
+		}
+	}
+
 	// Записи, внутри которых есть подходящие события, — это и есть
 	// результат поиска по архиву.
 	//
 	// Считаем только при заданном запросе или фильтре типов: без фильтров
 	// «подходит» любая запись с событиями, и список ничего не сообщает
 	// оператору, зато требует соединения двух таблиц за сутки.
-	type ArchiveMatch struct {
-		RecordingID   string   `json:"recording_id"`
-		CameraID      string   `json:"camera_id"`
-		Count         int      `json:"count"`
-		Kinds         []string `json:"kinds"`
-		ObjectClasses []string `json:"object_classes"`
-		FirstTime     string   `json:"first_time"`
-		LastTime      string   `json:"last_time"`
-	}
-
 	matches := make([]ArchiveMatch, 0, 32)
 	totalMatches := 0
 
@@ -841,6 +998,24 @@ func (h *RecordingHandler) DayTimeline(w http.ResponseWriter, r *http.Request) {
 				matches = append(matches, match)
 				totalMatches += matchCount
 			}
+		}
+	}
+
+	// Речь: записи, внутри которых прозвучали слова запроса.
+	//
+	// Фразы лежат в отдельной таблице (audio_events), поэтому ищутся своим
+	// запросом и добавляются к найденным записям: клип, в котором человек
+	// сказал «кролик», — такой же результат поиска по архиву, как кадр с
+	// машиной. Без этого поиск «по словам» находил только то, что видно
+	// глазами, и набранное слово давало пустоту.
+	if search.Query != "" {
+		if speechCount, speechErr := h.appendSpeechMatches(r.Context(),
+			windowStart, windowEnd, cameraIDs, search.Query, zoneLoc, &matches); speechErr != nil {
+			// Ошибка поиска по речи не должна убирать то, что уже нашлось
+			// по кадрам: оператор всё равно видит результат.
+			log.Error().Err(speechErr).Msg("не удалось выполнить поиск по речи")
+		} else {
+			totalMatches += speechCount
 		}
 	}
 

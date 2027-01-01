@@ -2724,6 +2724,12 @@ export interface SemanticMatch {
    * оператор должен видеть, что кадр найден по описанию, а не по факту.
    */
   by_caption?: boolean
+  /**
+   * Насколько точно совпал номер: 'exact' — целиком, 'core' — без кода
+   * региона (его OCR путает чаще всего), 'fuzzy' — похожий с ошибкой
+   * чтения. Пусто, если совпадение не по номеру.
+   */
+  plate_match?: 'exact' | 'core' | 'fuzzy'
   snapshot_path?: string
   /** Описание кадра от зрячей модели (если подписи включены). */
   caption?: string
@@ -2744,6 +2750,12 @@ export interface SemanticMatch {
   }
   /** Номер, прочитанный детектором или самой камерой. */
   plate_text?: string
+  /**
+   * Откуда номер: «vlm» — прочитала зрячая модель по снимку (у события
+   * не было номера от OCR). Уверенность такого номера ниже, и оператор
+   * должен это видеть.
+   */
+  plate_source?: string
 }
 
 export interface SemanticSearchData {
@@ -3454,7 +3466,25 @@ export interface DetectionSettings {
   class_thresholds?: Record<string, number>
   // face_requires_person — искать лица только при человеке в кадре.
   face_requires_person: boolean
+  // speed — оценка скорости машин по двум рубежам на кадре камеры.
+  speed?: SpeedSettings
   updated_at: string
+}
+
+/**
+ * Калибровка оценки скорости по двум виртуальным рубежам.
+ *
+ * Радара нет, поэтому скорость считается по видео: две линии поперёк
+ * дороги в долях кадра и реальное расстояние между ними в метрах. Момент
+ * пересечения каждой линии трек машины и даёт скорость.
+ */
+export interface SpeedSettings {
+  enabled: boolean
+  line_a: Point[]
+  line_b: Point[]
+  distance_m: number
+  min_kmh?: number
+  max_kmh?: number
 }
 
 export interface StorageConfig {
@@ -3890,7 +3920,7 @@ export interface PushConfig {
 // --- Распознавание лиц и автомобильных номеров ---
 
 // Причина, по которой создана запись архива.
-export type TriggerType = 'manual' | 'always' | 'object' | 'line' | 'face' | 'plate' | 'acs'
+export type TriggerType = 'manual' | 'always' | 'object' | 'line' | 'face' | 'plate' | 'acs' | 'audio' | 'speech' | 'speed'
 
 // Результат сравнения со справочником.
 export type MatchType = 'unknown' | 'known' | 'blocked'
@@ -5142,6 +5172,10 @@ export interface SecurityRule {
   min_similarity: number
   // Минимальная уверенность детекции события (0..1), 0 — не проверять.
   min_confidence: number
+  // Условие по измеренной скорости машины, км/ч: 0 — граница не задана.
+  // Событие без замера скорости условие не выполняет.
+  min_speed_kmh?: number
+  max_speed_kmh?: number
   // Дни недели сценария, 0 = воскресенье … 6 = суббота. Пусто — все дни.
   weekdays: number[]
   // Окно суток «HH:MM»; пусто — круглосуточно.

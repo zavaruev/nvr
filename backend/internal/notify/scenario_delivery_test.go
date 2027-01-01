@@ -56,6 +56,12 @@ func TestApplyAttachment(t *testing.T) {
 	if r.ClipMaxMB != 30 {
 		t.Errorf("предел размера клипа не должен меняться: %d", r.ClipMaxMB)
 	}
+
+	// «Звук фразы»: у события речи нет снимка, а видео сценарий не просил.
+	audio := applyAttachment(Rule{SendSnapshot: true, SendClip: true}, domain.NotifyAttachAudio)
+	if audio.SendSnapshot || audio.SendClip {
+		t.Error("«звук фразы» не должен тащить за собой снимок и видео канала")
+	}
 }
 
 // Сценарий выбрал канал явно: его уведомление уходит в этот канал, даже

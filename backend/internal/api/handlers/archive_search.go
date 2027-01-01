@@ -50,6 +50,20 @@ type archiveSearch struct {
 	// «седан с номером» оператор должен по свидетельству детектора,
 	// а не по марке, которой не целилась модель.
 	Kinds []string
+
+	// PlateNorm — запрос, если он похож на автомобильный номер: верхний
+	// регистр, латиница вместо букв-двойников, без разделителей (тот же вид,
+	// в каком номер лежит в журнале). Пусто, если запрос не про номер.
+	PlateNorm string
+
+	// PlateCore — «тело» номера, номер без кода региона. Именно оно
+	// читается OCR устойчиво, а регион путается почти всегда.
+	PlateCore string
+
+	// fuzzy — можно ли спрашивать у базы похожесть номеров: для этого нужно
+	// расширение pg_trgm, а у разбора запроса доступа к базе нет. Ставит
+	// обработчик перед выборкой.
+	fuzzy bool
 }
 
 // archiveSynonyms — стемы слов, за которыми стоит класс объекта детектора.
@@ -191,7 +205,101 @@ func parseArchiveSearch(raw string) archiveSearch {
 		parsed.Keywords = append(parsed.Keywords, word)
 	}
 
+	parsed.PlateNorm, parsed.PlateCore = plateQueryParts(parsed.Query)
 	return parsed
+}
+
+// plateFuzzyThreshold — с какой похожести номер считается тем же самым.
+//
+// Замерено на своих номерах (pg_trgm): варианты одного автомобиля,
+// прочитанные OCR, дают 0.43–0.58 (K136TK147 против K136TK767 — 0.43,
+// против K136TK74 — 0.46, против K136TK16 — 0.58), а разные номера — 0.0.
+// Но одна перепутанная буква даёт 0.54 (K136TK147 против A136TK147), так
+// что порог ловит и чужие номера: поэтому такие совпадения идут в выдаче
+// последними и с пометкой «похожий номер», а не наравне с точными.
+const plateFuzzyThreshold = 0.4
+
+// plateQueryParts разбирает запрос как автомобильный номер.
+//
+// Возвращает нормализованный номер (верхний регистр, латиница вместо букв-
+// двойников, без разделителей — тот же вид, в каком его хранит журнал) и
+// «тело» номера — без кода региона. Пустые строки означают, что запрос не
+// про номер: свободный текст вроде «красная машина» номером не считается.
+//
+// Зачем тело. Цифры региона OCR путает чаще всего: один и тот же автомобиль
+// за неделю читается как K136TK147, K136TK74, K136TK16, K136TK767. Поиск по
+// полному номеру находил только те проезды, где регион угадан так же, а по
+// телу (K136TK) — все.
+func plateQueryParts(query string) (norm, core string) {
+	// Разделители в номере — пробел или дефис («А123ВС 77»), их и снимаем.
+	// Всё остальное, что не буква и не цифра, означает, что запрос — не
+	// номер: «машина К136ТК147» номером не считается.
+	var compact strings.Builder
+	for _, r := range strings.TrimSpace(query) {
+		switch {
+		case r == ' ' || r == '\t' || r == '-' || r == '\u00a0':
+			continue
+		case r >= '0' && r <= '9', r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z',
+			r >= 'А' && r <= 'Я', r >= 'а' && r <= 'я', r == 'Ё', r == 'ё':
+			compact.WriteRune(r)
+		default:
+			return "", ""
+		}
+	}
+	raw := compact.String()
+	norm = textsearch.PlateNorm(raw)
+	// Нормализация выбрасывает буквы, у которых нет латинского двойника:
+	// если что-то выброшено — это не номер.
+	if len([]rune(norm)) != len([]rune(raw)) || len([]rune(norm)) < 5 {
+		return "", ""
+	}
+	letters, digits := 0, 0
+	for _, r := range norm {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			letters++
+		case r >= '0' && r <= '9':
+			digits++
+		default:
+			return "", ""
+		}
+	}
+	// В номере есть и буквы, и цифры: «147» и «машина» номером не являются.
+	if letters < 2 || digits < 2 {
+		return "", ""
+	}
+	return norm, plateCoreOf(norm)
+}
+
+// plateCoreOf отрезает от номера код региона.
+//
+// Регион — цифры в хвосте номера (147, 77, 178). Если хвост цифр один или
+// его нет, тело — весь номер: запрос «K136TK» ищет по началу номера, и
+// это тоже полезно.
+func plateCoreOf(norm string) string {
+	runes := []rune(norm)
+	end := len(runes)
+	for end > 0 && runes[end-1] >= '0' && runes[end-1] <= '9' {
+		end--
+	}
+	// Оставить без хвоста можно только номер, в котором остались и буквы,
+	// и цифры: иначе «A12345» превратится в «A» и совпадёт со всем.
+	if len(runes)-end < 2 {
+		return norm
+	}
+	core := runes[:end]
+	letters, digits := 0, 0
+	for _, r := range core {
+		if r >= 'A' && r <= 'Z' {
+			letters++
+		} else {
+			digits++
+		}
+	}
+	if letters < 2 || digits < 2 {
+		return norm
+	}
+	return string(core)
 }
 
 // where собирает условие фильтра по разобранному запросу.
@@ -271,6 +379,28 @@ func (s archiveSearch) where(alias string, nextArg int) (string, []any) {
 			args = append(args, "%"+latin+"%")
 			nextArg++
 		}
+	}
+
+	// Номер ищем ещё и по телу — без кода региона. Регион OCR путает
+	// чаще всего, и по полному номеру находились только те проезды, где
+	// он угадан так же.
+	if s.PlateCore != "" {
+		anyParts = append(anyParts,
+			"COALESCE("+alias+"metadata->>'plate_text','') LIKE $"+strconv.Itoa(nextArg))
+		args = append(args, s.PlateCore+"%")
+		nextArg++
+	}
+
+	// И последняя ступень — похожие номера: одна перепутанная буква
+	// делает номер другим, и по точному сравнению такой проезд не
+	// находится вовсе. Нужно расширение pg_trgm, поэтому условие
+	// включает обработчик (s.fuzzy), а не разбор запроса.
+	if s.fuzzy && s.PlateNorm != "" {
+		anyParts = append(anyParts,
+			"similarity(COALESCE("+alias+"metadata->>'plate_text',''), $"+strconv.Itoa(nextArg)+
+				") >= "+strconv.FormatFloat(plateFuzzyThreshold, 'f', 2, 64))
+		args = append(args, s.PlateNorm)
+		nextArg++
 	}
 
 	// Атрибуты машины: марка, модель, тип кузова, цвет, ракурс. Ищем
@@ -406,6 +536,17 @@ func hasVehicleClass(classes []string) bool {
 		}
 	}
 	return false
+}
+
+// speechMatchCondition — условие «в сказанной фразе прозвучали слова запроса».
+//
+// Речь лежит в audio_events.transcript, и у неё та же беда, что у подписей
+// кадров: Whisper пишет слово в том падеже, в каком его сказали («кролика»,
+// «кроликов»), а оператор ищет «кролик». Поэтому полнотекстовый поиск с
+// русской морфологией, а не ILIKE.
+func speechMatchCondition(alias string, placeholder int) string {
+	return "to_tsvector('russian', COALESCE(" + alias + "transcript, '')) @@ " +
+		"websearch_to_tsquery('russian', $" + strconv.Itoa(placeholder) + ")"
 }
 
 // captionMatchCondition — условие «подпись кадра совпала с запросом».

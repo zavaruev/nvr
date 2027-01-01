@@ -37,10 +37,10 @@ func (r *DetectionSettingsRepo) Get(ctx context.Context, cameraID uuid.UUID) (*d
 		          min_object_area, max_object_area, max_aspect_ratio, static_seconds,
 		          abandoned_seconds, abandoned_classes,
 		          face_min_confidence, face_requires_person, class_thresholds,
-		          vehicle_attributes, updated_at`
+		          vehicle_attributes, speed, updated_at`
 
 	var s domain.DetectionSettings
-	var zoneRaw, ignoreZonesRaw, lineRaw, plateZoneRaw, classThresholdsRaw []byte
+	var zoneRaw, ignoreZonesRaw, lineRaw, plateZoneRaw, classThresholdsRaw, speedRaw []byte
 	err := r.db.QueryRow(ctx, q, cameraID).Scan(
 		&s.CameraID, &s.Enabled, &s.ObjectClasses, &s.MinConfidence, &s.DetectTypes,
 		&zoneRaw, &ignoreZonesRaw, &lineRaw, &s.LineDirection, &s.SaveSnapshots, &s.RecordMode,
@@ -50,7 +50,7 @@ func (r *DetectionSettingsRepo) Get(ctx context.Context, cameraID uuid.UUID) (*d
 		&s.MinObjectArea, &s.MaxObjectArea, &s.MaxAspectRatio, &s.StaticSeconds,
 		&s.AbandonedSeconds, &s.AbandonedClasses,
 		&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw,
-		&s.VehicleAttributes, &s.UpdatedAt,
+		&s.VehicleAttributes, &speedRaw, &s.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("get detection settings: %w", err)
@@ -61,6 +61,7 @@ func (r *DetectionSettingsRepo) Get(ctx context.Context, cameraID uuid.UUID) (*d
 	s.Line = decodePoints(lineRaw)
 	s.PlateZone = decodePoints(plateZoneRaw)
 	s.ClassThresholds = decodeThresholds(classThresholdsRaw)
+	s.Speed = decodeSpeed(speedRaw)
 	return &s, nil
 }
 
@@ -76,11 +77,11 @@ func (r *DetectionSettingsRepo) GetIfExists(ctx context.Context, cameraID uuid.U
 		       min_object_area, max_object_area, max_aspect_ratio, static_seconds,
 		       abandoned_seconds, abandoned_classes,
 			       face_min_confidence, face_requires_person, class_thresholds,
-			       vehicle_attributes, updated_at
+		       vehicle_attributes, speed, updated_at
 		FROM detection_settings WHERE camera_id = $1`
 
 	var s domain.DetectionSettings
-	var zoneRaw, ignoreZonesRaw, lineRaw, plateZoneRaw, classThresholdsRaw []byte
+	var zoneRaw, ignoreZonesRaw, lineRaw, plateZoneRaw, classThresholdsRaw, speedRaw []byte
 	err := r.db.QueryRow(ctx, q, cameraID).Scan(
 		&s.CameraID, &s.Enabled, &s.ObjectClasses, &s.MinConfidence, &s.DetectTypes,
 		&zoneRaw, &ignoreZonesRaw, &lineRaw, &s.LineDirection, &s.SaveSnapshots, &s.RecordMode,
@@ -90,7 +91,7 @@ func (r *DetectionSettingsRepo) GetIfExists(ctx context.Context, cameraID uuid.U
 		&s.MinObjectArea, &s.MaxObjectArea, &s.MaxAspectRatio, &s.StaticSeconds,
 		&s.AbandonedSeconds, &s.AbandonedClasses,
 		&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw,
-		&s.VehicleAttributes, &s.UpdatedAt,
+		&s.VehicleAttributes, &speedRaw, &s.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -104,6 +105,7 @@ func (r *DetectionSettingsRepo) GetIfExists(ctx context.Context, cameraID uuid.U
 	s.Line = decodePoints(lineRaw)
 	s.PlateZone = decodePoints(plateZoneRaw)
 	s.ClassThresholds = decodeThresholds(classThresholdsRaw)
+	s.Speed = decodeSpeed(speedRaw)
 	return &s, nil
 }
 
@@ -145,7 +147,7 @@ func (r *DetectionSettingsRepo) listSettings(ctx context.Context, filter string)
 		       d.min_object_area, d.max_object_area, d.max_aspect_ratio, d.static_seconds,
 		       d.abandoned_seconds, d.abandoned_classes,
 		       d.face_min_confidence, d.face_requires_person, d.class_thresholds,
-		       d.vehicle_attributes, d.updated_at
+		       d.vehicle_attributes, d.speed, d.updated_at
 		FROM detection_settings d `
 
 	q := selectCols + filter
@@ -159,7 +161,7 @@ func (r *DetectionSettingsRepo) listSettings(ctx context.Context, filter string)
 	var out []domain.DetectionSettings
 	for rows.Next() {
 		var s domain.DetectionSettings
-		var zoneRaw, ignoreZonesRaw, lineRaw, plateZoneRaw, classThresholdsRaw []byte
+		var zoneRaw, ignoreZonesRaw, lineRaw, plateZoneRaw, classThresholdsRaw, speedRaw []byte
 		if err := rows.Scan(
 			&s.CameraID, &s.Enabled, &s.ObjectClasses, &s.MinConfidence, &s.DetectTypes,
 			&zoneRaw, &ignoreZonesRaw, &lineRaw, &s.LineDirection, &s.SaveSnapshots, &s.RecordMode,
@@ -169,7 +171,7 @@ func (r *DetectionSettingsRepo) listSettings(ctx context.Context, filter string)
 			&s.MinObjectArea, &s.MaxObjectArea, &s.MaxAspectRatio, &s.StaticSeconds,
 			&s.AbandonedSeconds, &s.AbandonedClasses,
 			&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw,
-			&s.VehicleAttributes, &s.UpdatedAt,
+			&s.VehicleAttributes, &speedRaw, &s.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scan detection settings: %w", err)
 		}
@@ -178,6 +180,7 @@ func (r *DetectionSettingsRepo) listSettings(ctx context.Context, filter string)
 		s.Line = decodePoints(lineRaw)
 		s.PlateZone = decodePoints(plateZoneRaw)
 		s.ClassThresholds = decodeThresholds(classThresholdsRaw)
+		s.Speed = decodeSpeed(speedRaw)
 		out = append(out, s)
 	}
 	return out, rows.Err()
@@ -243,6 +246,7 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 			vehicle_attributes   = COALESCE($29, detection_settings.vehicle_attributes),
 			abandoned_seconds    = COALESCE($30, detection_settings.abandoned_seconds),
 			abandoned_classes    = COALESCE($31, detection_settings.abandoned_classes),
+			speed                = COALESCE($32::jsonb, detection_settings.speed),
 			updated_at     = now()
 		WHERE camera_id = $1
 		RETURNING camera_id, enabled, object_classes, min_confidence, detect_types,
@@ -253,7 +257,7 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 		          min_object_area, max_object_area, max_aspect_ratio, static_seconds,
 		          abandoned_seconds, abandoned_classes,
 		          face_min_confidence, face_requires_person, class_thresholds,
-		          vehicle_attributes, updated_at`
+		          vehicle_attributes, speed, updated_at`
 
 	var zoneJSON, ignoreZonesJSON, lineJSON, plateZoneJSON *string
 	if req.Zone != nil {
@@ -288,8 +292,16 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 		classThresholdsJSON = &s
 	}
 
+	// Калибровка скорости: nil — не трогать, {} — снять совсем.
+	var speedJSON *string
+	if req.Speed != nil {
+		b, _ := json.Marshal(req.Speed)
+		s := string(b)
+		speedJSON = &s
+	}
+
 	var s domain.DetectionSettings
-	var zoneRaw, ignoreZonesRaw, lineRaw, plateZoneRaw, classThresholdsRaw []byte
+	var zoneRaw, ignoreZonesRaw, lineRaw, plateZoneRaw, classThresholdsRaw, speedRaw []byte
 	err = tx.QueryRow(ctx, q,
 		cameraID, req.Enabled, req.ObjectClasses, req.MinConfidence, req.DetectTypes,
 		zoneJSON, lineJSON, req.LineDirection, req.SaveSnapshots, req.RecordMode,
@@ -299,7 +311,7 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 		req.MinObjectArea, req.MaxObjectArea, req.MaxAspectRatio, req.StaticSeconds,
 		req.FaceMinConfidence, req.FaceRequiresPerson, classThresholdsJSON, ignoreZonesJSON,
 		req.PlateSource, req.DetectSource, req.VehicleAttributes,
-		req.AbandonedSeconds, req.AbandonedClasses,
+		req.AbandonedSeconds, req.AbandonedClasses, speedJSON,
 	).Scan(
 		&s.CameraID, &s.Enabled, &s.ObjectClasses, &s.MinConfidence, &s.DetectTypes,
 		&zoneRaw, &ignoreZonesRaw, &lineRaw, &s.LineDirection, &s.SaveSnapshots, &s.RecordMode,
@@ -309,7 +321,7 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 		&s.MinObjectArea, &s.MaxObjectArea, &s.MaxAspectRatio, &s.StaticSeconds,
 		&s.AbandonedSeconds, &s.AbandonedClasses,
 		&s.FaceMinConfidence, &s.FaceRequiresPerson, &classThresholdsRaw,
-		&s.VehicleAttributes, &s.UpdatedAt,
+		&s.VehicleAttributes, &speedRaw, &s.UpdatedAt,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("update detection settings: %w", err)
@@ -324,7 +336,29 @@ func (r *DetectionSettingsRepo) Update(ctx context.Context, cameraID uuid.UUID, 
 	s.Line = decodePoints(lineRaw)
 	s.PlateZone = decodePoints(plateZoneRaw)
 	s.ClassThresholds = decodeThresholds(classThresholdsRaw)
+	s.Speed = decodeSpeed(speedRaw)
 	return &s, nil
+}
+
+// decodeSpeed разбирает калибровку оценки скорости из JSONB.
+//
+// Пустой объект — нормальное состояние «калибровки нет», а не ошибка:
+// его возвращает колонка по умолчанию, и интерфейс ждёт от неё именно
+// пустой объект, а не null.
+func decodeSpeed(raw []byte) domain.SpeedSettings {
+	var s domain.SpeedSettings
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &s); err != nil {
+			s = domain.SpeedSettings{}
+		}
+	}
+	if s.LineA == nil {
+		s.LineA = []domain.Point{}
+	}
+	if s.LineB == nil {
+		s.LineB = []domain.Point{}
+	}
+	return s
 }
 
 // decodeThresholds разбирает пороги по классам из JSONB.

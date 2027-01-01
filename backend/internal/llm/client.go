@@ -21,9 +21,12 @@ import (
 	"image/jpeg"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
+	"github.com/nvr/backend/internal/textsearch"
 	"golang.org/x/image/draw"
 )
 
@@ -91,8 +94,13 @@ func New(cfg Config) *Client {
 	if cfg.CaptionTimeout <= 0 {
 		cfg.CaptionTimeout = 2 * time.Minute
 	}
+	// Дефолт 160, а не прежние 120: подпись собирается в JSON-обёртке
+	// (см. captionDescribePrompt), и при малом пределе ответ обрежется
+	// посередине JSON — событие останется без подписи. На медленной
+	// карте предел по-прежнему регулируется через env
+	// (CAPTION_MAX_TOKENS): заданное значение здесь не перезаписывается.
 	if cfg.CaptionMaxTokens <= 0 {
-		cfg.CaptionMaxTokens = 120
+		cfg.CaptionMaxTokens = 160
 	}
 	return &Client{
 		cfg:    cfg,
@@ -261,6 +269,16 @@ func (c *Client) Warm(ctx context.Context) {
 	_, _ = c.ParseQuery(ctx, "человек")
 }
 
+// CaptionResult — что зрячая модель сказала о кадре.
+type CaptionResult struct {
+	// Description — описание кадра по-русски. Пустое, если описывать нечего.
+	Description string
+	// Plates — номера машин, прочитанные с кадра. Только те, что прошли
+	// проверку вида записи (см. sanitizePlates): модель возвращает сюда и
+	// строку «[]», и время с карточки кадра.
+	Plates []string
+}
+
 // CaptionImage описывает кадр одним-двумя предложениями по-русски.
 //
 // Запрос идёт в тот же OpenAI-совместимый API, но с картинкой: content —
@@ -276,14 +294,66 @@ func (c *Client) CaptionImage(ctx context.Context, jpeg []byte, model string) (s
 // CaptionImageFacts описывает кадр с подсказкой от другой модели.
 //
 // facts — проверенные признаки, которые знает система помимо картинки:
-// марка, модель, цвет и год машины от движка атрибутов. Зрячая модель
-// видит кадр целиком, но на мелкой машине путает марку; готовые признаки
-// дают ей то, что она сама разобрать не может, и подпись становится
-// конкретной. По такой подписи ищут словами, поэтому важно, чтобы в ней
-// оказалось ровно то, что лежит в признаках события.
+// марка, модель, цвет и год машины от движка атрибутов, а у замера
+// скорости — ещё и километры в час. Зрячая модель видит кадр целиком, но на
+// мелкой машине путает марку; готовые признаки дают ей то, что она сама
+// разобрать не может, и подпись становится конкретной. По такой подписи
+// ищут словами, поэтому важно, чтобы в ней оказалось ровно то, что лежит в
+// признаках события.
 //
 // Пустой facts означает обычную подпись — поведение не меняется.
 func (c *Client) CaptionImageFacts(ctx context.Context, jpeg []byte, model string, facts []string) (string, error) {
+	mode := CaptionModeDescribe
+	if len(facts) > 0 {
+		mode = CaptionModeAll
+	}
+	res, err := c.CaptionFrame(ctx, jpeg, model, facts, mode)
+	if err != nil {
+		return "", err
+	}
+	return res.Description, nil
+}
+
+// CaptionFrame описывает кадр и заодно просит модель прочитать номера.
+//
+// Описание и номера приходят одним JSON-объектом, поэтому и возвращаются
+// вместе: разбирать ответ дважды незачем, а нумерация нужна там, где
+// событие — машина.
+//
+// mode выбирает вызывающий код: номера спрашивают только там, где они бывают
+// (кадр с машиной), — на кадре с человеком или с собакой номер был бы
+// выдумкой.
+func (c *Client) CaptionFrame(ctx context.Context, jpeg []byte, model string, facts []string, mode CaptionMode) (CaptionResult, error) {
+	reply, err := c.captionRequest(ctx, jpeg, model, captionPromptFor(mode, facts))
+	if err != nil {
+		return CaptionResult{}, err
+	}
+	res := parseCaptionReply(reply)
+	res.Description = cleanCaption(res.Description)
+	return res, nil
+}
+
+// CaptionPlates читает с кадра только номера, без описания.
+//
+// Отдельный режим для случая, когда описание не нужно, а нужен один номер:
+// модель не пишет описание вовсе (description: null) и не тратит на него
+// время — на медленной карте это половина ответа.
+func (c *Client) CaptionPlates(ctx context.Context, jpeg []byte, model string) ([]string, error) {
+	reply, err := c.captionRequest(ctx, jpeg, model, captionPromptFor(CaptionModePlates, nil))
+	if err != nil {
+		return nil, err
+	}
+	return parseCaptionReply(reply).Plates, nil
+}
+
+// captionRequest отправляет зрячей модели кадр с заданием и возвращает
+// текст ответа.
+//
+// Системная роль — по-английски и про JSON: с ней qwen2.5vl отвечает
+// разбираемым объектом, а без неё — то JSON, то фразой в прозе, и ответ
+// приходится разбирать двумя способами (второй способ оставлен как
+// страховка, см. parseCaptionReply).
+func (c *Client) captionRequest(ctx context.Context, jpeg []byte, model, prompt string) (string, error) {
 	if len(jpeg) == 0 {
 		return "", fmt.Errorf("пустой кадр")
 	}
@@ -291,39 +361,38 @@ func (c *Client) CaptionImageFacts(ctx context.Context, jpeg []byte, model strin
 		model = "qwen2.5vl:3b"
 	}
 
-	prompt := captionPrompt
-	if len(facts) > 0 {
-		prompt = captionPromptWithFacts(facts)
-	}
-
 	body, err := json.Marshal(map[string]any{
 		"model": model,
-		"messages": []map[string]any{{
-			"role": "user",
-			"content": []map[string]any{
-				{"type": "text", "text": prompt},
-				{
-					"type": "image_url",
-					"image_url": map[string]string{
-						"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(shrinkForCaption(jpeg)),
+		"messages": []map[string]any{
+			{"role": "system", "content": captionSystemPrompt},
+			{
+				"role": "user",
+				"content": []map[string]any{
+					{"type": "text", "text": prompt},
+					{
+						"type": "image_url",
+						"image_url": map[string]string{
+							"url": "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(shrinkForCaption(jpeg)),
+						},
 					},
 				},
 			},
-		}},
+		},
 		// Небольшая температура вместо нуля: при нуле модель на похожих кадрах
 		// всегда выбирает один и тот же токен и повторяет подпись дословно,
 		// хотя кадры разные.
 		"temperature": 0.2,
 		"top_p":       0.9,
 		"stream":      false,
-		// Одно предложение по заданию. Предел в 200 токенов был с запасом,
-		// но на медленной карте (P104, ~2,5 токена в секунду) сама генерация
-		// и занимала основное время: 200 токенов — это минута. Просим короче
-		// (см. captionPrompt) и по умолчанию режем на 120: этого хватает на
-		// предложение в 25–30 слов, а время ответа падает почти вдвое.
-		// Предел настраивается (CaptionMaxTokens): reasoning-модели сначала
-		// тратят бюджет на внутреннее рассуждение, и при 120 ответ приходит
-		// пустым — для них стенд поднимает предел через env.
+		// Предел настраивается (CaptionMaxTokens), а не зашит в запрос:
+		// описание — одно-два предложения плюс обёртка JSON
+		// (см. captionDescribePrompt), и обрыв посреди JSON оставил бы
+		// событие без подписи, поэтому дефолт поднят до 160 (см. New).
+		// На медленной карте (P104, ~2,5 токена в секунду) сама генерация
+		// и занимает основное время, и там предел по-прежнему
+		// регулируется через env; reasoning-модели при малом пределе
+		// сначала тратят бюджет на внутреннее рассуждение и отвечают
+		// пусто — им тоже нужен запас.
 		"max_tokens": c.cfg.CaptionMaxTokens,
 	})
 	if err != nil {
@@ -365,20 +434,177 @@ func (c *Client) CaptionImageFacts(ctx context.Context, jpeg []byte, model strin
 		return "", fmt.Errorf("модель не вернула ответ")
 	}
 
-	caption := strings.TrimSpace(reply.Choices[0].Message.Content)
-	if caption == "" {
+	answer := strings.TrimSpace(reply.Choices[0].Message.Content)
+	if answer == "" {
 		return "", fmt.Errorf("пустая подпись")
 	}
-	// Некоторые модели любят заключать ответ в кавычки — убираем, чтобы
-	// подпись не выглядела как цитата в интерфейсе.
-	caption = strings.Trim(caption, "\"'«» \n\t")
-	// Модель попросили отвечать «пусто», когда описывать нечего. Возвращаем
-	// пустую строку, а не слово: подпись «пусто» в журнале — тот же мусор,
-	// только короче.
-	if IsEmptyCaption(caption) {
-		return "", nil
+	return answer, nil
+}
+
+// cleanCaption приводит описание в вид, в котором его читает оператор.
+//
+// Модель любит заключать фразу в кавычки и начинать её словами «на кадре»:
+// подпись висит под снимком, и такое начало — лишний шум в журнале. Просьбу
+// в задании qwen2.5vl игнорирует, поэтому убираем сами — это то же самое,
+// что уже делали с кавычками.
+func cleanCaption(text string) string {
+	text = strings.TrimSpace(text)
+	text = strings.Trim(text, "\"'«»")
+	text = strings.TrimSpace(text)
+	text = trimFrameWords(text)
+	// Модель попросили вернуть пустое описание, когда описывать нечего.
+	// Отдаём пустую строку, а не слово: подпись «пусто» в журнале — тот же
+	// мусор, только короче.
+	if IsEmptyCaption(text) {
+		return ""
 	}
-	return caption, nil
+	return text
+}
+
+// trimFrameWords снимает вступление «на кадре» и поднимает первую букву.
+//
+// «На кадре видна улица» → «Видна улица». Если после вступления ничего не
+// осталось, текст возвращается как есть: пустым подпись сделает уже
+// IsEmptyCaption.
+func trimFrameWords(text string) string {
+	lower := strings.ToLower(text)
+	for _, prefix := range captionFrameWords {
+		if !strings.HasPrefix(lower, prefix) {
+			continue
+		}
+		rest := strings.TrimSpace(text[len(prefix):])
+		rest = strings.TrimLeft(rest, " \t:—–-,")
+		rest = strings.TrimSpace(rest)
+		if rest == "" {
+			return text
+		}
+		return capitalizeFirst(rest)
+	}
+	return text
+}
+
+// capitalizeFirst поднимает первую букву строки.
+func capitalizeFirst(text string) string {
+	runes := []rune(text)
+	if len(runes) == 0 {
+		return text
+	}
+	runes[0] = unicode.ToUpper(runes[0])
+	return string(runes)
+}
+
+// captionFrameWords — вступления, с которых модель начинает подпись.
+var captionFrameWords = []string{
+	"на кадре", "на снимке", "на изображении", "на фото",
+}
+
+// parseCaptionReply разбирает ответ модели: JSON с описанием и номерами.
+//
+// Разбор намеренно прощает модели всё, кроме потери текста:
+//   - обёртка в markdown и пояснения до/после — берём от первой «{» до
+//     последней «}»;
+//   - обрезанный по max_tokens JSON — вытаскиваем поле description
+//     по отдельности;
+//   - ответ вообще без JSON (другая модель, старая версия) — считаем
+//     весь текст описанием, как было до перехода на JSON.
+func parseCaptionReply(content string) CaptionResult {
+	raw := strings.TrimSpace(content)
+	start := strings.Index(raw, "{")
+	if start >= 0 {
+		if end := strings.LastIndex(raw, "}"); end > start {
+			var payload struct {
+				Description *string  `json:"description"`
+				Plates      []string `json:"plates"`
+			}
+			if err := json.Unmarshal([]byte(raw[start:end+1]), &payload); err == nil {
+				res := CaptionResult{Plates: sanitizePlates(payload.Plates)}
+				if payload.Description != nil {
+					res.Description = *payload.Description
+				}
+				return res
+			}
+		}
+		// JSON не закрылся (обрыв по max_tokens) или разобрался не до конца:
+		// текст описания в ответе уже есть, и терять его незачем.
+		if desc, ok := captionDescriptionField(raw); ok {
+			return CaptionResult{Description: desc}
+		}
+	}
+	return CaptionResult{Description: raw}
+}
+
+// captionDescriptionRe ищет поле description в обрезанном JSON.
+var captionDescriptionRe = regexp.MustCompile(`"description"\s*:\s*"((?:[^"\\]|\\.)*)"`)
+
+// captionDescriptionField достаёт описание из JSON, который не закрылся.
+func captionDescriptionField(raw string) (string, bool) {
+	m := captionDescriptionRe.FindStringSubmatch(raw)
+	if m == nil {
+		return "", false
+	}
+	var desc string
+	if err := json.Unmarshal([]byte(`"`+m[1]+`"`), &desc); err != nil {
+		return m[1], true
+	}
+	return desc, true
+}
+
+// sanitizePlates оставляет в ответе модели только то, что похоже на номер.
+//
+// Проверка нужна из-за наблюдаемых выходок qwen2.5vl: на просьбу «верни []»
+// модель возвращает ["[]"] — строку, а не пустой список; время с
+// впечатанной в кадр карточки («01.01.2027 15:40:41») считает номером, а на
+// кадре машины без читаемого номера однажды выдала «A12345». Такой номер
+// хуже, чем никакого: поиск по архиву начнёт находить чужое событие.
+//
+// Оставшиеся номера приводятся к тому же виду, в каком их хранит журнал
+// (textsearch.PlateNorm): верхний регистр, кириллица-двойник → латиница,
+// без разделителей. «А 123 ВС 77» и «A123BC77» — один номер, и поиск
+// обязан находить оба написания.
+func sanitizePlates(plates []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, plate := range plates {
+		plate = strings.TrimSpace(strings.Trim(plate, "\"'«»"))
+		if !looksLikePlate(plate) {
+			continue
+		}
+		stored := textsearch.PlateNorm(plate)
+		if stored == "" || seen[stored] {
+			continue
+		}
+		seen[stored] = true
+		out = append(out, stored)
+	}
+	return out
+}
+
+// looksLikePlate проверяет, что строка может быть номером.
+//
+// Букв и цифр требуем минимум по две: номер без букв («123456») или с одной
+// буквой («A12345») — это не номер, а правдоподобная выдумка модели.
+// Алфавит — только латиница и кириллица: иероглифы журнал не хранит, и
+// после нормализации от «京A12345» осталась бы половина номера.
+func looksLikePlate(plate string) bool {
+	runes := []rune(plate)
+	if len(runes) < 5 || len(runes) > 14 {
+		return false
+	}
+	var letters, digits int
+	for _, r := range runes {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z',
+			r >= 'А' && r <= 'Я', r >= 'а' && r <= 'я', r == 'Ё', r == 'ё':
+			letters++
+		case r >= '0' && r <= '9':
+			digits++
+		case r == ' ' || r == '-':
+			// «А123ВС 77» — код региона через пробел.
+		default:
+			return false
+		}
+	}
+	return letters >= 2 && digits >= 2
 }
 
 // IsEmptyCaption сообщает, что модель не нашла на кадре ничего описуемого.
@@ -451,54 +677,106 @@ func shrinkForCaption(jpegBytes []byte) []byte {
 	return buf.Bytes()
 }
 
-// captionPrompt — задание зрячей модели на описание кадра.
+// captionSystemPrompt — системная роль зрячей модели.
 //
-// Примеры в задании пришлось убрать: модель повторяла их дословно. На
-// тёмных ночных кадрах и на кадрах без людей qwen2.5vl:3b выдавала ровно
-// подставленный образец («Мужчина в синей куртке идёт к калитке») — за месяц
-// таких подписей набралось 52 штуки на событиях, где не было ни человека,
-// ни калитки. Теперь в задании нет ни одного содержательного примера, за
-// который можно зацепиться.
-//
-// Явный маркер «пусто» нужен, чтобы у модели был законный способ сказать
-// «ничего не разобрать»: без него она обязана что-то назвать и называет
-// первое правдоподобное, то есть выдумывает.
-const captionPrompt = `Опиши кадр с камеры видеонаблюдения одним коротким предложением по-русски, не больше 20 слов.
-Скажи, кто или что в кадре, цвет одежды человека или цвет машины и обстановку,
-если она различима.
-Пиши только то, что действительно видно на этом кадре. Ничего не придумывай:
-если людей и машин не видно, не упоминай их.
-Если кадр тёмный, размытый или на нём нечего описать, ответь одним словом: пусто.
-Не пиши «на кадре», «на снимке», «видно». Без вступлений, без кавычек и без примеров.`
+// Формулировка взята у коллег из соседнего проекта: она держит модель в
+// JSON. Без неё qwen2.5vl на одном и том же задании отвечает то объектом,
+// то прозой, и подпись приходится разбирать двумя способами.
+const captionSystemPrompt = `You are a precise CCTV vision assistant. Always respond with valid JSON only, without markdown or commentary.`
 
-// captionFactsPrompt — задание для кадра, где система уже знает машину.
-//
-// Отличий от обычного задания три, и все существенные:
-//
-//  1. Признаки стоят ДО описания обстановки: модель читает их раньше
-//     картинки и не успевает придумать своё описание машины, которое
-//     потом пришлось бы согласовывать.
-//  2. Сказано «не спорь»: без этого VLM на тёмном кадре называет белую
-//     машину серой, и в подписи появляется цвет, которого нет в признаках.
-//     По подписи ищут, и расхождение с признаками — это два разных ответа
-//     на один вопрос.
-//  3. Разрешено добавить обстановку: признаки описывают только машину,
-//     а подпись — кадр целиком (двор, ворота, снег).
-const captionFactsPrompt = `Опиши кадр с камеры видеонаблюдения одним коротким предложением по-русски, не больше 20 слов.
-%s
-Это проверенные признаки: называй машину так же и не спорь с ними — не меняй цвет, марку, модель и год.
-Если в кадре несколько машин, опиши ту, к которой относятся признаки.
-Добавь, что происходит вокруг: кто ещё в кадре и какая обстановка, если это различимо.
-Пиши только то, что действительно видно. Ничего не придумывай.
-Если кадр тёмный, размытый или на нём нечего описать, ответь одним словом: пусто.
-Не пиши «на кадре», «на снимке», «видно». Без вступлений, без кавычек и без примеров.`
+// captionSubject — то, что видит модель. Подставляется вместо subjectMark.
+const captionSubject = "кадр с камеры видеонаблюдения"
 
-// captionPromptWithFacts подставляет признаки в задание.
+// subjectMark — место под кадр в заданиях ниже.
+const subjectMark = "{{subject}}"
+
+// CaptionMode — что именно спросить у модели об одном и том же кадре.
+type CaptionMode int
+
+const (
+	// CaptionModeAll — описание и номера: для кадра, где может быть номер.
+	CaptionModeAll CaptionMode = iota
+	// CaptionModeDescribe — только описание: для остальных кадров.
+	CaptionModeDescribe
+	// CaptionModePlates — только номера, без описания.
+	CaptionModePlates
+)
+
+// captionAllPrompt — режим «всё»: описание и номера.
+//
+// Примеры в задании держать нельзя: модель повторяла их дословно и на
+// тёмных ночных кадрах выдавала подставленный образец. Здесь примеров нет,
+// кроме формата ответа.
+const captionAllPrompt = `Проанализируй {{subject}}.
+1) Напиши по-русски (строго на русском языке!) краткое фактическое описание в 1–2 предложениях: машины, люди, действия. Не выдумывай детали.
+2) Добавь автомобильные номера ТОЛЬКО если каждая буква и цифра крупные, чёткие и на 100% читаемы; размытые/мелкие номера НЕ угадывай (верни []).
+Верни ТОЛЬКО JSON: {"description": "...", "plates": ["..."]}.`
+
+// captionDescribePrompt — режим «описание»: только текст, без номеров.
+const captionDescribePrompt = `Опиши по-русски в 1–2 коротких фактических предложениях, что видно и происходит на {{subject}} (машины, цвет, люди, действия). Не выдумывай детали, которых не видно. Пиши строго на русском языке. Верни ТОЛЬКО JSON: {"description": "...", "plates": []}.`
+
+// captionPlatesPrompt — режим «номера»: только номера.
+const captionPlatesPrompt = `Прочитай автомобильные номера на {{subject}}. Добавляй номер ТОЛЬКО если каждая буква и цифра крупные, чёткие и читаются на 100% без догадок. Если номер мелкий, размытый или нечитаемый — верни пустой массив []. Верни ТОЛЬКО JSON: {"description": null, "plates": ["НОМЕР1"]}.`
+
+// captionNothingLine — законный способ сказать «описывать нечего».
+//
+// Без него у модели нет выхода, кроме описания: на тёмном кадре она выдаёт
+// «Кадр полностью чёрный, ничего не видно» и такое описание попадает в
+// журнал. Проверено на живом кадре: формулировка «верни пустое описание»
+// бесполезна — модель всё равно описывает темноту, а «не описывай сам кадр»
+// работает.
+const captionNothingLine = `Если на кадре нечего описать (тёмный, размытый или пустой кадр) — не описывай сам кадр, верни ровно {"description": "", "plates": []}.`
+
+// captionPromptFor собирает задание выбранного режима.
+//
+// Проверенные признаки ставятся сразу после «кадра», до требований к
+// описанию: модель читает их раньше картинки и не успевает придумать своё
+// описание машины, которое потом пришлось бы согласовывать.
+func captionPromptFor(mode CaptionMode, facts []string) string {
+	subject := captionSubject
+	if len(facts) > 0 {
+		subject += captionFactsBlock(facts)
+	}
+
+	var prompt string
+	switch mode {
+	case CaptionModePlates:
+		prompt = captionPlatesPrompt
+	case CaptionModeDescribe:
+		prompt = captionDescribePrompt
+	default:
+		prompt = captionAllPrompt
+	}
+	prompt = strings.Replace(prompt, subjectMark, subject, 1)
+	if mode != CaptionModePlates {
+		prompt += "\n" + captionNothingLine
+	}
+	return prompt
+}
+
+// captionFactsBlock — проверенные признаки отдельным абзацем под кадром.
 //
 // Строки-признаки приходят уже по-русски и по одной на строку — так модель
 // читает их как список фактов, а не как часть фразы.
-func captionPromptWithFacts(facts []string) string {
-	return fmt.Sprintf(captionFactsPrompt, strings.Join(facts, "\n"))
+//
+// «Не спорь» — главная часть абзаца: без неё VLM на тёмном кадре называет
+// белую машину серой, и в подписи появляется цвет, которого нет в
+// признаках. По подписи ищут, и расхождение с признаками — это два разных
+// ответа на один вопрос.
+//
+// Если среди признаков есть скорость, отдельно просим назвать её в подписи:
+// без этой просьбы qwen2.5vl:7b пересказывает цвет и направление, а число
+// пропускает — проверено на живом кадре (скорость в кадре не видна, и
+// модель считает её необязательной подробностью).
+func captionFactsBlock(facts []string) string {
+	joined := strings.Join(facts, "\n")
+	for _, f := range facts {
+		if strings.Contains(f, "км/ч") {
+			joined += "\nСкорость обязательно назови в подписи числом и «км/ч»."
+			break
+		}
+	}
+	return "\nЭто проверенные признаки: называй машину так же и не спорь с ними — не меняй цвет, марку, модель и год.\n" + joined
 }
 
 // parseContent вытаскивает JSON из ответа модели.

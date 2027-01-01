@@ -172,3 +172,63 @@ func TestSpeechRuleRequiresFaceInFrame(t *testing.T) {
 		t.Fatal("неопознанное лицо не должно подтверждать владельца голоса")
 	}
 }
+
+// Короткое слово голосом не опознать: вектор говорящего считается по фразе
+// длиннее секунды. Сценарий «слово + пользователь» на таком слове не
+// срабатывает, и причина отказа обязана называть длину фразы — иначе
+// оператор ищет проблему в справочнике голосов.
+func TestSpeechShortPhraseRejectExplainsVoice(t *testing.T) {
+	e := NewSecurityRuleEngine(nil, nil)
+	camera := uuid.New()
+	user := uuid.New()
+	rule := speechRule(camera, "кролик")
+	rule.UserIDs = []uuid.UUID{user}
+	rule.MatchTypes = []string{string(domain.MatchKnown)}
+
+	// Одно слово, 0.6 с: голос не посчитан, совпадение unknown.
+	short := ruleEvent{
+		CameraID: camera, CameraName: "кухня",
+		ObjectClass: domain.ObjectClassSpeech, SpeechText: "КРОЛИК",
+		SpeechSeconds: 0.6, MatchType: string(domain.MatchUnknown),
+	}
+	fails := e.ruleMatchesEvent(rule, short)
+	if len(fails) == 0 {
+		t.Fatal("короткая фраза с unknown не должна проходить сценарий с пользователем")
+	}
+	hint := false
+	for _, f := range fails {
+		if strings.Contains(f.detail, "короче секунды") {
+			hint = true
+		}
+	}
+	if !hint {
+		t.Fatalf("в причинах отказа нет пояснения про короткую фразу: %+v", fails)
+	}
+
+	// В журнал пропусков приписка попадает один раз, а не к каждой причине.
+	e.noteReject(rule, short, fails)
+	got := e.Rejects(rule.ID, 10)
+	if len(got) != 1 || strings.Count(got[0].Detail, "короче секунды") != 1 {
+		t.Fatalf("в журнале пропусков пояснение должно быть одно: %q",
+			got[0].Detail)
+	}
+
+	// Длинная фраза с тем же словом: то же условие по пользователю, но
+	// пояснения про длину уже нет — голос есть, дело в самом владельце.
+	long := short
+	long.SpeechText = "Мама вчера тоже кролика готовила"
+	long.SpeechSeconds = 2.8
+	for _, f := range e.ruleMatchesEvent(rule, long) {
+		if strings.Contains(f.detail, "короче секунды") {
+			t.Fatalf("для длинной фразы пояснение про длину ни к чему: %q", f.detail)
+		}
+	}
+
+	// Голос кати в справочнике, фраза со словоформой «кролика» — проходит.
+	long.MatchedName = "катя"
+	long.MatchedUserID = &user
+	long.MatchType = string(domain.MatchKnown)
+	if fails := e.ruleMatchesEvent(rule, long); len(fails) != 0 {
+		t.Fatalf("словоформа должна подходить сценарию: %+v", fails)
+	}
+}

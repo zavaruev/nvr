@@ -123,6 +123,16 @@ function toForm(s: DetectionSettings) {
     face_requires_person: s.face_requires_person ?? true,
     // Пороги по классам: пусто — все классы считаются по общему порогу.
     class_thresholds: (s.class_thresholds || {}) as Record<string, number>,
+    // Оценка скорости машин по двум рубежам. Пустые линии и нулевая
+    // дистанция — калибровки нет, скорость не считается.
+    speed: {
+      enabled: s.speed?.enabled ?? false,
+      line_a: s.speed?.line_a || [],
+      line_b: s.speed?.line_b || [],
+      distance_m: s.speed?.distance_m ?? 0,
+      min_kmh: s.speed?.min_kmh ?? 5,
+      max_kmh: s.speed?.max_kmh ?? 250,
+    },
   }
 }
 
@@ -164,6 +174,10 @@ export default function DetectionSettingsPanel({ cameraId, snapshotUrl, zoneSnap
   // Кадр для разметки чёрных зон. Отдельный ref: картинка своя, потому что
   // разметка идёт по основному потоку (как и у зоны номеров).
   const ignoreImgRef = useRef<HTMLImageElement>(null)
+  // Кадр для рубежей скорости. Отдельная ссылка по той же причине, что и
+  // у остальных кадров: React оставляет в одной ссылке последний
+  // смонтированный элемент, и клик по чужому кадру даёт координаты не оттуда.
+  const speedImgRef = useRef<HTMLImageElement>(null)
   // Индекс зоны, в которую добавляются точки. null — следующая точка
   // начнёт новую зону.
   const [activeIgnoreZone, setActiveIgnoreZone] = useState<number | null>(null)
@@ -321,6 +335,37 @@ export default function DetectionSettingsPanel({ cameraId, snapshotUrl, zoneSnap
   const clearLine = () => {
     patch('line', [])
     setNextPoint(0)
+  }
+
+  /**
+   * Клик по кадру в разметке рубежей скорости: четыре клика — две
+   * точки рубежа A и две точки рубежа B.
+   *
+   * Порядок именно такой: сначала оба конца ближнего рубежа, потом оба
+   * конца дальнего. Так оператор рисует так, как видит: линия поперёк
+   * дороги, затем вторая дальше. По этому же порядку считается
+   * направление «вперёд» (A → B).
+   */
+  const handleSpeedClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const p = pointFromClick(e, speedImgRef.current)
+    if (!p) return
+    const sp = form.speed
+    let line_a = [...sp.line_a]
+    let line_b = [...sp.line_b]
+    if (line_a.length < 2) {
+      line_a = line_a.length === 0 ? [p] : [line_a[0], p]
+    } else if (line_b.length < 2) {
+      line_b = line_b.length === 0 ? [p] : [line_b[0], p]
+    } else {
+      // Оба рубежа уже есть — начинаем разметку заново с рубежа A.
+      line_a = [p]
+      line_b = []
+    }
+    patch('speed', { ...sp, line_a, line_b })
+  }
+
+  const clearSpeedLines = () => {
+    patch('speed', { ...form.speed, line_a: [], line_b: [] })
   }
 
   /**
@@ -698,6 +743,164 @@ export default function DetectionSettingsPanel({ cameraId, snapshotUrl, zoneSnap
               })}
             </p>
           )}
+        </>
+      )}
+
+      {/* Скорость машин по двум рубежам.
+          Радара у нас нет: скорость считается по времени проезда между
+          двумя нарисованными линиями, расстояние между которыми известно.
+          Поэтому на кадре — четыре клика (два конца рубежа A, два конца
+          рубежа B) и поле «расстояние, м». Появляется только у камер, где
+          ищутся объекты: без детекции машин мерить нечего. */}
+      {form.detect_types.includes('object') && (
+        <>
+          <h4 style={{ fontSize: 14, margin: '0 0 4px' }}>
+            {t('detectionPanel.speedTitle')}
+          </h4>
+          <p style={{ fontSize: 12, color: 'var(--text-secondary)', margin: '0 0 8px' }}>
+            {form.speed.line_a.length < 2 && form.speed.line_b.length === 0 &&
+              t('detectionPanel.speedHintEmpty')}
+            {form.speed.line_a.length === 1 && t('detectionPanel.speedHintAOne')}
+            {form.speed.line_a.length === 2 && form.speed.line_b.length < 2 &&
+              t('detectionPanel.speedHintB')}
+            {form.speed.line_a.length === 2 && form.speed.line_b.length === 2 &&
+              t('detectionPanel.speedHintDone')}
+          </p>
+
+          {Boolean(detectFrameUrl) && (
+            <div
+              onClick={handleSpeedClick}
+              style={{ position: 'relative', marginBottom: 10, borderRadius: 8, overflow: 'hidden', cursor: 'crosshair', border: '1px solid var(--border)', lineHeight: 0 }}
+            >
+              <img ref={speedImgRef} src={detectFrameUrl} alt={t('detectionPanel.frameAlt')} style={{ width: '100%', display: 'block', userSelect: 'none' }} draggable={false} />
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none' }}
+              >
+                {form.speed.line_a.length === 2 && (
+                  <line
+                    x1={form.speed.line_a[0].x * 100} y1={form.speed.line_a[0].y * 100}
+                    x2={form.speed.line_a[1].x * 100} y2={form.speed.line_a[1].y * 100}
+                    stroke="#0a84ff" strokeWidth="0.6" vectorEffect="non-scaling-stroke"
+                  />
+                )}
+                {form.speed.line_b.length === 2 && (
+                  <line
+                    x1={form.speed.line_b[0].x * 100} y1={form.speed.line_b[0].y * 100}
+                    x2={form.speed.line_b[1].x * 100} y2={form.speed.line_b[1].y * 100}
+                    stroke="#f59e0b" strokeWidth="0.6" vectorEffect="non-scaling-stroke"
+                  />
+                )}
+                {[...form.speed.line_a, ...form.speed.line_b].map((p: Point, i: number) => (
+                  <circle
+                    key={i}
+                    cx={p.x * 100} cy={p.y * 100} r="1.6"
+                    fill={i < 2 ? '#0a84ff' : '#f59e0b'} stroke="#fff" strokeWidth="0.3"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                ))}
+              </svg>
+              {/* Подписи рубежей — обычными элементами поверх кадра, а не
+                  текстом в SVG: viewBox растянут на весь кадр, и буквы в нём
+                  искажались бы по пропорциям. */}
+              {form.speed.line_a.length === 2 && (
+                <span style={{
+                  position: 'absolute',
+                  left: `${((form.speed.line_a[0].x + form.speed.line_a[1].x) / 2) * 100}%`,
+                  top: `${((form.speed.line_a[0].y + form.speed.line_a[1].y) / 2) * 100}%`,
+                  transform: 'translate(-50%, -50%)',
+                  fontSize: 11, fontWeight: 700, color: '#fff', lineHeight: 1.4,
+                  background: '#0a84ff', padding: '1px 5px', borderRadius: 4,
+                }}>A</span>
+              )}
+              {form.speed.line_b.length === 2 && (
+                <span style={{
+                  position: 'absolute',
+                  left: `${((form.speed.line_b[0].x + form.speed.line_b[1].x) / 2) * 100}%`,
+                  top: `${((form.speed.line_b[0].y + form.speed.line_b[1].y) / 2) * 100}%`,
+                  transform: 'translate(-50%, -50%)',
+                  fontSize: 11, fontWeight: 700, color: '#fff', lineHeight: 1.4,
+                  background: '#f59e0b', padding: '1px 5px', borderRadius: 4,
+                }}>B</span>
+              )}
+            </div>
+          )}
+
+          <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end', flexWrap: 'wrap', marginBottom: 8 }}>
+            <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+              <span style={{ color: 'var(--text-secondary)' }}>
+                {t('detectionPanel.speedDistance')}
+              </span>
+              <input
+                className="input" type="number" min={0} max={500} step={0.5}
+                style={{ width: 130, fontSize: 13 }}
+                value={form.speed.distance_m || ''}
+                onChange={(e) => patch('speed', {
+                  ...form.speed,
+                  distance_m: Math.max(0, Math.min(500, Number(e.target.value) || 0)),
+                })}
+              />
+            </label>
+            <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+              <span style={{ color: 'var(--text-secondary)' }}>
+                {t('detectionPanel.speedMin')}
+              </span>
+              <input
+                className="input" type="number" min={0} max={400} step={5}
+                style={{ width: 110, fontSize: 13 }}
+                value={form.speed.min_kmh || ''}
+                placeholder="5"
+                onChange={(e) => patch('speed', {
+                  ...form.speed,
+                  min_kmh: Math.max(0, Math.min(400, Number(e.target.value) || 0)),
+                })}
+              />
+            </label>
+            <label style={{ display: 'grid', gap: 4, fontSize: 12 }}>
+              <span style={{ color: 'var(--text-secondary)' }}>
+                {t('detectionPanel.speedMax')}
+              </span>
+              <input
+                className="input" type="number" min={0} max={400} step={10}
+                style={{ width: 110, fontSize: 13 }}
+                value={form.speed.max_kmh || ''}
+                placeholder="250"
+                onChange={(e) => patch('speed', {
+                  ...form.speed,
+                  max_kmh: Math.max(0, Math.min(400, Number(e.target.value) || 0)),
+                })}
+              />
+            </label>
+            <label style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 13, paddingBottom: 4 }}>
+              <input
+                type="checkbox" checked={form.speed.enabled}
+                onChange={(e) => patch('speed', { ...form.speed, enabled: e.target.checked })}
+              />
+              {t('detectionPanel.speedEnabled')}
+            </label>
+            {(form.speed.line_a.length > 0 || form.speed.line_b.length > 0) && (
+              <button
+                className="btn btn-outline btn-sm"
+                onClick={clearSpeedLines}
+                style={{ fontSize: 12, padding: '3px 8px', marginBottom: 4 }}
+              >
+                <Trash2 size={12} />
+                {t('detectionPanel.speedClear')}
+              </button>
+            )}
+          </div>
+
+          {form.speed.enabled &&
+            (form.speed.line_a.length !== 2 || form.speed.line_b.length !== 2 ||
+              form.speed.distance_m < 1) && (
+              <p style={{ fontSize: 11, color: 'var(--warning, #f59e0b)', margin: '0 0 8px' }}>
+                {t('detectionPanel.speedIncomplete')}
+              </p>
+            )}
+          <p style={{ fontSize: 11, color: 'var(--text-secondary)', margin: '0 0 18px' }}>
+            {t('detectionPanel.speedHintAccuracy')}
+          </p>
         </>
       )}
 

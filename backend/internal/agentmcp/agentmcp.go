@@ -154,7 +154,7 @@ func NewServer(o Options) *mcp.Server {
 	}, o.faceAppearances)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "archive_search",
-		Description: "Поиск по архиву словами и смыслом: «чёрная машина у калитки». Возвращает найденные события.",
+		Description: "Поиск по архиву словами и смыслом: «чёрная машина у калитки», «где говорили про кролика». Возвращает найденные события, в том числе распознанные фразы (object_class=speech, текст в caption): у них есть запись вокруг момента и звук по /api/v1/audio/events/{id}/clip.",
 	}, o.archiveSearch)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "assistant_ask",

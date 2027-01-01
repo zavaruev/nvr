@@ -39,6 +39,7 @@ const KIND_OPTIONS: { value: string; key: string }[] = [
   { value: 'line', key: 'eventsPage.kindLine' },
   { value: 'face', key: 'eventsPage.kindFace' },
   { value: 'plate', key: 'eventsPage.kindPlate' },
+  { value: 'speed', key: 'eventsPage.kindSpeed' },
 ]
 
 const OBJECT_OPTIONS: { value: string; key: string }[] = [
@@ -407,12 +408,23 @@ export default function EventsPage() {
                               его бейдж скрыт. */}
                           <TriggerBadges triggers={ev.triggers} objectClass={ev.object_class} />
                           {ev.metadata?.plate_text && (
-                            <span style={{
-                              fontFamily: 'monospace', fontWeight: 700,
-                              fontSize: 12, padding: '1px 6px', borderRadius: 4,
-                              background: 'rgba(10,132,255,0.15)',
-                              color: '#0a84ff', whiteSpace: 'nowrap',
-                            }}>
+                            <span
+                              // Номер от зрячей модели, а не от OCR: ставим
+                              // пунктирную рамку и подсказку — поиск находит
+                              // такой номер так же, но верить ему можно меньше.
+                              title={ev.metadata.plate_source === 'vlm'
+                                ? 'Номер прочитала зрячая модель по снимку — сверьте с кадром'
+                                : undefined}
+                              style={{
+                                fontFamily: 'monospace', fontWeight: 700,
+                                fontSize: 12, padding: '1px 6px', borderRadius: 4,
+                                background: 'rgba(10,132,255,0.15)',
+                                color: '#0a84ff', whiteSpace: 'nowrap',
+                                border: ev.metadata.plate_source === 'vlm'
+                                  ? '1px dashed rgba(10,132,255,0.65)'
+                                  : undefined,
+                              }}
+                            >
                               {String(ev.metadata.plate_text)}
                             </span>
                           )}
@@ -433,6 +445,20 @@ export default function EventsPage() {
                               {ev.metadata.crossing === 'backward'
                                 ? t('eventsPage.crossingBackward')
                                 : t('eventsPage.crossingForward')}
+                            </span>
+                          )}
+                          {/* Скорость машины по замерам на двух рубежах:
+                              число и есть новость, поэтому бейдж заметный
+                              и с единицами — иначе «73» читалось бы как ID. */}
+                          {typeof ev.metadata?.speed_kmh === 'number' && ev.metadata.speed_kmh > 0 && (
+                            <span style={{
+                              fontSize: 12, fontWeight: 700, padding: '1px 7px', borderRadius: 4,
+                              background: 'rgba(245,158,11,0.18)',
+                              color: '#f59e0b', whiteSpace: 'nowrap',
+                            }} title={ev.metadata.speed_dir === 'backward'
+                              ? t('eventsPage.crossingBackward')
+                              : t('eventsPage.crossingForward')}>
+                              {t('eventsPage.speedKmh', { value: Math.round(ev.metadata.speed_kmh) })}
                             </span>
                           )}
                         </span>

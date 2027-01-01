@@ -16,6 +16,8 @@ const (
 	EventKindAbandoned = "abandoned"
 	// EventKindRemoved — предмет исчез (его унесли).
 	EventKindRemoved = "removed"
+	// EventKindSpeed — замер скорости машины по двум рубежам камеры.
+	EventKindSpeed = "speed"
 )
 
 // EventKindFor определяет тип события по классу объекта и метаданным.
@@ -37,6 +39,12 @@ func EventKindFor(objectClass string, metadata map[string]any) string {
 		return EventKindPlate
 	}
 	if metadata != nil {
+		// Скорость — раньше пересечения линии: у события замера может
+		// быть и направление, но главное в нём — число, и фильтр
+		// «покажи замеры скорости» должен его находить.
+		if _, ok := metadata["speed_kmh"]; ok {
+			return EventKindSpeed
+		}
 		if _, ok := metadata["crossing"]; ok {
 			return EventKindLine
 		}

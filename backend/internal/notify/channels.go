@@ -78,7 +78,26 @@ func (c telegramChannel) send(ctx context.Context, ev Event, text string, clipDa
 		}
 	}
 
-	// 3. Текст — если ни одно вложение не ушло. Иначе оператор не узнал бы
+	// 3. Голосовое с самой фразой: сценарий по речи, вложение «звук».
+	// Фраза — то, ради чего сценарий сработал, и в переписке её слышно
+	// без скачивания файла.
+	if len(ev.AudioData) > 0 {
+		if err := c.client.SendVoiceWithButton(ctx, c.token, c.chatID, ev.AudioData, text, button); err != nil {
+			log.Warn().Err(err).Msg("не удалось отправить голосовое в Telegram")
+			// Голосовое могло не пройти как voice (не тот контейнер) —
+			// тогда отправляем файлом: фраза важнее формата.
+			name := fmt.Sprintf("%s_%s.ogg", ev.CameraName, ev.Time.Format("2006-01-02_15-04-05"))
+			if errDoc := c.client.SendDocument(ctx, c.token, c.chatID, ev.AudioData, name, text); errDoc != nil {
+				log.Warn().Err(errDoc).Msg("не удалось отправить звук фразы в Telegram")
+			} else {
+				sentMedia = true
+			}
+		} else {
+			sentMedia = true
+		}
+	}
+
+	// 4. Текст — если ни одно вложение не ушло. Иначе оператор не узнал бы
 	// о событии вовсе. Кнопку оставляем и здесь: она ведёт в архив, а не
 	// привязана к вложению.
 	if !sentMedia {
@@ -154,7 +173,18 @@ func (c maxChannel) send(ctx context.Context, ev Event, text string, clipData []
 		}
 	}
 
-	// 3. Текст, если вложения не ушли.
+	// 3. Звук фразы: голосовых в MAX нет, поэтому файлом — проигрывается
+	// по нажатию, а смысл тот же.
+	if len(ev.AudioData) > 0 {
+		name := fmt.Sprintf("%s_%s.ogg", ev.CameraName, ev.Time.Format("2006-01-02_15-04-05"))
+		if err := c.client.SendFile(ctx, c.token, c.chatID, ev.AudioData, name, text); err != nil {
+			log.Warn().Err(err).Msg("не удалось отправить звук фразы в MAX")
+		} else {
+			sentMedia = true
+		}
+	}
+
+	// 4. Текст, если вложения не ушли.
 	if !sentMedia {
 		return c.client.SendMessage(ctx, c.token, c.chatID, text)
 	}
@@ -246,12 +276,16 @@ func buildMaxMessage(ev Event) string {
 		b.WriteString("**Распознано лицо**\n")
 	case string(domain.TriggerLine):
 		b.WriteString("**Пересечена линия**\n")
+	case string(domain.TriggerSpeed):
+		b.WriteString("**Скорость машины**\n")
 	case string(domain.TriggerACS):
 		b.WriteString("**Событие доступа**\n")
 	case string(domain.TriggerExternal):
 		b.WriteString("**Внешний сигнал**\n")
 	case "audio":
 		b.WriteString("**Звуковое событие**\n")
+	case "speech":
+		b.WriteString("**Распознана речь**\n")
 	default:
 		b.WriteString("**Обнаружен объект**\n")
 	}
@@ -264,6 +298,10 @@ func buildMaxMessage(ev Event) string {
 			b.WriteString("Номер: " + ev.Detail + "\n")
 		case string(domain.TriggerFace):
 			b.WriteString("Человек: " + ev.Detail + "\n")
+		case "speech":
+			b.WriteString("Фраза: " + ev.Detail + "\n")
+		case string(domain.TriggerSpeed):
+			b.WriteString("Скорость: " + ev.Detail + "\n")
 		default:
 			b.WriteString("Детали: " + ev.Detail + "\n")
 		}

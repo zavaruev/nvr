@@ -55,6 +55,7 @@ from detection_config import (
     DetectionConfigStore,
     EpisodeTracker,
     LineCrossingTracker,
+    bbox_bottom_center,
     bbox_center,
 )
 from recognition import (FaceRecognizer, PlateRecognizer, face_det_size,
@@ -68,9 +69,11 @@ from audio_pipeline import AudioPipeline
 from voice_embedding import VoiceEmbedder, decode_audio, voice_registry_enabled
 from speech_pipeline import SpeechPipeline
 from speaker import SpeakerEmbedder, audio_metrics
+from speed import VEHICLE_CLASSES, SpeedEstimator
 from embeddings import crop_with_padding
 from attributes import dominant_color, dominant_colors_by_parts
-from snapshot_verify import keeps_object, to_fraction
+from snapshot_verify import (in_ignore_zone, keeps_object, pick_focus,
+                             to_fraction)
 import snapshot_best
 import snapshot_card
 import snapshot_faces
@@ -807,6 +810,10 @@ async def main():
         logger.warning("DATABASE_URL не задан — фильтрация по настройкам отключена")
 
     crossings = LineCrossingTracker()
+    # Скорость машин по двум рубежам (см. speed.py). Состояние — по треку
+    # на камеру: без него нельзя связать пересечение первого рубежа со
+    # вторым.
+    speeds = SpeedEstimator()
     # Эпизоды: пока объект в кадре, повторных событий не пишем — иначе одна
     # машина у подъезда дает десятки записей за вечер (см. EpisodeTracker).
     episodes = EpisodeTracker(float(os.getenv("EPISODE_GAP_SEC", "60")))
@@ -1487,7 +1494,8 @@ async def main():
         return shots
 
     async def choose_snapshot(camera_id: str, shots: list[str],
-                              expected: list[dict]) -> tuple[str | None, list[dict]]:
+                              expected: list[dict],
+                              zones=()) -> tuple[str | None, list[dict]]:
         """Самый резкий снимок среди тех, где объект ещё в кадре.
 
         Проверка идёт по КАЖДОМУ кадру серии, а не по одному: снимок делается
@@ -1496,6 +1504,11 @@ async def main():
         кадр субпотока 704×576 — из-за этого 16% снимков за неделю были из
         субпотока. С серией достаточно, чтобы объект был хотя бы на одном
         кадре, и из таких выбирается самый чёткий.
+
+        zones — чёрные зоны камеры: объект в них нашим событием не является,
+        и подтверждать им снимок нельзя. Без этого события «машина» получали
+        снимок с припаркованной машиной в зоне игнорирования: она есть на
+        кадре, значит объект «нашёлся».
         """
         started = time.monotonic()
         total = len(shots)
@@ -1504,6 +1517,11 @@ async def main():
         found_for: dict[str, list[dict]] = {}
         if snapshot_verify and detector is not None and expected:
             left: list[str] = []
+            # Кадры, где объект нашёлся НА СВОЁМ месте (по рамке), а не просто
+            # «где-то есть объект того же класса»: вторая проверка пропускала
+            # снимок, где наша машина уже уехала, а в кадре осталась чужая —
+            # припаркованная в чёрной зоне.
+            at_place: list[str] = []
             for shot in shots:
                 found = None
                 try:
@@ -1515,12 +1533,23 @@ async def main():
                 if found is None:
                     keep = True
                 else:
+                    # Объекты в чёрных зонах — не наши: припаркованная машина
+                    # там есть всегда, и подтверждать ею снимок — то же самое,
+                    # что не проверять ничего.
+                    found = [item for item in found
+                             if not in_ignore_zone(item.get("bbox"), zones)]
                     keep = keeps_object(expected, found, ignore_position=True)
                     if keep:
                         found_for[shot] = found
+                        if keeps_object(expected, found):
+                            at_place.append(shot)
                 if keep:
                     left.append(shot)
-            shots = left
+            # Есть кадры с объектом на своём месте — выбираем из них (самый
+            # резкий), остальные — только если таких нет вовсе: угол обзора у
+            # потоков камеры может отличаться, и тогда место не совпадёт на
+            # ровном месте.
+            shots = at_place or left
         if not shots:
             return None, []
         region = snapshot_best.largest_region(expected)
@@ -2026,6 +2055,36 @@ async def main():
                             f"у {missing_track} объектов нет track_id "
                             f"(трекер не даёт идентификаторов)")
 
+            # Скорость машин по двум рубежам (см. speed.py). Считаем здесь
+            # же, ДО фильтров: кадры, на которых машина шла между рубежами,
+            # нельзя отбрасывать паузой или эпизодом. Иначе момент
+            # пересечения второго рубежа теряется, и замера нет вовсе — а
+            # внешне это выглядит как «калибровка неправильная», хотя дело
+            # в фильтрах.
+            speed_hits: list[dict | None] = [None] * len(raw_events)
+            if cfg.wants_speed:
+                for i, ev in enumerate(raw_events):
+                    if ev.get("object_class") in RECOGNITION_CLASSES:
+                        continue
+                    # Скорость меряется только у машин: у человека и
+                    # собаки она никому не нужна, а события — лишние.
+                    if ev.get("object_class") not in VEHICLE_CLASSES:
+                        continue
+                    track_id = ev.get("track_id")
+                    if track_id is None:
+                        # Без трека нет истории: одна рамка не говорит, куда
+                        # и как быстро едет машина.
+                        continue
+                    point = bbox_bottom_center(ev["bbox"], w, h)
+                    # Время берём из кадра, а не из часов: интервал между
+                    # рубежами должен считаться по видеокадрам, а не по
+                    # скорости разбора.
+                    frame_ts = float(ev.get("timestamp") or time.time())
+                    hit = speeds.update(camera_id, track_id, point, frame_ts,
+                                        cfg.speed, w, h)
+                    if hit is not None:
+                        speed_hits[i] = hit.to_metadata()
+
             for i, ev in enumerate(raw_events):
                 direction = crossed[i]
                 if direction is not None:
@@ -2050,6 +2109,27 @@ async def main():
                     logger.info(
                         f"[{camera_id[:8]}] пересечение линии: "
                         f"{direction} ({ev['object_class']}, трек {ev['track_id']})")
+                    continue
+
+                # Скорость машины: трек прошёл оба рубежа. Событие — такое
+                # же самостоятельное, как пересечение линии: пауза и эпизод
+                # его не гасят, фильтры «это объект» остаются.
+                speed_meta = speed_hits[i] if i < len(speed_hits) else None
+                if speed_meta is not None:
+                    speed_reason = config_store.object_filter_reason(
+                        cfg, ev["object_class"], ev["confidence"], ev["bbox"], w, h)
+                    if speed_reason:
+                        note(ev, "rejected", f"speed:{speed_reason}")
+                        continue
+                    ev["metadata"] = speed_meta
+                    note(ev, "accepted", f"speed:{speed_meta['speed_kmh']:.0f}")
+                    events.append(ev)
+                    logger.info(
+                        f"[{camera_id[:8]}] скорость "
+                        f"{speed_meta['speed_kmh']:.0f} км/ч ({ev['object_class']}, "
+                        f"трек {ev['track_id']}, {speed_meta['speed_dir']}, "
+                        f"рубежи {cfg.speed.distance_m:g} м, "
+                        f"кадров {speed_meta['speed_frames']})")
                     continue
 
                 # Лица и номера не участвуют в пересечении линии: они
@@ -2237,7 +2317,8 @@ async def main():
                 snapshot_b64 = None
                 if shots:
                     snapshot_b64, snapshot_found = await choose_snapshot(
-                        camera_id, shots, expected)
+                        camera_id, shots, expected,
+                        cfg.ignore_zones if cfg is not None else ())
                     if snapshot_b64:
                         snapshot_source = "full"
                     elif snapshot_verify and expected and detector is not None:
@@ -2338,7 +2419,8 @@ async def main():
                     frame_objects.append({"bbox": getattr(probe, "bbox", None),
                                           "label": probe.text})
 
-                def decorated(focus_bbox, lines, by_shot=False, shot_objects=None):
+                def decorated(focus_bbox, lines, by_shot=False, shot_objects=None,
+                              object_class=None):
                     """Снимок события с рамкой, вырезом и подписями.
 
                     by_shot — рамки берутся по самому снимку (их нашла проверка
@@ -2350,6 +2432,12 @@ async def main():
                     строится карточка лица, где рамку даёт детектор лиц на
                     снимке, а не пересчёт из субпотока.
 
+                    object_class — класс объекта события: по нему (и по месту
+                    рамки) из найденных на снимке выбирается тот, вокруг
+                    которого рисовать вырез. Без этого фокус брался по размеру
+                    рамки, и на кадре с припаркованной машиной в чёрной зоне
+                    карточка показывала её вместо машины события.
+
                     Оформление — надстройка: не разобрался кадр или упал
                     шрифт, остаётся исходный снимок. Событие важнее красоты.
                     """
@@ -2358,11 +2446,28 @@ async def main():
                     if shot_objects:
                         return card_snapshot(snapshot_b64, shot_objects, lines, (1, 1))
                     if by_shot and snapshot_found:
+                        # Чёрные зоны: объект в них событием не является, и
+                        # рамка на нём вводит оператора в заблуждение —
+                        # припаркованная машина в зоне игнорирования
+                        # обводилась вместо той, из-за которой записано
+                        # событие.
+                        zones = cfg.ignore_zones if cfg is not None else ()
+                        visible = [item for item in snapshot_found
+                                   if not in_ignore_zone(item.get("bbox"), zones)]
+                        expected_bbox = to_fraction(focus_bbox, frame_size)
+                        focus_at = pick_focus(object_class, expected_bbox,
+                                              visible)
+                        if focus_at is None:
+                            # Не понятно, какой из объектов снимка — наш:
+                            # лучше без рамок, чем рамка на чужой машине.
+                            visible = []
                         objects = []
-                        for item in snapshot_found:
+                        for idx, item in enumerate(visible):
                             objects.append({
                                 "bbox": item["bbox"],
-                                "label": snapshot_card.object_label(item.get("object_class")),
+                                "label": snapshot_card.object_label(
+                                    item.get("object_class")),
+                                "focus": idx == focus_at,
                             })
                         return card_snapshot(snapshot_b64, objects, lines, (1, 1))
                     objects = []
@@ -2376,7 +2481,7 @@ async def main():
                     if snapshot_b64:
                         ev["snapshot_jpeg"] = decorated(
                             ev.get("bbox"), snapshot_card.object_caption(ev),
-                            by_shot=True)
+                            by_shot=True, object_class=ev.get("object_class"))
                     if snapshot_source:
                         # Источник снимка виден в событии: по нему проверяется
                         # на живом стенде, что откат на кадр детекции работает.

@@ -315,7 +315,12 @@ def object_label(object_class) -> str:
 
 
 def object_caption(ev: dict, at=None) -> list[str]:
-    """Подписи к снимку объекта: класс, цвет, направление движения."""
+    """Подписи к снимку объекта: класс, цвет, направление движения, скорость.
+
+    Скорость в кадре не видна — её считает отдельный замер по двум рубежам
+    (speed.py) и кладёт в метаданные события. На карточке она нужна:
+    именно снимок с подписью смотрят, когда в журнале видят событие.
+    """
     meta = ev.get("metadata") or {}
     head = [snapshot_stamp(ev.get("timestamp", at))]
     label = object_label(ev.get("object_class"))
@@ -329,9 +334,14 @@ def object_caption(ev: dict, at=None) -> list[str]:
     color = meta.get("color")
     if color:
         details.append("цвет: " + COLOR_RU.get(str(color), str(color)))
-    crossing = meta.get("crossing")
-    if crossing:
-        details.append("направление: " + CROSSING_RU.get(str(crossing), str(crossing)))
+    speed = meta.get("speed_kmh")
+    if isinstance(speed, (int, float)) and speed > 0:
+        details.append(f"скорость: {round(speed)} км/ч")
+    # Направление есть у двух разных событий: у пересечения линии это
+    # crossing, у замера скорости — speed_dir (по рубежам A → B).
+    direction = meta.get("crossing") or meta.get("speed_dir")
+    if direction:
+        details.append("направление: " + CROSSING_RU.get(str(direction), str(direction)))
     if details:
         lines.append(" · ".join(details))
     return lines

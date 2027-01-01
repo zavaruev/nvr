@@ -11,13 +11,16 @@
 
     python3 make-demo-video.py /slides /nats 2>/tmp/demo.log
 
-Слайды передаются списком в SLIDES вида «файл|текст озвучки».
+Слайды передаются списком в SLIDES вида «файл|текст озвучки». Вместо
+текста можно указать «file:/путь/к/записи.ogg» — тогда слайд звучит
+готовой записью (например, фразой, распознанной с камеры), а не синтезом.
 """
 
 import asyncio
 import base64
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -98,7 +101,14 @@ async def main() -> None:
             print(f"слайд {i}: {os.path.basename(image)}")
             audio = os.path.join(WORK, f"v{i}.ogg")
             part = os.path.join(WORK, f"s{i}.mp4")
-            await speak(nc, text.strip(), audio)
+            if text.strip().startswith("file:"):
+                # Готовая запись вместо синтеза: так в демо попадает голос
+                # с камеры, а не только голос синтезатора.
+                src = text.strip()[len("file:"):].strip()
+                shutil.copyfile(src, audio)
+                print(f"  звук из файла {src} → {audio}")
+            else:
+                await speak(nc, text.strip(), audio)
             slide_video(image, audio, part)
             parts.append(part)
         await nc.drain()

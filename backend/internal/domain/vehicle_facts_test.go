@@ -80,3 +80,49 @@ func TestVehicleFacts(t *testing.T) {
 		}
 	})
 }
+
+// Замер скорости в подписи кадра.
+//
+// Скорость в картинке не видна: зрячая модель её не посчитает никогда, а в
+// описании события она нужна. Поэтому число уходит в промпт проверенным
+// фактом — так же, как марка и цвет. Без замера (обычная детекция машины)
+// строк о скорости быть не должно: «0 км/ч» выглядело бы измерением.
+func TestEventFactsSpeed(t *testing.T) {
+	t.Run("только скорость", func(t *testing.T) {
+		facts := EventFacts(map[string]any{
+			"speed_kmh": float64(73.4),
+			"speed_dir": "backward",
+		})
+		if len(facts) != 3 {
+			t.Fatalf("ждали 3 строки (заголовок, скорость, направление), получили %v", facts)
+		}
+		if facts[1] != "скорость автомобиля: 73 км/ч" {
+			t.Errorf("скорость: получили %q", facts[1])
+		}
+		if facts[2] != "направление проезда: назад" {
+			t.Errorf("направление: получили %q", facts[2])
+		}
+	})
+
+	t.Run("признаки машины и скорость вместе", func(t *testing.T) {
+		facts := EventFacts(map[string]any{
+			"vehicle_color": "white",
+			"speed_kmh":     float64(41.2),
+		})
+		if facts[0] != "признаки машины, определённые по номеру:" {
+			t.Fatalf("заголовок: получили %q", facts[0])
+		}
+		if facts[len(facts)-1] != "скорость автомобиля: 41 км/ч" {
+			t.Errorf("скорость в конце: получили %v", facts)
+		}
+	})
+
+	t.Run("без замера — как раньше", func(t *testing.T) {
+		if facts := EventFacts(map[string]any{"speed_kmh": float64(0)}); facts != nil {
+			t.Errorf("ноль скорости не должен давать фактов, получили %v", facts)
+		}
+		if facts := EventFacts(map[string]any{"color": "white"}); facts != nil {
+			t.Errorf("обычное событие без признаков машины: получили %v", facts)
+		}
+	})
+}

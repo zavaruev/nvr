@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nvr/backend/internal/domain"
 	"github.com/rs/zerolog/log"
 )
@@ -141,6 +142,10 @@ var pushTitles = map[string]string{
 	"plate":  "Распознан номер",
 	"acs":    "Событие доступа",
 	"audio":  "Обнаружен звук",
+	// Сценарий по речи: заголовок говорит, что случилось, а сама фраза
+	// приходит в тексте сообщения.
+	"speech": "Распознана речь",
+	"speed":  "Скорость машины",
 }
 
 // buildPushMessage собирает уведомление для телефона.
@@ -170,6 +175,12 @@ func buildPushMessage(ev Event) PushMessage {
 	}
 	if !ev.Time.IsZero() {
 		data["time"] = ev.Time.Format(time.RFC3339)
+	}
+	// Идентификатор события: по нему приложение открывает нужный экран.
+	// Для речи это audio_events.id — того же события, что и в журнале
+	// звуков, поэтому запись и звук находятся одним запросом.
+	if ev.EventID != uuid.Nil {
+		data["event_id"] = ev.EventID.String()
 	}
 
 	return PushMessage{Title: title, Body: body, Data: data}

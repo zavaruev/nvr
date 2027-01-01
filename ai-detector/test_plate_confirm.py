@@ -72,13 +72,48 @@ c.feed("cam", [Probe("B999XX99", 0.5)], now=1.4)
 ok = c.feed("cam", [Probe("A123BC77", 0.9)], now=1.8)
 check("разрыв сбрасывает счётчик", ok == [])
 
-print("\n=== усечённое и полное чтение ===")
+print("\n=== большинство голосов ===")
+# Повторённое чтение важнее одиночного полного: раньше при ничьей
+# побеждало длинное, но живая камера дала обратное — длинные строки
+# с лишней цифрой приходили по разу, а настоящее чтение повторялось.
 c = pc.PlateConfirm(confirm_frames=3)
-c.feed("cam", [Probe("A123BC77", 0.99)], now=1.0)          # усечённое, но уверенное
+c.feed("cam", [Probe("A123BC77", 0.99)], now=1.0)          # повторяется
 c.feed("cam", [Probe("A123BC77", 0.99)], now=1.4)
-ok = c.feed("cam", [Probe("A123BC777", 0.93)], now=1.8)     # полное, чуть слабее
-check("полное чтение вытесняет усечённое при ничьей",
-      len(ok) == 1 and ok[0].probe.text == "A123BC777")
+ok = c.feed("cam", [Probe("A123BC777", 0.93)], now=1.8)     # один раз и полнее
+check("повторённое чтение важнее одиночного полного",
+      len(ok) == 1 and ok[0].probe.text == "A123BC77",
+      f"→ {ok[0].probe.text if ok else '-'}")
+
+# Живой случай: один автомобиль (Changan CS55 Plus) читается за проезд
+# то с проглоченной цифрой региона, то полностью. Раньше побеждало самое
+# уверенное чтение — и проезды публиковались разными строками, а поиск по
+# архиву находил только один из них.
+c = pc.PlateConfirm(confirm_frames=4)
+c.feed("cam", [Probe("K136TK14", 0.93)], now=1.0)          # усечённое и уверенное
+c.feed("cam", [Probe("K136TK147", 0.72)], now=1.4)         # полное, слабее
+c.feed("cam", [Probe("K136TK147", 0.71)], now=1.8)
+ok = c.feed("cam", [Probe("K136TK147", 0.90)], now=2.2)
+check("большинство важнее случайного уверенного чтения",
+      len(ok) == 1 and ok[0].probe.text == "K136TK147",
+      f"→ {ok[0].probe.text if ok else '-'}")
+
+# При равенстве голосов решает сумма уверенностей, а не порядок кадров.
+c = pc.PlateConfirm(confirm_frames=2)
+c.feed("cam", [Probe("E217HT16", 0.60)], now=1.0)
+ok = c.feed("cam", [Probe("E217HT14", 0.95)], now=1.4)
+check("при равенстве голосов побеждает уверенное чтение",
+      len(ok) == 1 and ok[0].probe.text == "E217HT14",
+      f"→ {ok[0].probe.text if ok else '-'}")
+# Уверенность опубликованного номера — средняя по его голосам: одно
+# случайное «уверенное» чтение не должно ее задирать.
+c = pc.PlateConfirm(confirm_frames=2)
+c.feed("cam", [Probe("E217HT16", 0.80)], now=1.0)
+ok = c.feed("cam", [Probe("E217HT16", 0.60)], now=1.4)
+check("уверенность — средняя по голосам",
+      len(ok) == 1 and abs(ok[0].probe.confidence - 0.70) < 1e-6,
+      f"→ {ok[0].probe.confidence if ok else '-'}")
+
+print("\n=== уверенность не решает в одиночку ===")
 
 # Явно слабое усечённое чтение не сместит уверенное полное.
 c = pc.PlateConfirm(confirm_frames=2)
@@ -87,20 +122,20 @@ ok = c.feed("cam", [Probe("A123BC77", 0.60)], now=1.4)
 check("слабое усечённое не смещает полное",
       len(ok) == 1 and ok[0].probe.text == "A123BC777")
 
-print("\n=== гистерезис уверенности ===")
+print("\n=== большинство важнее гистерезиса ===")
 c = pc.PlateConfirm(confirm_frames=3)
 c.feed("cam", [Probe("E217HT16", 0.90)], now=1.0)
 c.feed("cam", [Probe("E217HT14", 0.91)], now=1.4)
 ok = c.feed("cam", [Probe("E217HT16", 0.90)], now=1.8)
-check("ничтожный перевес не смещает чтение",
+check("повторённое чтение не смещается другим на один голос",
       len(ok) == 1 and ok[0].probe.text == "E217HT16")
 
 c = pc.PlateConfirm(confirm_frames=3)
 c.feed("cam", [Probe("E217HT16", 0.70)], now=1.0)
 c.feed("cam", [Probe("E217HT16", 0.70)], now=1.4)
 ok = c.feed("cam", [Probe("E217HT14", 0.95)], now=1.8)
-check("заметный перевес смещает чтение",
-      len(ok) == 1 and ok[0].probe.text == "E217HT14")
+check("одинокое уверенное чтение не перебивает два слабых",
+      len(ok) == 1 and ok[0].probe.text == "E217HT16")
 
 print("\n=== по одному событию на группу ===")
 c = pc.PlateConfirm(confirm_frames=2)

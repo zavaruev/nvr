@@ -113,8 +113,9 @@ flowchart TB
 | **视频流** | 通过 go2rtc 接收 RTSP、面向浏览器的 MSE/WebRTC、WebRTC、主码流与子码流、经后端代理并带 JWT 鉴权 |
 | **对外 RTSP 访问** | 向第三方系统（电视墙、录像机、分析平台）提供视频流，地址为 `/cameras/{N}/streaming/{main\|sub}`，使用独立端口 9784。通道号自动分配，**对外访问**页面提供现成链接。视频流不做转码——摄像头的负载不会增加 |
 | **第三方客户端** | REST API v1 与明确的兼容约定：随时可以新增字段，删除或改名只能在 `/api/v2`。**访问密钥** `nvr_…` 供长期运行的客户端使用（不必保存密码、不必每天重新登录）、`GET /api/v1/cameras?streams=1` 直接返回 RTSP 地址、局域网内自动发现服务器（mDNS `_nvr._tcp`）。桌面客户端 [OpenIPC Viewer](https://github.com/OpenIPC/viewer) 无需改动即可连接本服务器 — [docs/API-CONTRACT.md](docs/API-CONTRACT.md) |
-| **摄像头声音** | 在播放器中收听：声音包含在主码流里，go2rtc 只为正在收听的人把 G.711 转成 Opus。在支持 ONVIF Profile T 的摄像头上可双向对讲（浏览器麦克风 → 摄像头扬声器） |
+| **摄像头声音** | 在播放器中收听：声音包含在主码流里，go2rtc 只为正在收听的人把 G.711 转成 Opus。在支持 ONVIF Profile T 的摄像头上可双向对讲（浏览器麦克风 → 摄像头扬声器）。**声音事件**（YAMNet：枪声、尖叫、玻璃、狗叫、警报）与**语音转文字**（Whisper：文本、时长、语句音频），**声纹目录**（CAM++：谁说的、关联用户），**停用词与语音场景** —— [docs/AUDIO.md](docs/AUDIO.md) |
 | **目标侦测** | 带跟踪的 YOLOv8。精度过滤：置信度阈值、目标最小与最大尺寸、框的宽高比、静止目标过滤。可按摄像头单独设置 —— [docs/DETECTION-QUALITY.md](docs/DETECTION-QUALITY.md) |
+| **车速** | 无雷达，用两条虚拟界线估算车速：在画面上画两条界线并填写它们之间的实际距离，速度 = 距离 / 通过时间。事件类型「速度」（km/h），场景条件「不低于 / 不高于」，通知中的 `{speed}` 占位符。精度 ±10–20 % — [docs/SPEED.md](docs/SPEED.md) |
 | **人脸识别** | InsightFace（ArcFace）：特征向量、已知人脸库，标记为「已知」/「未知」/「禁止」 |
 | **车牌识别** | 车牌区域检测、OCR、可配置的搜索区域（避免把摄像头的 OSD 菜单也识别进去）、按地区校验号牌格式 |
 | **云台 PTZ** | 通过 ONVIF 控制球机：方向、变焦、停止、预置位、步长调节 |

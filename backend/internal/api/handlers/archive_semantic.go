@@ -54,6 +54,11 @@ type ArchiveSearchHandler struct {
 	vecOnce sync.Once
 	vecOK   bool
 
+	// trgmOnce/trgmOK — есть ли pg_trgm: без него нельзя спросить у базы
+	// похожесть номеров, и поиск остаётся точным.
+	trgmOnce sync.Once
+	trgmOK   bool
+
 	// llm — разбор запроса языковой моделью. nil допустим: тогда работает
 	// словарь, и поиск ничем не отличается от прежнего.
 	llm *llm.Client
@@ -124,7 +129,12 @@ type SemanticResult struct {
 	// ошибиться в цвете или предмете. Оператор должен видеть, что кадр
 	// нашёлся по описанию, а не по факту — поверить подписи легче, чем
 	// кадру за ней.
-	ByCaption    bool   `json:"by_caption,omitempty"`
+	ByCaption bool `json:"by_caption,omitempty"`
+	// PlateMatch — насколько точно совпал номер: plateMatchExact — номер
+	// целиком, plateMatchCore — без кода региона (его OCR путает чаще
+	// всего), plateMatchFuzzy — похожий номер с ошибкой чтения. Пусто, если
+	// совпадение не по номеру: оператор видит, чему верить, а чему нет.
+	PlateMatch   string `json:"plate_match,omitempty"`
 	SnapshotPath string `json:"snapshot_path,omitempty"`
 	// Caption — описание кадра, посчитанное зрячей моделью. Есть, только
 	// когда подписи включены и модель успела обработать событие.
@@ -499,6 +509,10 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	// запроса. Вынесено в функцию, потому что при пустом результате строгого
 	// цвета поиск повторяется без него.
 	collect := func(parsed archiveSearch) ([]SemanticResult, error) {
+		// Похожесть номеров спрашиваем у базы только если расширение есть:
+		// без pg_trgm запрос с similarity() падает, а поиск по номеру и без
+		// него работает — точно, как раньше.
+		parsed.fuzzy = h.pgTrgmReady(r.Context())
 		var vectorHits []SemanticResult
 		if !byName {
 			var vecErr error
@@ -519,7 +533,21 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 				lexicalHits = hits
 			}
 		}
-		return exactFirst(fuseResults(vectorHits, lexicalHits, 0)), nil
+
+		// Речь: моменты, когда слова запроса прозвучали. У речи нет кадра,
+		// поэтому в векторную выдачу она не попадает вовсе — только сюда,
+		// отдельным запросом по audio_events.
+		var speechHits []SemanticResult
+		if parsed.Query != "" {
+			hits, speechErr := h.speechCandidates(r.Context(), windowStart, windowEnd, cameraFilter, parsed, want)
+			if speechErr != nil {
+				// Ошибка поиска по речи не должна убирать найденные кадры.
+				log.Warn().Err(speechErr).Msg("не удалось выполнить поиск по речи")
+			} else {
+				speechHits = hits
+			}
+		}
+		return exactFirst(fuseResults(fuseResults(vectorHits, lexicalHits, 0), speechHits, 0)), nil
 	}
 
 	// Статистика окна нужна только для объяснения пустой выдачи: сколько
@@ -607,13 +635,16 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 	// (у них есть сходство) и сколько по точным признакам. Один и тот же кадр
 	// может совпасть и так, и так — тогда он в обеих цифрах, иначе счётчик
 	// «по смыслу: 0» врёт при живом сравнении.
-	vectorCount, lexicalCount := 0, 0
+	vectorCount, lexicalCount, speechCount := 0, 0, 0
 	for _, item := range all {
 		if item.Score > 0 {
 			vectorCount++
 		}
 		if item.Lexical {
 			lexicalCount++
+		}
+		if item.ObjectClass == "speech" {
+			speechCount++
 		}
 	}
 
@@ -629,6 +660,7 @@ func (h *ArchiveSearchHandler) Search(w http.ResponseWriter, r *http.Request) {
 		BestScore:       stats.bestScore,
 		VectorHits:      vectorCount,
 		LexicalHits:     lexicalCount,
+		SpeechHits:      speechCount,
 		ColorRelaxed:    colorRelaxed,
 		LLMRetryAfterMs: h.llmRetryAfterMs(),
 	}
@@ -679,6 +711,10 @@ type searchDiagnostics struct {
 	// VectorHits/LexicalHits — сколько кадров дала каждая часть выдачи.
 	VectorHits  int `json:"vector_hits"`
 	LexicalHits int `json:"lexical_hits"`
+	// SpeechHits — сколько фраз нашлось по сказанным словам. Отдельно от
+	// кадров: у речи нет ни снимка, ни вектора кадра, и в общем счётчике
+	// она читалась бы как «нашлось «по смыслу».
+	SpeechHits int `json:"speech_hits,omitempty"`
 	// ColorRelaxed — поиск повторили без названного цвета.
 	ColorRelaxed bool `json:"color_relaxed"`
 	// LLMRetryAfterMs — сколько ещё ждать перед новой попыткой модели
@@ -1068,9 +1104,74 @@ func exactFirst(hits []SemanticResult) []SemanticResult {
 		if hits[i].Lexical != hits[j].Lexical {
 			return hits[i].Lexical
 		}
-		return false
+		return plateMatchRank(hits[i].PlateMatch) > plateMatchRank(hits[j].PlateMatch)
 	})
 	return hits
+}
+
+// Ступени совпадения номера: от точного к похожему. Идут в выдаче именно
+// в этом порядке — оператор должен видеть, где номер совпал целиком, а где
+// только похож.
+const (
+	plateMatchExact = "exact"
+	plateMatchCore  = "core"
+	plateMatchFuzzy = "fuzzy"
+)
+
+// plateMatchRank — вес совпадения номера для сортировки выдачи.
+func plateMatchRank(match string) int {
+	switch match {
+	case plateMatchExact:
+		return 3
+	case plateMatchCore:
+		return 2
+	case plateMatchFuzzy:
+		return 1
+	}
+	return 0
+}
+
+// plateMatchKind определяет, насколько точно номер события совпал с запросом.
+//
+// Три ступени, и все три нужны из-за OCR: он путает цифры региона чаще
+// всего (K136TK147, K136TK74, K136TK16 — один автомобиль), а иногда и
+// букву. По телу номера находится второе, по похожести — третье, но
+// похожесть ловит и чужие номера, поэтому она последняя в списке.
+func plateMatchKind(plateText, want, core string, similarity float64) string {
+	if want == "" {
+		return ""
+	}
+	got := textsearch.PlateNorm(plateText)
+	switch {
+	case got == "":
+		return ""
+	case got == want:
+		return plateMatchExact
+	case core != "" && strings.HasPrefix(got, core):
+		return plateMatchCore
+	case similarity >= plateFuzzyThreshold:
+		return plateMatchFuzzy
+	}
+	return ""
+}
+
+// pgTrgmReady сообщает, есть ли в базе расширение pg_trgm.
+//
+// Оно нужно только для поиска похожих номеров. Без него поиск по номеру
+// работает точно — как раньше, только без похожести: на установке без
+// расширения запрос не должен падать.
+func (h *ArchiveSearchHandler) pgTrgmReady(ctx context.Context) bool {
+	h.trgmOnce.Do(func() {
+		var exists bool
+		if err := h.db.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm')
+		`).Scan(&exists); err != nil {
+			log.Warn().Err(err).Msg("не удалось проверить расширение pg_trgm")
+			return
+		}
+		h.trgmOK = exists
+	})
+	return h.trgmOK
 }
 
 // pgVectorDims — размерность вектора текущей модели (ViT-B-32).
@@ -1400,12 +1501,20 @@ func (h *ArchiveSearchHandler) attachRecordings(ctx context.Context, results []S
 		return
 	}
 
+	// Запись ищем и для событий речи: они лежат в другой таблице, но клип
+	// вокруг произнесённой фразы — такой же ответ на вопрос «где это было».
 	rows, err := h.db.Query(ctx, `
 		SELECT e.id, r.id
 		FROM detection_events e
 		JOIN recordings r ON r.camera_id = e.camera_id
 		     AND e.timestamp >= r.start_time AND e.timestamp < r.end_time
-		WHERE e.id = ANY($1::uuid[])`, ids)
+		WHERE e.id = ANY($1::uuid[])
+		UNION ALL
+		SELECT a.id, r.id
+		FROM audio_events a
+		JOIN recordings r ON r.camera_id = a.camera_id
+		     AND a.timestamp >= r.start_time AND a.timestamp < r.end_time
+		WHERE a.id = ANY($1::uuid[])`, ids)
 	if err != nil {
 		// Без ссылки на клип результат всё равно полезен: снимок события
 		// есть, и оператор увидит кадр.
@@ -1464,7 +1573,12 @@ func (h *ArchiveSearchHandler) attachCaptions(ctx context.Context, results []Sem
 		}
 	}
 	for i := range results {
-		results[i].Caption = byEvent[results[i].EventID]
+		// Только если описание нашлось: у события речи в Caption уже лежит
+		// сама фраза, а в event_captions его нет — пустая строка стёрла бы
+		// текст, по которому фраза и нашлась.
+		if text, ok := byEvent[results[i].EventID]; ok {
+			results[i].Caption = text
+		}
 	}
 }
 
@@ -1549,6 +1663,16 @@ func (h *ArchiveSearchHandler) lexicalCandidates(
 	args = append(args, search.Query)
 	nextArg++
 
+	// Похожесть номера считает база (pg_trgm). Без расширения столбец не
+	// нужен: совпадение по номеру остаётся точным.
+	plateSimExpr := "0::real"
+	if search.fuzzy && search.PlateNorm != "" {
+		plateSimExpr = "similarity(COALESCE(e.metadata->>'plate_text', ''), $" +
+			strconv.Itoa(nextArg) + ")"
+		args = append(args, search.PlateNorm)
+		nextArg++
+	}
+
 	query := `
 		SELECT e.id, e.camera_id, COALESCE(c.name, ''), e.timestamp,
 		       e.object_class, COALESCE(e.snapshot_path, ''),
@@ -1558,7 +1682,9 @@ func (h *ArchiveSearchHandler) lexicalCandidates(
 		        OR COALESCE(e.matched_name, '') ILIKE $` + strconv.Itoa(textArg) + `
 		        OR COALESCE(e.metadata->>'plate_text', '') ILIKE $` + strconv.Itoa(textArg) + `) AS text_hit,
 		       EXISTS (SELECT 1 FROM event_captions ec WHERE ec.event_id = e.id
-		               AND ec.fts @@ websearch_to_tsquery('russian', $` + strconv.Itoa(captionArg) + `)) AS caption_hit
+		               AND ec.fts @@ websearch_to_tsquery('russian', $` + strconv.Itoa(captionArg) + `)) AS caption_hit,
+		       COALESCE(e.metadata->>'plate_text', '') AS plate_text,
+		       ` + plateSimExpr + ` AS plate_sim
 		FROM detection_events e
 		LEFT JOIN cameras c ON c.id = e.camera_id
 		WHERE e.timestamp >= $1 AND e.timestamp < $2` + cameraCondition + condition +
@@ -1576,14 +1702,23 @@ func (h *ArchiveSearchHandler) lexicalCandidates(
 			hit                 SemanticResult
 			timestamp           time.Time
 			textHit, captionHit bool
+			plateText           string
+			plateSim            float64
 		)
 		if scanErr := rows.Scan(&hit.EventID, &hit.CameraID, &hit.CameraName, &timestamp,
 			&hit.ObjectClass, &hit.SnapshotPath, &hit.Color,
-			&hit.MatchedName, &textHit, &captionHit); scanErr != nil {
+			&hit.MatchedName, &textHit, &captionHit, &plateText, &plateSim); scanErr != nil {
 			continue
 		}
 		hit.Timestamp = timestamp.In(localZone()).Format(time.RFC3339)
 		hit.Lexical = true
+		hit.PlateMatch = plateMatchKind(plateText, search.PlateNorm, search.PlateCore, plateSim)
+		if hit.PlateMatch != "" {
+			// Номер совпал по телу или по похожести — это тоже точный
+			// признак, а не подпись: иначе такой кадр выглядел бы
+			// найденным по описанию.
+			textHit = true
+		}
 		// По подписи — только если точные признаки не совпали: кадр мог
 		// совпасть и по классу, и по описанию сразу, и тогда честнее
 		// считать его найденным по факту.

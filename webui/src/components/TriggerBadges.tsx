@@ -20,6 +20,8 @@ const TRIGGER_COLORS: Record<string, string> = {
   face: '#bf5af2',
   acs: '#ff9f0a',
   audio: '#ff453a',
+  speech: '#0ea5e9',
+  speed: '#f59e0b',
   manual: '#8b98a5',
   always: '#8b98a5',
 }
@@ -31,6 +33,8 @@ const TRIGGER_KEYS: Record<string, string> = {
   face: 'recordingsPage.triggers.face',
   acs: 'recordingsPage.triggers.acs',
   audio: 'recordingsPage.triggers.audio',
+  speech: 'recordingsPage.triggers.speech',
+  speed: 'recordingsPage.triggers.speed',
   manual: 'recordingsPage.triggers.manual',
   always: 'recordingsPage.triggers.always',
 }

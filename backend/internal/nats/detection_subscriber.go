@@ -140,7 +140,10 @@ type CaptionSink interface {
 	// разобрать не может: марка, цвет и год машины от движка атрибутов.
 	// Передаются в промпт, чтобы подпись называла ту же машину, что лежит
 	// в признаках события; пустой список означает обычную подпись.
-	Submit(eventID uuid.UUID, cameraID string, jpeg []byte, facts []string)
+	//
+	// class — класс объекта события: по нему модель решает, спрашивать ли
+	// автомобильный номер (только на кадрах с машиной).
+	Submit(eventID uuid.UUID, cameraID string, jpeg []byte, facts []string, class string)
 }
 
 // Notifier отправляет уведомления о событиях во внешние каналы.
@@ -224,12 +227,23 @@ type WatchEvent struct {
 	// Crossing — направление пересечения линии камеры: forward или
 	// backward. Пусто — событие не про пересечение линии.
 	Crossing string
+	// SpeedKMH — измеренная скорость машины (metadata.speed_kmh). Ноль —
+	// замер не производился (у камеры нет калибровки рубежей или
+	// событие не про машину).
+	SpeedKMH float64
+	// SpeedDir — направление проезда по рубежам: forward (от линии A к
+	// линии B) или backward. Пусто — события скорости нет.
+	SpeedDir string
 	// PlateText — сырой номер от OCR: в триггере он бывает подписан
 	// («неизвестный: А123ВС»), а сравнивать нужно сам знак.
 	PlateText string
 	// SpeechText — текст распознанной фразы. Есть только у события речи;
 	// по нему сценарии сравнивают стоп-слова и фразы.
-	SpeechText     string
+	SpeechText string
+	// SpeechSeconds — длина фразы. Нужна сценарию, чтобы объяснить отказ
+	// «голос не опознан»: по фразе короче секунды вектор говорящего не
+	// считается.
+	SpeechSeconds  float64
 	Triggers       []WatchTrigger
 	Embedding      []float32
 	EmbeddingModel string
@@ -824,6 +838,7 @@ func (s *DetectionSubscriber) saveSpeechEvent(ctx context.Context, ev *SpeechEve
 			TriggerType:     "speech",
 			TriggerDetail:   text,
 			SpeechText:      text,
+			SpeechSeconds:   float64(ev.DurationSec),
 			MatchedID:       match.ID,
 			MatchedName:     match.Name,
 			MatchedUserID:   match.UserID,
@@ -1096,7 +1111,7 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 		// Признаки машины идут в промпт зрячей модели: марку и год она
 		// по картинке часто не разбирает, а движок атрибутов их уже знает.
 		// Пустой список у событий без атрибутов — подпись будет обычной.
-		s.captioner.Submit(eventID, cameraID.String(), captionJPEG, domain.VehicleFacts(meta))
+		s.captioner.Submit(eventID, cameraID.String(), captionJPEG, domain.EventFacts(meta), ev.ObjectClass)
 	}
 
 	// Вектор события для поиска по смыслу. Ошибка здесь не должна терять
@@ -1178,6 +1193,10 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 		// события (crossing: forward/backward). Без этой передачи условие
 		// сценария «заехал / выехал» не видело бы, куда шёл объект.
 		crossing, _ := ev.Metadata["crossing"].(string)
+		// Скорость машины: детектор пишет её в метаданные (speed_kmh,
+		// speed_dir), когда трек прошёл оба виртуальных рубежа камеры.
+		speedKMH, _ := ev.Metadata["speed_kmh"].(float64)
+		speedDir, _ := ev.Metadata["speed_dir"].(string)
 		plateText := ""
 		if ev.RecognizePlate != nil {
 			plateText = ev.RecognizePlate.Text
@@ -1200,6 +1219,8 @@ func (s *DetectionSubscriber) saveEvent(ctx context.Context, ev *DetectionEvent)
 			MatchType:       string(match.Type),
 			Confidence:      ev.Confidence,
 			Crossing:        crossing,
+			SpeedKMH:        speedKMH,
+			SpeedDir:        speedDir,
 			PlateText:       plateText,
 			Triggers:        watchTriggers,
 			Embedding:       ev.Embedding,
@@ -1421,6 +1442,16 @@ func (s *DetectionSubscriber) triggersFor(ev *DetectionEvent,
 			add(domain.TriggerFace, match.Name)
 		default:
 			add(domain.TriggerFace, "неизвестное лицо")
+		}
+	}
+
+	// Замер скорости машины: детектор ставит speed_kmh в метаданные,
+	// когда трек прошёл оба рубежа камеры. Триггер идёт первым — он и
+	// есть повод события: «машина 73 км/ч» важнее, чем «обнаружена
+	// машина».
+	if ev.Metadata != nil {
+		if speed, ok := numberFromMeta(ev.Metadata["speed_kmh"]); ok && speed > 0 {
+			add(domain.TriggerSpeed, fmt.Sprintf("%.0f км/ч", speed))
 		}
 	}
 

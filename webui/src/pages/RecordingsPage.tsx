@@ -2,7 +2,7 @@ import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { Trans, useTranslation } from 'react-i18next'
 import { useSearchParams } from 'react-router-dom'
 import {
-  eventsAPI, recordingsAPI, camerasAPI, archiveAPI, savedSearchAPI, recordersAPI,
+  eventsAPI, recordingsAPI, camerasAPI, archiveAPI, audioAPI, savedSearchAPI, recordersAPI,
   type Recorder, type RecorderChannel,
   type CalendarDay, type TimelineItem, type Camera, type DetectionEvent,
   type TimelineDetectionMark, type TimelineMatch, type TimelineSearchInfo,
@@ -13,7 +13,7 @@ import { useToast } from '../context/ToastContext'
 import { vehicleAttrsText, vehicleFromApi } from '../utils/vehicleAttrs'
 import {
   Calendar, ChevronLeft, ChevronRight, Play, Loader2, Film, Clock,
-  X, Video, Search, RotateCcw, Bell, Save, HardDrive,
+  X, Video, Search, RotateCcw, Bell, Save, HardDrive, Mic,
 } from 'lucide-react'
 
 /**
@@ -244,6 +244,9 @@ const MARK_COLORS: Record<string, string> = {
   line: '#ffd60a',
   motion: '#ff9f0a',
   object: '#34c759',
+  // Речь: отметки появляются, когда в запросе есть слова, которые могли
+  // прозвучать. Цвет отдельный — чтобы не путать со срабатыванием детекции.
+  speech: '#0ea5e9',
 }
 
 const TRIGGER_COLORS: Record<string, string> = {
@@ -253,6 +256,7 @@ const TRIGGER_COLORS: Record<string, string> = {
   face: '#bf5af2',
   acs: '#ff9f0a',
   audio: '#ff453a',
+  speech: '#0ea5e9',
   manual: '#8b98a5',
   always: '#8b98a5',
 }
@@ -264,6 +268,8 @@ const TRIGGER_KEYS: Record<string, string> = {
   face: 'recordingsPage.triggers.face',
   acs: 'recordingsPage.triggers.acs',
   audio: 'recordingsPage.triggers.audio',
+  speech: 'recordingsPage.triggers.speech',
+  speed: 'recordingsPage.triggers.speed',
   manual: 'recordingsPage.triggers.manual',
   always: 'recordingsPage.triggers.always',
 }
@@ -2116,7 +2122,9 @@ export default function RecordingsPage() {
                 onClick={() => openSemanticMatch(match)}
                 onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') openSemanticMatch(match) }}
                 title={`${match.camera_name} · ${fmtTime(match.timestamp)}\n${
-                  t('recordingsPage.semanticScore', { score: Math.round(match.score * 100) })
+                  match.object_class === 'speech'
+                    ? t('recordingsPage.semanticFoundByWords')
+                    : t('recordingsPage.semanticScore', { score: Math.round(match.score * 100) })
                 }`}
                 style={{
                   width: 148, padding: 0,
@@ -2125,14 +2133,37 @@ export default function RecordingsPage() {
                   overflow: 'hidden', textAlign: 'left',
                 }}
               >
-                <img
-                  src={archiveAPI.snapshotUrl(match.event_id)}
-                  alt=""
-                  style={{
-                    width: '100%', height: 84, objectFit: 'cover',
-                    display: 'block', background: '#000',
-                  }}
-                />
+                {/* У речи нет кадра — вместо снимка сам звук: оператор
+                    слышит фразу и видит её текст ниже. */}
+                {match.object_class === 'speech' ? (
+                  <div style={{
+                    padding: '6px 8px 0', background: 'rgba(14,165,233,0.12)',
+                    height: 84, boxSizing: 'border-box',
+                  }}>
+                    <div style={{
+                      display: 'flex', alignItems: 'center', gap: 4, fontSize: 11,
+                      color: MARK_COLORS.speech, fontWeight: 600,
+                    }}>
+                      <Mic size={12} /> {t('recordingsPage.speechKind')}
+                    </div>
+                    <audio
+                      controls
+                      preload="none"
+                      src={audioAPI.clipUrl(match.event_id)}
+                      onClick={(e) => e.stopPropagation()}
+                      style={{ width: '100%', height: 26, marginTop: 4 }}
+                    />
+                  </div>
+                ) : (
+                  <img
+                    src={archiveAPI.snapshotUrl(match.event_id)}
+                    alt=""
+                    style={{
+                      width: '100%', height: 84, objectFit: 'cover',
+                      display: 'block', background: '#000',
+                    }}
+                  />
+                )}
                 <div style={{ padding: '6px 8px', fontSize: 11, color: 'var(--text-secondary)', lineHeight: 1.35 }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
                     {match.color && (
@@ -2171,7 +2202,11 @@ export default function RecordingsPage() {
                       {match.matched_name}
                     </div>
                   )}
-                  {/* Номер: по нему оператор и понимает, тот ли это кадр. */}
+                  {/* Номер: по нему оператор и понимает, тот ли это кадр.
+                      Если совпал не целиком (без региона или с ошибкой
+                      чтения), это видно рядом: одна перепутанная OCR буква
+                      делает номер чужим, и такую находку нельзя показывать
+                      наравне с точной. */}
                   {match.plate_text && (
                     <div
                       style={{
@@ -2182,6 +2217,28 @@ export default function RecordingsPage() {
                       }}
                     >
                       {match.plate_text}
+                      {match.plate_match === 'core' && (
+                        <span
+                          title={t('recordingsPage.plateMatchCoreHint')}
+                          style={{
+                            marginLeft: 4, fontFamily: 'inherit', fontWeight: 500,
+                            fontSize: 10, color: 'var(--text-secondary)',
+                          }}
+                        >
+                          {t('recordingsPage.plateMatchCore')}
+                        </span>
+                      )}
+                      {match.plate_match === 'fuzzy' && (
+                        <span
+                          title={t('recordingsPage.plateMatchFuzzyHint')}
+                          style={{
+                            marginLeft: 4, fontFamily: 'inherit', fontWeight: 500,
+                            fontSize: 10, color: '#f59e0b',
+                          }}
+                        >
+                          {t('recordingsPage.plateMatchFuzzy')}
+                        </span>
+                      )}
                     </div>
                   )}
                   {/* Описание машины: по этим признакам и нашёлся кадр на
@@ -2220,7 +2277,9 @@ export default function RecordingsPage() {
                   )}
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
                     <span>
-                      {match.object_class}
+                      {match.object_class === 'speech'
+                        ? t('recordingsPage.speechKind')
+                        : match.object_class}
                       {/* Ноль сходства — кадр нашёлся по точным признакам,
                           а не по картинке. Так и пишем: число 0% рядом с
                           классом читалось бы как «поиск не уверен», хотя

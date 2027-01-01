@@ -382,6 +382,50 @@ func validateDetectionSettings(req *domain.UpdateDetectionSettingsRequest) error
 			}
 		}
 	}
+	if req.Speed != nil {
+		if err := validateSpeedSettings(req.Speed); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateSpeedSettings проверяет калибровку оценки скорости.
+//
+// Требуем ровно то, без чего замер не работает: две точки на каждый рубеж
+// (линия, а не полигон), расстояние между рубежами в метрах и
+// правдоподобные границы. Молча принять недонастроенную калибровку нельзя:
+// оператор включил бы её и ждал событий, которых не будет.
+func validateSpeedSettings(s *domain.SpeedSettings) error {
+	if !s.Enabled && len(s.LineA) == 0 && len(s.LineB) == 0 && s.DistanceM == 0 {
+		// Пустая калибровка — «снять», это нормально.
+		return nil
+	}
+	if len(s.LineA) != 2 || len(s.LineB) != 2 {
+		return errStr("speed: each border (line_a, line_b) needs exactly 2 points")
+	}
+	for _, point := range append(append([]domain.Point{}, s.LineA...), s.LineB...) {
+		if err := checkNorm(point); err != nil {
+			return err
+		}
+	}
+	if s.DistanceM < 1 || s.DistanceM > 500 {
+		return errStr("speed: distance_m must be between 1 and 500 metres")
+	}
+	if s.MinKMH < 0 || s.MaxKMH < 0 {
+		return errStr("speed: speed limits must not be negative")
+	}
+	// Ноль в границах — «по умолчанию» (5 и 250 км/ч).
+	minKMH, maxKMH := s.MinKMH, s.MaxKMH
+	if minKMH == 0 {
+		minKMH = 5
+	}
+	if maxKMH == 0 {
+		maxKMH = 250
+	}
+	if maxKMH <= minKMH {
+		return errStr("speed: max_kmh must be greater than min_kmh")
+	}
 	return nil
 }
 
