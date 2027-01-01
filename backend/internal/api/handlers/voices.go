@@ -28,11 +28,25 @@ func (h *RecognitionHandler) WithSpeaker(s VoiceEmbedder) *RecognitionHandler {
 // --- Голосовые отпечатки (кто сказал) ---
 
 // ListVoices возвращает справочник голосов.
-// GET /api/v1/voices?all=true
+// GET /api/v1/voices?all=true&face_id=<uuid>
 func (h *RecognitionHandler) ListVoices(w http.ResponseWriter, r *http.Request) {
 	withDisabled := r.URL.Query().Get("all") == "true"
 
-	voices, err := h.repo.ListVoices(r.Context(), withDisabled)
+	// face_id — фильтр карточки человека из единой картотеки: карточке
+	// нужны только её эталоны. Невалидный UUID — ошибка запроса, а не
+	// пустой список: пустой ответ выглядел бы как «голосов у человека
+	// нет», и оператор искал бы несуществующую проблему в данных.
+	var faceID *uuid.UUID
+	if raw := strings.TrimSpace(r.URL.Query().Get("face_id")); raw != "" {
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid face_id"})
+			return
+		}
+		faceID = &parsed
+	}
+
+	voices, err := h.repo.ListVoices(r.Context(), withDisabled, faceID)
 	if err != nil {
 		writeRecognitionError(w, err)
 		return
@@ -74,6 +88,7 @@ func (h *RecognitionHandler) CreateVoice(w http.ResponseWriter, r *http.Request)
 	voice := &domain.VoicePrint{
 		Name:      req.Name,
 		UserID:    req.UserID,
+		FaceID:    req.FaceID,
 		Embedding: emb,
 		Model:     model,
 		Enabled:   true,
@@ -85,12 +100,14 @@ func (h *RecognitionHandler) CreateVoice(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusCreated, voice)
 }
 
-// UpdateVoice переименовывает эталон и привязывает его к учётной записи.
+// UpdateVoice переименовывает эталон и привязывает его к учётной записи
+// и карточке человека из единой картотеки.
 //
 // Привязка к пользователю — то, из-за чего голос и живёт в справочнике:
 // по ней сценарий понимает «пришла Катя», не перечисляя её голос в
 // условиях, и она же связывает голос с лицом владельца (require_face_sec).
-// Отвязать тоже можно: user_id = null.
+// Отвязать тоже можно: user_id = null, face_id = null. Enabled в запросе
+// необязателен: без него включение эталона не меняется.
 // PUT /api/v1/voices/{id}
 func (h *RecognitionHandler) UpdateVoice(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
@@ -109,7 +126,7 @@ func (h *RecognitionHandler) UpdateVoice(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	voice, err := h.repo.UpdateVoicePrint(r.Context(), id, name, req.UserID)
+	voice, err := h.repo.UpdateVoicePrint(r.Context(), id, name, req.UserID, req.FaceID, req.Enabled)
 	if err != nil {
 		writeRecognitionError(w, err)
 		return
@@ -138,7 +155,7 @@ func (h *RecognitionHandler) DeleteVoice(w http.ResponseWriter, r *http.Request)
 //
 // Это дополняет запись по событию речи: эталон можно завести, не дожидаясь,
 // пока человек что-то скажет перед камерой.
-// POST /api/v1/voices/from-audio  (multipart: file, name, user_id)
+// POST /api/v1/voices/from-audio  (multipart: file, name, user_id, face_id)
 func (h *RecognitionHandler) CreateVoiceFromAudio(w http.ResponseWriter, r *http.Request) {
 	if h.speaker == nil {
 		writeJSON(w, http.StatusServiceUnavailable,
@@ -166,6 +183,15 @@ func (h *RecognitionHandler) CreateVoiceFromAudio(w http.ResponseWriter, r *http
 		}
 		userID = &parsed
 	}
+	var faceID *uuid.UUID
+	if raw := strings.TrimSpace(r.FormValue("face_id")); raw != "" {
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid face_id"})
+			return
+		}
+		faceID = &parsed
+	}
 
 	file, _, err := r.FormFile("file")
 	if err != nil {
@@ -191,10 +217,19 @@ func (h *RecognitionHandler) CreateVoiceFromAudio(w http.ResponseWriter, r *http
 			map[string]string{"error": "не удалось посчитать отпечаток голоса"})
 		return
 	}
+	// Ворота качества стоят здесь, а не в детекторе: плохой звук всё равно
+	// даёт какой-то вектор, но эталон из него потом тянет центроид группы
+	// и мешает узнавать человека. Отказ на записи честнее, чем молчаливая
+	// порча галереи.
+	if msg := voiceAudioQualityError(res); msg != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": msg})
+		return
+	}
 
 	voice := &domain.VoicePrint{
 		Name:      name,
 		UserID:    userID,
+		FaceID:    faceID,
 		Embedding: res.Vector,
 		Model:     res.Model,
 		Enabled:   true,
@@ -204,4 +239,26 @@ func (h *RecognitionHandler) CreateVoiceFromAudio(w http.ResponseWriter, r *http
 		return
 	}
 	writeJSON(w, http.StatusCreated, voice)
+}
+
+// voiceAudioQualityError возвращает причину отказа записи эталона по
+// метрикам звука или пустую строку, если запись годится.
+//
+// Каждая проверка смотрит только своё поле и только когда оно пришло:
+// у старого детектора метрик нет вовсе, и ворота по отсутствующим
+// данным отклоняли бы валидные записи. Пороги: короче секунды CAM++
+// даёт неустойчивый вектор (тот же минимум, что в детекторе), пик ниже
+// 0.009 — речь не разобрать на фоне шума камеры, клиппинга больше
+// процента — запись искажена и вектор врёт про тембр.
+func voiceAudioQualityError(res natspkg.VoiceEmbedding) string {
+	if res.DurationSec != nil && *res.DurationSec < 1.0 {
+		return "запись слишком короткая для отпечатка голоса"
+	}
+	if res.Peak != nil && *res.Peak < 0.009 {
+		return "слишком тихая запись: говорите ближе к микрофону или громче"
+	}
+	if res.ClipFrac != nil && *res.ClipFrac > 0.01 {
+		return "много клиппинга: запись искажена"
+	}
+	return ""
 }

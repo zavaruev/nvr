@@ -67,7 +67,7 @@ from plate_confirm import PlateConfirm
 from audio_pipeline import AudioPipeline
 from voice_embedding import VoiceEmbedder, decode_audio, voice_registry_enabled
 from speech_pipeline import SpeechPipeline
-from speaker import SpeakerEmbedder
+from speaker import SpeakerEmbedder, audio_metrics
 from embeddings import crop_with_padding
 from attributes import dominant_color, dominant_colors_by_parts
 from snapshot_verify import keeps_object, to_fraction
@@ -1220,10 +1220,12 @@ async def main():
             from asr import decode_to_pcm
 
             pcm, dur = decode_to_pcm(raw)
-            return dur, speaker_embedder.embed(pcm)
+            # Метрики считаются по тем же сэмплам, что уходят в модель:
+            # backend по ним решает, годится ли запись в эталоны.
+            return dur, speaker_embedder.embed(pcm), audio_metrics(pcm)
 
         try:
-            duration, vector = await asyncio.get_running_loop().run_in_executor(None, work)
+            duration, vector, metrics = await asyncio.get_running_loop().run_in_executor(None, work)
         except Exception as e:
             logger.warning(f"не удалось посчитать отпечаток голоса: {e}")
             await msg.respond(json.dumps(
@@ -1240,6 +1242,10 @@ async def main():
         await msg.respond(json.dumps({
             "embedding": vector,
             "duration": duration,
+            "duration_sec": metrics["duration_sec"],
+            "peak": metrics["peak"],
+            "rms": metrics["rms"],
+            "clip_frac": metrics["clip_frac"],
             "model": speaker_embedder.label,
         }, ensure_ascii=False).encode())
 

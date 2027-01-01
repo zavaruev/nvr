@@ -84,7 +84,7 @@ func (r *batchRepo) GetRecognitionSettings(context.Context) (*domain.Recognition
 func (r *batchRepo) VoiceEmbeddings(context.Context) (map[string][]float32, error) {
 	return nil, nil
 }
-func (r *batchRepo) ListVoices(context.Context, bool) ([]domain.VoicePrint, error) {
+func (r *batchRepo) ListVoices(context.Context, bool, *uuid.UUID) ([]domain.VoicePrint, error) {
 	return nil, nil
 }
 

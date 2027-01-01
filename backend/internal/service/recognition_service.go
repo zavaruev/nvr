@@ -39,10 +39,14 @@ type RecognitionService struct {
 
 // voiceEntry — эталон голоса в кэше вместе с вектором.
 type voiceEntry struct {
-	id        uuid.UUID
-	name      string
-	userID    *uuid.UUID
-	userName  string
+	id       uuid.UUID
+	name     string
+	userID   *uuid.UUID
+	userName string
+	// faceID/faceName — карточка человека из единой картотеки: по ним
+	// эталоны группируются, и группа сравнивается с пробой центроидом.
+	faceID    *uuid.UUID
+	faceName  string
 	embedding []float32
 	norm      float64
 }
@@ -75,7 +79,7 @@ type RecognitionRepository interface {
 	GetRecognitionSettings(ctx context.Context) (*domain.RecognitionSettings, error)
 	// Голосовые отпечатки: эталоны голосов и их векторы.
 	VoiceEmbeddings(ctx context.Context) (map[string][]float32, error)
-	ListVoices(ctx context.Context, withDisabled bool) ([]domain.VoicePrint, error)
+	ListVoices(ctx context.Context, withDisabled bool, faceID *uuid.UUID) ([]domain.VoicePrint, error)
 }
 
 func NewRecognitionService(repo RecognitionRepository) *RecognitionService {
@@ -424,7 +428,14 @@ func (s *RecognitionService) refreshPlatesIfStale(ctx context.Context) {
 	s.mu.Unlock()
 }
 
-// bestVoiceMatch ищет самый похожий эталон голоса в кэше.
+// bestVoiceMatch ищет самого похожего человека по голосу в кэше.
+//
+// Эталоны группируются по человеку — карточке лица, если она задана,
+// иначе по пользователю сервера, иначе по имени эталона. С пробой
+// сравнивается центроид группы, а не каждый эталон по отдельности:
+// максимум по одному эталону выигрывает чужой человек, случайно
+// оказавшийся ближе к пробе, чем любой отдельный эталон своего, а
+// центроид гасит случайный шум отдельных записей (эхо, расстояние).
 func (s *RecognitionService) bestVoiceMatch(embedding []float32) *faceMatch {
 	entries := s.loadVoices()
 	if len(entries) == 0 {
@@ -435,19 +446,113 @@ func (s *RecognitionService) bestVoiceMatch(embedding []float32) *faceMatch {
 		return nil
 	}
 
-	var best *faceMatch
+	// Порядок групп — по первому появлению эталона в списке: при равных
+	// похожестях побеждает первая группа, а не случайная из карты.
+	order := make([]string, 0, len(entries))
+	groups := make(map[string][]voiceEntry, len(entries))
 	for _, e := range entries {
-		if len(e.embedding) != len(embedding) {
-			// Векторы разных моделей несравнимы — пропускаем.
+		key := voiceGroupKey(e)
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], e)
+	}
+
+	var best *faceMatch
+	for _, key := range order {
+		group := groups[key]
+		centroid := voiceCentroid(group, len(embedding))
+		if centroid == nil {
+			// В группе нет векторов размерности пробы — сравнивать нечего.
 			continue
 		}
-		sim := cosineSimilarity(embedding, targetNorm, e.embedding, e.norm)
+		sim := cosineSimilarity(embedding, targetNorm, centroid, 1)
 		if best == nil || sim > best.similarity {
-			best = &faceMatch{id: e.id, name: e.name, similarity: sim,
-				userID: e.userID, userName: e.userName}
+			best = voiceGroupMatch(group, sim)
 		}
 	}
 	return best
+}
+
+// voiceGroupKey — ключ группировки эталонов в одного человека. Префиксы
+// пространств имён нужны, чтобы UUID карточки случайно не совпал с UUID
+// пользователя: это разные справочники, и смешение их тихо склеило бы
+// двух разных людей в одну группу.
+func voiceGroupKey(e voiceEntry) string {
+	if e.faceID != nil {
+		return "face:" + e.faceID.String()
+	}
+	if e.userID != nil {
+		return "user:" + e.userID.String()
+	}
+	return "name:" + strings.ToLower(e.name)
+}
+
+// voiceCentroid усредняет векторы группы размерности пробы и
+// нормализует результат к единице. Чужая размерность пропускается:
+// векторы разных моделей несравнимы, и усреднять их с пробой нельзя —
+// они только исказили бы направление центроида. Деление на число
+// векторов направление не меняет, поэтому нормируется сразу сумма.
+func voiceCentroid(group []voiceEntry, dim int) []float32 {
+	centroid := make([]float32, dim)
+	used := false
+	for _, e := range group {
+		if len(e.embedding) != dim {
+			continue
+		}
+		for i, v := range e.embedding {
+			centroid[i] += v
+		}
+		used = true
+	}
+	if !used {
+		return nil
+	}
+	norm := vectorNorm(centroid)
+	if norm == 0 {
+		// Векторы группы взаимно погасились — направления у центра нет.
+		return nil
+	}
+	for i := range centroid {
+		centroid[i] = float32(float64(centroid[i]) / norm)
+	}
+	return centroid
+}
+
+// voiceGroupMatch собирает результат группы: ID — карточка лица, если
+// она у группы задана, иначе пользователь, иначе первый эталон; имя —
+// имя карточки, иначе имя первого эталона; пользователь — первый
+// непустой в группе. Так результат стабилен даже когда эталоны группы
+// записаны под разными именами и с разными привязками.
+func voiceGroupMatch(group []voiceEntry, similarity float64) *faceMatch {
+	out := &faceMatch{id: group[0].id, name: group[0].name, similarity: similarity}
+	setID, setName := false, false
+	// Каждое поле независимо берёт первое заданное значение группы:
+	// эталоны одного человека записывались в разное время, и привязки
+	// у них могут различаться — терять заданное из-за первого пустого
+	// было бы неверно.
+	for _, e := range group {
+		if !setID && e.faceID != nil {
+			out.id = *e.faceID
+			setID = true
+		}
+		if !setName && e.faceName != "" {
+			out.name = e.faceName
+			setName = true
+		}
+		if out.userID == nil && e.userID != nil {
+			out.userID = e.userID
+		}
+		if out.userName == "" {
+			out.userName = e.userName
+		}
+	}
+	// Без карточки лица идентификатор группы — пользователь, если он
+	// задан: он устойчив к переименованию и удалению отдельного эталона.
+	if !setID && out.userID != nil {
+		out.id = *out.userID
+	}
+	return out
 }
 
 // loadVoices возвращает кэш эталонов голоса, обновляя его при необходимости.
@@ -467,7 +572,7 @@ func (s *RecognitionService) refreshVoices() []voiceEntry {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	voices, err := s.repo.ListVoices(ctx, false)
+	voices, err := s.repo.ListVoices(ctx, false, nil)
 	if err != nil {
 		log.Warn().Err(err).Msg("не удалось обновить кэш голосов")
 		s.mu.RLock()
@@ -482,6 +587,12 @@ func (s *RecognitionService) refreshVoices() []voiceEntry {
 
 	entries := make([]voiceEntry, 0, len(voices))
 	for _, v := range voices {
+		// Выключенный эталон в галерею не попадает, даже если источник
+		// списка вернул его вместе с включёнными: оператор выключил
+		// запись именно чтобы она не участвовала в распознавании.
+		if !v.Enabled {
+			continue
+		}
 		emb := embeddings[v.ID.String()]
 		if len(emb) == 0 {
 			continue
@@ -491,6 +602,8 @@ func (s *RecognitionService) refreshVoices() []voiceEntry {
 			name:      v.Name,
 			userID:    v.UserID,
 			userName:  v.UserName,
+			faceID:    v.FaceID,
+			faceName:  v.FaceName,
 			embedding: emb,
 			norm:      vectorNorm(emb),
 		})

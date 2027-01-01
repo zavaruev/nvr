@@ -102,7 +102,7 @@ func (recogRepoStub) GetRecognitionSettings(context.Context) (*domain.Recognitio
 func (recogRepoStub) VoiceEmbeddings(context.Context) (map[string][]float32, error) {
 	return nil, nil
 }
-func (recogRepoStub) ListVoices(context.Context, bool) ([]domain.VoicePrint, error) {
+func (recogRepoStub) ListVoices(context.Context, bool, *uuid.UUID) ([]domain.VoicePrint, error) {
 	return nil, nil
 }
 

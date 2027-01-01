@@ -34,7 +34,7 @@ func (s *faceSampleRepoStub) GetRecognitionSettings(context.Context) (*domain.Re
 func (s *faceSampleRepoStub) VoiceEmbeddings(context.Context) (map[string][]float32, error) {
 	return nil, nil
 }
-func (s *faceSampleRepoStub) ListVoices(context.Context, bool) ([]domain.VoicePrint, error) {
+func (s *faceSampleRepoStub) ListVoices(context.Context, bool, *uuid.UUID) ([]domain.VoicePrint, error) {
 	return nil, nil
 }
 

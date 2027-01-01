@@ -30,6 +30,36 @@ SAMPLE_RATE = 16000
 # короткие фразы не отпечатываем вовсе.
 MIN_SECONDS = 1.0
 
+def audio_metrics(samples) -> dict:
+    """Метрики качества звука по float-сэмплам: длительность, пик, RMS и
+    доля клиппинга.
+
+    Зачем отдельно от вектора. Вектор сам по себе не говорит, годится ли
+    запись в эталон: короткая, тихая или клиппованная запись всё равно
+    даёт вектор, но шумный, и такой эталон потом мешает распознаванию.
+    Решение по этим числам принимает backend, а здесь функция чистая —
+    без модели и состояния, чтобы метрики считались одинаково и в
+    тестах, и в боевом пути. Пустой вход даёт нули, а не падение:
+    отсутствие звука — частный случай, а не ошибка вызывающего.
+    """
+    empty = {"duration_sec": 0.0, "peak": 0.0, "rms": 0.0, "clip_frac": 0.0}
+    if samples is None:
+        return empty
+    data = np.asarray(samples, dtype=np.float32).ravel()
+    if data.size == 0:
+        return empty
+    magnitude = np.abs(data)
+    peak = float(magnitude.max())
+    rms = float(np.sqrt(np.mean(magnitude.astype(np.float64) ** 2)))
+    clip_frac = float(np.count_nonzero(magnitude >= 0.999) / data.size)
+    return {
+        "duration_sec": float(data.size / SAMPLE_RATE),
+        "peak": peak,
+        "rms": rms,
+        "clip_frac": clip_frac,
+    }
+
+
 MODEL_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
     "speaker-recongition-models/"

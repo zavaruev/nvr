@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import {
-  facesAPI, voiceCardAPI,
-  type KnownFace, type VoiceSample,
+  facesAPI, voicesAPI,
+  type KnownFace, type VoicePrint,
 } from '../api/client'
 import { useAsync } from '../hooks/useApi'
 import { useToast } from '../context/ToastContext'
@@ -74,7 +74,7 @@ export default function PeoplePage() {
 
   const [draft, setDraft] = useState<Draft | null>(null)
   const [saving, setSaving] = useState(false)
-  const [voiceSamples, setVoiceSamples] = useState<VoiceSample[]>([])
+  const [voicePrints, setVoicePrints] = useState<VoicePrint[]>([])
   const [voiceFiles, setVoiceFiles] = useState<File[]>([])
   const [voiceBusy, setVoiceBusy] = useState(false)
 
@@ -85,17 +85,19 @@ export default function PeoplePage() {
 
   const loadVoices = async (faceID: string) => {
     try {
-      const reply = await voiceCardAPI.samples(faceID)
-      setVoiceSamples(reply.data.samples)
+      // Единый справочник голосов: эталоны этого лица, включая
+      // выключенные (all=true) — иначе выключенный эталон нечем включить.
+      const reply = await voicesAPI.list({ all: true, faceId: faceID })
+      setVoicePrints(reply.data.voices ?? [])
     } catch {
-      // Человек без голосовых сэмплов -- норма, а не ошибка страницы.
-      setVoiceSamples([])
+      // Человек без эталонов голоса -- норма, а не ошибка страницы.
+      setVoicePrints([])
     }
   }
 
   const startNew = () => {
     setDraft({ ...EMPTY })
-    setVoiceSamples([])
+    setVoicePrints([])
     setVoiceFiles([])
   }
 
@@ -153,33 +155,46 @@ export default function PeoplePage() {
   const enrollVoice = async () => {
     if (!draft?.id || voiceFiles.length === 0) return
     setVoiceBusy(true)
-    try {
-      const reply = await voiceCardAPI.enroll(draft.id, voiceFiles)
-      // Отклонённые файлы -- не ошибка запроса: показываем итог, чтобы
-      // оператор видел, почему часть записей не попала в галерею.
-      success(t('peoplePage.voiceAccepted', {
-        accepted: reply.data.accepted.length,
-        rejected: reply.data.rejected.length,
-      }))
-      setVoiceFiles([])
-      await loadVoices(draft.id)
-      await refetch()
-    } catch {
-      error(t('peoplePage.voiceEnrollFailed'))
-    } finally {
-      setVoiceBusy(false)
+    // Файлы уходят по одному и последовательно: create-from-audio
+    // принимает один файл, а детектор считает вектор на каждый запрос —
+    // параллельные запросы только встали бы в очередь на устройстве.
+    let accepted = 0
+    const reasons: string[] = []
+    for (const file of voiceFiles) {
+      try {
+        await voicesAPI.fromAudio({
+          file,
+          name: draft.name.trim(),
+          face_id: draft.id,
+        })
+        accepted += 1
+      } catch (e: any) {
+        // Причина отказа детектора (коротко/тихо/клиппинг) приходит в
+        // error человекочитаемой — показываем её как есть.
+        reasons.push(e?.response?.data?.error || t('peoplePage.voiceEnrollFailed'))
+      }
     }
+    setVoiceBusy(false)
+    setVoiceFiles([])
+    if (accepted > 0) {
+      success(t('peoplePage.voiceAccepted', { accepted, rejected: reasons.length }))
+    }
+    if (reasons.length > 0) {
+      error(reasons.join(' '))
+    }
+    await loadVoices(draft.id)
+    await refetch()
   }
 
-  const removeVoiceSample = async (sample: VoiceSample) => {
+  const removeVoiceSample = async (sample: VoicePrint) => {
     if (!draft?.id) return
     try {
-      await voiceCardAPI.deleteSample(draft.id, sample.id)
+      await voicesAPI.remove(sample.id)
       success(t('peoplePage.voiceDeleted'))
       await loadVoices(draft.id)
       await refetch()
-    } catch {
-      error(t('peoplePage.voiceDeleteFailed'))
+    } catch (e: any) {
+      error(e?.response?.data?.error || t('peoplePage.voiceDeleteFailed'))
     }
   }
 
@@ -244,7 +259,7 @@ export default function PeoplePage() {
                     {f.honorific || '--'}
                   </span>
                 </span>
-                <span className="badge" title={t('peoplePage.voiceSamples')}>
+                <span className="badge" title={t('peoplePage.voiceTitle')}>
                   <Mic size={11} /> {f.voice_samples ?? 0}
                 </span>
                 {!f.enabled && <span className="badge">{t('peoplePage.disabled')}</span>}
@@ -363,7 +378,7 @@ export default function PeoplePage() {
                   <div>
                     <div style={{ fontWeight: 600, fontSize: 13 }}>{t('peoplePage.voiceTitle')}</div>
                     <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
-                      {t('peoplePage.voiceHint', { count: voiceSamples.length })}
+                      {t('peoplePage.voiceHint', { count: voicePrints.length })}
                     </div>
                   </div>
                   <label htmlFor={`voice-${draft.id}`} className="btn btn-outline btn-sm" style={{ cursor: 'pointer' }}>
@@ -391,27 +406,30 @@ export default function PeoplePage() {
                   </div>
                 )}
 
-                {voiceSamples.length === 0 ? (
+                {voicePrints.length === 0 ? (
                   <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                     {t('peoplePage.voiceEmpty')}
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {voiceSamples.map((s) => (
+                    {voicePrints.map((s) => (
                       <div
                         key={s.id}
                         style={{
                           display: 'flex', alignItems: 'center', gap: 10, fontSize: 12,
                           padding: '6px 8px', borderRadius: 6, background: 'rgba(127,127,127,.06)',
+                          opacity: s.enabled ? 1 : 0.55,
                         }}
                       >
                         <Mic size={13} />
-                        <span>{s.duration_sec.toFixed(1)} {t('peoplePage.seconds')}</span>
-                        <span style={{ color: 'var(--text-secondary)' }}>
-                          {t('peoplePage.score')}: {s.score.toFixed(2)}
-                        </span>
                         <span style={{ color: 'var(--text-secondary)', flex: 1 }}>
                           {new Date(s.created_at).toLocaleString()}
+                        </span>
+                        <span style={{ color: 'var(--text-secondary)' }}>
+                          {s.model || '—'}
+                        </span>
+                        <span style={{ color: 'var(--text-secondary)' }}>
+                          {s.enabled ? t('peoplePage.enabled') : t('peoplePage.disabled')}
                         </span>
                         <button
                           className="btn btn-outline btn-sm"

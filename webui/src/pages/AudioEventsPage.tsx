@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { audioAPI, usersAPI, voicesAPI, type AudioEvent, type VoicePrint } from '../api/client'
+import { audioAPI, facesAPI, usersAPI, voicesAPI, type AudioEvent, type VoicePrint } from '../api/client'
 import { useAsync } from '../hooks/useApi'
 import { useToast } from '../context/ToastContext'
 import {
@@ -68,7 +68,8 @@ export default function AudioEventsPage() {
   // эталона по уже случившейся фразе.
   const [voices, setVoices] = useState<VoicePrint[]>([])
   const [users, setUsers] = useState<{ id: string; username: string }[]>([])
-  const [enroll, setEnroll] = useState<{ event: AudioEvent; name: string; userId: string } | null>(null)
+  const [faces, setFaces] = useState<{ id: string; name: string; user_id?: string | null }[]>([])
+  const [enroll, setEnroll] = useState<{ event: AudioEvent; name: string; userId: string; faceId: string } | null>(null)
   // Загрузка эталона голоса файлом: голосовое из мессенджера или запись
   // с телефона — не дожидаясь, пока человек что-то скажет перед камерой.
   const [upload, setUpload] = useState<{ file: File | null; name: string; userId: string } | null>(null)
@@ -85,6 +86,11 @@ export default function AudioEventsPage() {
     usersAPI.list()
       .then((r) => setUsers((r.data ?? []).map((u) => ({ id: u.id, username: u.username }))))
       .catch(() => {})
+    // Люди справочника лиц для выбора в модалке записи: лицо-якорь
+    // связывает голос с карточкой того же человека.
+    facesAPI.list(true)
+      .then((r) => setFaces((r.data.faces ?? []).map((f) => ({ id: f.id, name: f.name, user_id: f.user_id }))))
+      .catch(() => {})
   }, [loadVoices])
 
   const saveEnroll = async () => {
@@ -95,6 +101,7 @@ export default function AudioEventsPage() {
         event_id: enroll.event.id,
         name: enroll.name.trim(),
         ...(enroll.userId ? { user_id: enroll.userId } : {}),
+        ...(enroll.faceId ? { face_id: enroll.faceId } : {}),
       })
       setEnroll(null)
       loadVoices()
@@ -299,7 +306,7 @@ export default function AudioEventsPage() {
                             <button
                               className="btn btn-outline btn-sm"
                               style={{ marginTop: 4, fontSize: 11, padding: '1px 6px' }}
-                              onClick={() => setEnroll({ event: ev, name: ev.metadata?.speaker?.name || '', userId: '' })}
+                              onClick={() => setEnroll({ event: ev, name: ev.metadata?.speaker?.name || '', userId: '', faceId: '' })}
                             >
                               {t('audioEventsPage.enrollVoice')}
                             </button>
@@ -456,6 +463,36 @@ export default function AudioEventsPage() {
               value={enroll.name}
               onChange={(e) => setEnroll({ ...enroll, name: e.target.value })}
             />
+            {faces.length > 0 && (
+              <>
+                <label style={captionStyle}>{t('audioEventsPage.fieldFace')}</label>
+                <select
+                  className="input"
+                  value={enroll.faceId}
+                  onChange={(e) => {
+                    const face = faces.find((f) => f.id === e.target.value)
+                    // Выбор человека подставляет его имя, а если у лица
+                    // есть учётная запись — и её: голос заводится сразу
+                    // за карточкой человека, а не третьим именем.
+                    setEnroll({
+                      ...enroll,
+                      faceId: e.target.value,
+                      ...(face
+                        ? { name: face.name, userId: face.user_id || enroll.userId }
+                        : {}),
+                    })
+                  }}
+                >
+                  <option value="">{t('audioEventsPage.fieldFaceNone')}</option>
+                  {faces.map((f) => (
+                    <option key={f.id} value={f.id}>{f.name}</option>
+                  ))}
+                </select>
+                <div style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                  {t('audioEventsPage.fieldFaceHint')}
+                </div>
+              </>
+            )}
             <label style={captionStyle}>{t('audioEventsPage.fieldUser')}</label>
             <select
               className="input"

@@ -51,7 +51,15 @@ type speakerReply struct {
 	Embedding []float32 `json:"embedding"`
 	Model     string    `json:"model"`
 	Duration  float64   `json:"duration"`
-	Error     string    `json:"error"`
+	// Метрики качества звука — указатели, потому что старый детектор их
+	// не присылал: nil значит «не меряли», а не ноль. От нуля они должны
+	// отличаться, иначе ворота качества сработали бы от отсутствующих
+	// данных и отклонили бы валидные записи.
+	DurationSec *float64 `json:"duration_sec"`
+	Peak        *float64 `json:"peak"`
+	RMS         *float64 `json:"rms"`
+	ClipFrac    *float64 `json:"clip_frac"`
+	Error       string   `json:"error"`
 }
 
 // VoiceEmbedding — итог: вектор говорящего и чем он посчитан.
@@ -59,6 +67,13 @@ type VoiceEmbedding struct {
 	Vector   []float32
 	Model    string
 	Duration float64
+	// Метрики качества по тем же сэмплам, что ушли в модель: по ним
+	// вызывающий решает, годится ли запись в эталоны. Указатели — см.
+	// speakerReply: nil = детектор метрик не прислал, ворот нет.
+	DurationSec *float64
+	Peak        *float64
+	RMS         *float64
+	ClipFrac    *float64
 }
 
 // Embed считает вектор говорящего по записанному звуку.
@@ -98,8 +113,12 @@ func (s *SpeakerEmbedder) Embed(ctx context.Context, audio []byte) (VoiceEmbeddi
 		return VoiceEmbedding{}, errors.New(reply.Error)
 	}
 	return VoiceEmbedding{
-		Vector:   reply.Embedding,
-		Model:    reply.Model,
-		Duration: reply.Duration,
+		Vector:      reply.Embedding,
+		Model:       reply.Model,
+		Duration:    reply.Duration,
+		DurationSec: reply.DurationSec,
+		Peak:        reply.Peak,
+		RMS:         reply.RMS,
+		ClipFrac:    reply.ClipFrac,
 	}, nil
 }

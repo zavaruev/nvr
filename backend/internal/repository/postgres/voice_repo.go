@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -16,32 +17,48 @@ import (
 // users, чтобы переименование учётной записи было видно сразу), отдельная
 // выдача векторов для сравнения и запись эталона из события речи.
 
-// voiceSelect — список голосовых отпечатков с именем привязанного
-// пользователя. Вектор сюда не входит: он нужен только сравнению, а
-// списку — нет.
+// voiceSelect — список голосовых отпечатков с именами привязанного
+// пользователя и карточки лица. Имена берутся JOIN-ом, а не хранятся
+// копией: переименование пользователя или карточки должно быть видно
+// в справочнике сразу, без обновления голосовых записей. Вектор сюда
+// не входит: он нужен только сравнению, а списку — нет.
 const voiceSelect = `
 	SELECT v.id, v.name, v.user_id, COALESCE(u.username, ''),
+	       v.face_id, COALESCE(kf.name, ''),
 	       v.model, v.enabled, v.created_at, v.updated_at
 	FROM voice_prints v
-	LEFT JOIN users u ON u.id = v.user_id`
+	LEFT JOIN users u ON u.id = v.user_id
+	LEFT JOIN known_faces kf ON kf.id = v.face_id`
 
 func scanVoice(row rowScanner) (domain.VoicePrint, error) {
 	var v domain.VoicePrint
 	err := row.Scan(&v.ID, &v.Name, &v.UserID, &v.UserName,
+		&v.FaceID, &v.FaceName,
 		&v.Model, &v.Enabled, &v.CreatedAt, &v.UpdatedAt)
 	return v, err
 }
 
 // ListVoices возвращает справочник голосов. withDisabled управляет показом
-// отключённых записей — по умолчанию они скрыты.
-func (r *RecognitionRepo) ListVoices(ctx context.Context, withDisabled bool) ([]domain.VoicePrint, error) {
-	q := voiceSelect
+// отключённых записей — по умолчанию они скрыты. faceID — фильтр по
+// карточке человека: nil значит «все эталоны», нужен карточке человека,
+// чтобы показать только её голосовые эталоны.
+func (r *RecognitionRepo) ListVoices(ctx context.Context, withDisabled bool, faceID *uuid.UUID) ([]domain.VoicePrint, error) {
+	conds := make([]string, 0, 2)
+	args := make([]any, 0, 1)
 	if !withDisabled {
-		q += ` WHERE v.enabled = true`
+		conds = append(conds, `v.enabled = true`)
+	}
+	if faceID != nil {
+		args = append(args, *faceID)
+		conds = append(conds, fmt.Sprintf(`v.face_id = $%d`, len(args)))
+	}
+	q := voiceSelect
+	if len(conds) > 0 {
+		q += ` WHERE ` + strings.Join(conds, ` AND `)
 	}
 	q += ` ORDER BY v.name`
 
-	rows, err := r.db.Query(ctx, q)
+	rows, err := r.db.Query(ctx, q, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list voices: %w", err)
 	}
@@ -115,10 +132,10 @@ func (r *RecognitionRepo) CreateVoicePrint(ctx context.Context, vp *domain.Voice
 		vp.ID = uuid.New()
 	}
 	err := r.db.QueryRow(ctx, `
-		INSERT INTO voice_prints (id, name, user_id, embedding, model, enabled)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO voice_prints (id, name, user_id, face_id, embedding, model, enabled)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING created_at, updated_at`,
-		vp.ID, vp.Name, vp.UserID, vp.Embedding, vp.Model, vp.Enabled,
+		vp.ID, vp.Name, vp.UserID, vp.FaceID, vp.Embedding, vp.Model, vp.Enabled,
 	).Scan(&vp.CreatedAt, &vp.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("create voice print: %w", err)
@@ -126,15 +143,30 @@ func (r *RecognitionRepo) CreateVoicePrint(ctx context.Context, vp *domain.Voice
 	return nil
 }
 
-// UpdateVoicePrint переименовывает эталон и меняет его владельца.
-// Возвращает запись целиком (с именем пользователя): справочник в
-// интерфейсе обновляется по ответу, без повторного запроса списка.
+// UpdateVoicePrint переименовывает эталон и меняет его владельца и
+// карточку человека. Возвращает запись целиком (с именами пользователя
+// и карточки): справочник в интерфейсе обновляется по ответу, без
+// повторного запроса списка.
+//
+// enabled — указатель, потому что nil здесь значит «в запросе поля не
+// было»: форма редактирования имени не должна молча включать эталон,
+// который оператор выключил раньше. У userID/faceID семантика другая и
+// прежняя — nil очищает привязку.
 func (r *RecognitionRepo) UpdateVoicePrint(ctx context.Context, id uuid.UUID,
-	name string, userID *uuid.UUID) (domain.VoicePrint, error) {
-	tag, err := r.db.Exec(ctx, `
+	name string, userID *uuid.UUID, faceID *uuid.UUID, enabled *bool) (domain.VoicePrint, error) {
+	q := `
 		UPDATE voice_prints
-		SET name = $2, user_id = $3, updated_at = now()
-		WHERE id = $1`, id, name, userID)
+		SET name = $2, user_id = $3, face_id = $4, updated_at = now()
+		WHERE id = $1`
+	args := []any{id, name, userID, faceID}
+	if enabled != nil {
+		args = append(args, *enabled)
+		q = `
+		UPDATE voice_prints
+		SET name = $2, user_id = $3, face_id = $4, enabled = $5, updated_at = now()
+		WHERE id = $1`
+	}
+	tag, err := r.db.Exec(ctx, q, args...)
 	if err != nil {
 		return domain.VoicePrint{}, fmt.Errorf("update voice print: %w", err)
 	}

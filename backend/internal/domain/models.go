@@ -1367,8 +1367,17 @@ type VoicePrint struct {
 	Name     string     `json:"name"`
 	UserID   *uuid.UUID `json:"user_id,omitempty"`
 	UserName string     `json:"user_name,omitempty"`
-	Model    string     `json:"model"`
-	Enabled  bool       `json:"enabled"`
+	// FaceID — карточка человека в единой картотеке (known_faces). По ней
+	// эталоны группируются при распознавании: несколько отпечатков одного
+	// человека сравниваются с пробой центроидом группы, а не поодиночке,
+	// иначе один неудачный эталон (эхо, дальняя камера) уводит совпадение
+	// к чужому человеку с более «громким» вектором.
+	FaceID *uuid.UUID `json:"face_id"`
+	// FaceName — имя карточки лица из JOIN при выборке: его не хранят в
+	// voice_prints, чтобы переименование карточки было видно сразу.
+	FaceName string `json:"face_name,omitempty"`
+	Model    string `json:"model"`
+	Enabled  bool   `json:"enabled"`
 	// Embedding — сам вектор говорящего. В JSON не отдаётся: он нужен
 	// только сравнению и записи эталона.
 	Embedding []float32 `json:"-"`
@@ -1382,14 +1391,24 @@ type CreateVoicePrintRequest struct {
 	EventID uuid.UUID  `json:"event_id"`
 	Name    string     `json:"name"`
 	UserID  *uuid.UUID `json:"user_id,omitempty"`
+	// FaceID — карточка человека в единой картотеке: по ней эталон
+	// попадёт в группу своего человека при распознавании.
+	FaceID *uuid.UUID `json:"face_id"`
 }
 
 // UpdateVoicePrintRequest — переименовать эталон голоса и привязать его
-// к учётной записи (или отвязать: user_id = null). Вектор не меняется:
-// голос — это звук, а не подпись.
+// к учётной записи (или отвязать: user_id = null) и/или к карточке
+// человека (face_id = null — отвязать). Вектор не меняется: голос —
+// это звук, а не подпись.
+//
+// Enabled — указатель намеренно: nil значит «поле не прислали, не
+// трогать», а false — выключить эталон. У user_id/face_id такой
+// семантики нет, там nil очищает привязку, как было принято раньше.
 type UpdateVoicePrintRequest struct {
-	Name   string     `json:"name"`
-	UserID *uuid.UUID `json:"user_id"`
+	Name    string     `json:"name"`
+	UserID  *uuid.UUID `json:"user_id"`
+	FaceID  *uuid.UUID `json:"face_id"`
+	Enabled *bool      `json:"enabled"`
 }
 
 // TriggerType — причина, по которой была создана запись архива.
