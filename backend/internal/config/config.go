@@ -258,7 +258,7 @@ func Load() (*Config, error) {
 		// одна подпись занимает секунды и отнимает её у детекции.
 		CaptionEnabled:   envBool("CAPTION_ENABLED", false),
 		CaptionModel:     envStr("CAPTION_MODEL", "qwen2.5vl:3b"),
-		CaptionMaxTokens: envInt("CAPTION_MAX_TOKENS", 120),
+		CaptionMaxTokens: envInt("CAPTION_MAX_TOKENS", 160),
 		// Медиасервер: go2rtc вместо go2rtc (см. plans/go2rtc-migration.md).
 		//
 		// API и RTSP — два разных порта: по API бэкенд регистрирует потоки,
