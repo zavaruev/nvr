@@ -93,6 +93,50 @@ func TestParseCallEventIgnoresUnknownCaller(t *testing.T) {
 	}
 }
 
+// ARI-originate нога: CallerIDNum пуст (Astrenderisk 20, channel_dial_cb при
+// caller=NULL), контрпартийный callerId шлюза оседает в DestCallerIDNum.
+// Номер звонящего должен браться оттуда, а не теряться.
+func TestParseCallEventUsesDestCallerIDForServerCalls(t *testing.T) {
+	block := []string{
+		"Event: DialBegin",
+		"Channel: PJSIP/101-0000001a",
+		"DestChannel: PJSIP/101-0000001a",
+		"DestCallerIDNum: 102",
+		"DialString: 101",
+		"DestLinkedid: 1791640345.201",
+	}
+
+	event, ok := parseCallEvent(block, time.Now())
+	if !ok {
+		t.Fatal("событие DialBegin не разобрано")
+	}
+	if event.CallerIDNum != "102" {
+		t.Errorf("номер звонящего = %q, ожидался 102 (из DestCallerIDNum)", event.CallerIDNum)
+	}
+}
+
+// Заглушка <unknown> в CallerIDNum не должна маскировать валидный
+// DestCallerIDNum: пропускаем её при выборе, а не срезаем после.
+func TestParseCallEventSkipsUnknownBeforeDestCallerID(t *testing.T) {
+	block := []string{
+		"Event: DialBegin",
+		"Channel: PJSIP/101-0000001a",
+		"CallerIDNum: <unknown>",
+		"DestChannel: PJSIP/101-0000001a",
+		"DestCallerIDNum: 102",
+		"DialString: 101",
+		"DestLinkedid: 1791640345.201",
+	}
+
+	event, ok := parseCallEvent(block, time.Now())
+	if !ok {
+		t.Fatal("событие DialBegin не разобрано")
+	}
+	if event.CallerIDNum != "102" {
+		t.Errorf("номер звонящего = %q, ожидался 102, а не пусто после заглушки", event.CallerIDNum)
+	}
+}
+
 // События, которые нас не касаются, не должны превращаться в звонки.
 func TestParseCallEventSkipsOtherEvents(t *testing.T) {
 	block := []string{

@@ -230,9 +230,12 @@ func parseCallEvent(block []string, now time.Time) (CallEvent, bool) {
 // терялся номер звонящего: в журнале звонок с панели 101 в группу
 // записывался как «200 → 116».
 //
-// Запасной вариант оставлен для событий, где CallerID пришёл пустым
-// (например, вызовы, созданные самим сервером): тогда номер берём из
-// ConnectedLine, а если и его нет — из DestCallerID.
+// Запасные источники в порядке: CallerID*, DestCallerID*, ConnectedLine*.
+// У ARI-originate ног шлюза CallerIDNum пуст (Asterisk 20, channel_dial_cb
+// при caller=NULL), а контрпартийный callerId оседает в DestCallerIDNum
+// диалируемой ноги — поэтому DestCallerID* стоит раньше ConnectedLine*.
+// Прямой звонок по-прежнему берёт номер из CallerIDNum первым источником,
+// поэтому групповой вызов не записывается номером группы из DestCallerID*.
 func callEventFromFields(kind string, fields map[string]string, now time.Time) CallEvent {
 	event := CallEvent{
 		Kind:        kind,
@@ -252,21 +255,11 @@ func callEventFromFields(kind string, fields map[string]string, now time.Time) C
 	}
 
 	event.CallerIDNum = firstNonEmpty(
-		fields["CallerIDNum"], fields["ConnectedLineNum"], fields["DestCallerIDNum"],
+		fields["CallerIDNum"], fields["DestCallerIDNum"], fields["ConnectedLineNum"],
 	)
 	event.CallerIDName = firstNonEmpty(
-		fields["CallerIDName"], fields["ConnectedLineName"], fields["DestCallerIDName"],
+		fields["CallerIDName"], fields["DestCallerIDName"], fields["ConnectedLineName"],
 	)
-
-	// Имя устройства в CallerID приходит как «<unknown>» — это не имя,
-	// а признак того, что Asterisk его не знает. В журнал такое писать
-	// нельзя: оно только сбивает с толку.
-	if isUnknownCaller(event.CallerIDName) {
-		event.CallerIDName = ""
-	}
-	if isUnknownCaller(event.CallerIDNum) {
-		event.CallerIDNum = ""
-	}
 
 	if cause, err := strconv.Atoi(fields["Cause"]); err == nil {
 		event.Cause = cause
@@ -283,12 +276,19 @@ func isUnknownCaller(value string) bool {
 	return false
 }
 
-// firstNonEmpty возвращает первое непустое значение.
+// firstNonEmpty возвращает первое значение, пригодное для журнала:
+// непустое и не заглушка Asterisk. Заглушка «<unknown>» — не имя и не
+// номер, а признак того, что Asterisk его не знает; пропускаем её при
+// выборе, чтобы не заслонять валидный источник позади неё.
 func firstNonEmpty(values ...string) string {
 	for _, value := range values {
-		if strings.TrimSpace(value) != "" {
-			return value
+		if strings.TrimSpace(value) == "" {
+			continue
 		}
+		if isUnknownCaller(value) {
+			continue
+		}
+		return value
 	}
 	return ""
 }

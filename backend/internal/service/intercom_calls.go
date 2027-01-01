@@ -275,9 +275,18 @@ func (w *IntercomCallWatcher) Handle(ctx context.Context, event CallEvent) {
 		missed[i].startedAt = startedAt
 	}
 	for i := range answered {
-		answered[i].fromNumber = fromNumber
-		answered[i].fromName = fromName
-		answered[i].startedAt = startedAt
+		// У отчёта, собранного из найденной по каналу ноги другого
+		// состояния, from/startedAt уже заполнены из него — не затирать
+		// пустым или чужим состоянием по event.LinkedID.
+		if answered[i].fromNumber == "" {
+			answered[i].fromNumber = fromNumber
+		}
+		if answered[i].fromName == "" {
+			answered[i].fromName = fromName
+		}
+		if answered[i].startedAt.IsZero() {
+			answered[i].startedAt = startedAt
+		}
 	}
 
 	if state.callerChannel != "" && event.Kind == "hangup" &&
@@ -296,6 +305,14 @@ func (w *IntercomCallWatcher) Handle(ctx context.Context, event CallEvent) {
 
 // beginDialLocked запоминает начало набора до абонента.
 func (w *IntercomCallWatcher) beginDialLocked(ctx context.Context, state *callState, event CallEvent) {
+	// Служебная нога шлюза: dummy externalMedia в мосте. Её канал —
+	// UnicastRTP/127.0.0.1:<port>;c(slin16), адресатом после разбора
+	// DialString выходит кодек «c(slin16)», а не абонент. Такая нога
+	// не должна ни создавать ветвь, ни занимать вызывающего в состоянии:
+	// настоящие ноги приходят своими событиями.
+	if isExternalMediaChannel(event.Channel) || isExternalMediaChannel(event.DestChannel) {
+		return
+	}
 	if state.callerChannel == "" {
 		state.callerChannel = event.Channel
 	}
@@ -314,7 +331,7 @@ func (w *IntercomCallWatcher) beginDialLocked(ctx context.Context, state *callSt
 	}
 
 	number := dialedNumber(event)
-	if number == "" || event.DestChannel == "" {
+	if number == "" || !isSubscriberChannel(event.DestChannel) {
 		return
 	}
 	state.branches[event.DestChannel] = &callBranch{number: number}
@@ -333,6 +350,14 @@ func (w *IntercomCallWatcher) beginDialLocked(ctx context.Context, state *callSt
 func (w *IntercomCallWatcher) endDialLocked(state *callState, event CallEvent) []missedReport {
 	branch, ok := state.branches[event.DestChannel]
 	if !ok {
+		// Запасной путь не должен воскрешать служебную ногу: если
+		// DialBegin у неё отсеян выше, DialEnd без ветви — тоже не
+		// повод создавать запись. Пустой DestChannel оставляем как
+		// раньше: номер тогда берётся только из DialString.
+		if isExternalMediaChannel(event.Channel) ||
+			(event.DestChannel != "" && !isSubscriberChannel(event.DestChannel)) {
+			return nil
+		}
 		// Ветвь появилась без DialBegin (например, событие пришло раньше
 		// подписки). Разбираем по тому, что есть: номер берём из набора.
 		number := dialedNumber(event)
@@ -370,7 +395,7 @@ func (w *IntercomCallWatcher) hangupLocked(state *callState, event CallEvent) []
 	now := w.now()
 	var out []answeredReport
 
-	collect := func(branch *callBranch) {
+	collect := func(branch *callBranch, callID string, src *callState) {
 		if branch == nil || branch.answeredAt.IsZero() || branch.reported {
 			return
 		}
@@ -380,8 +405,11 @@ func (w *IntercomCallWatcher) hangupLocked(state *callState, event CallEvent) []
 			talk = 0
 		}
 		out = append(out, answeredReport{
-			callID:      event.LinkedID,
+			callID:      callID,
+			fromNumber:  src.callerNumber,
+			fromName:    src.callerName,
 			toNumber:    branch.number,
+			startedAt:   src.startedAt,
 			answeredAt:  branch.answeredAt,
 			talkSeconds: talk,
 		})
@@ -389,12 +417,29 @@ func (w *IntercomCallWatcher) hangupLocked(state *callState, event CallEvent) []
 
 	// Разговор закончился: разорван канал того, кто отвечал.
 	if branch, ok := state.branches[event.Channel]; ok {
-		collect(branch)
+		collect(branch, event.LinkedID, state)
 	}
 	// Либо разорван канал вызывающего — тогда завершились все ветви.
 	if state.callerChannel != "" && event.Channel == state.callerChannel {
 		for _, branch := range state.branches {
-			collect(branch)
+			collect(branch, event.LinkedID, state)
+		}
+	}
+
+	// Если ветка для event.Channel не найдена в текущем состоянии, ищем
+	// её в остальных состояниях: при объединённом LinkedID (после вступления
+	// в общий мост) вторая нога приходит с тем же LinkedID, но её ветка
+	// лежит в другом callState.
+	if _, ok := state.branches[event.Channel]; !ok {
+		for otherID, otherState := range w.calls {
+			if otherID == event.LinkedID {
+				continue
+			}
+			if branch, ok := otherState.branches[event.Channel]; ok {
+				collect(branch, otherID, otherState)
+				delete(w.calls, otherID)
+				break
+			}
 		}
 	}
 	return out
@@ -578,6 +623,27 @@ func (w *IntercomCallWatcher) saveAnswered(ctx context.Context, report answeredR
 	if _, err := w.journal.Insert(ctx, call); err != nil {
 		log.Warn().Err(err).Msg("не удалось записать состоявшийся звонок в журнал")
 	}
+}
+
+// isExternalMediaChannel — служебный медиа-канал шлюза (ARI externalMedia):
+// UnicastRTP/127.0.0.1:<port>;c(slin16). Это не SIP-абонент, а нога,
+// которую шлюз добавляет в мост ради удержания звука в ядре моста.
+func isExternalMediaChannel(channel string) bool {
+	return strings.HasPrefix(channel, "UnicastRTP/")
+}
+
+// isSubscriberChannel — канал, который может быть адресатом записи журнала.
+//
+// Сейчас все абоненты — PJSIP/<ext> (chan_pjsip, см. DialTargetFor), но
+// разбор и прежние события поддерживают и легаси SIP/<ext>. Local/<ext>@… —
+// обёртка апп-линий в диалплане (dialTargetForMember): внутри неё набор
+// идёт на PJSIP/<ext>, а внешняя ветвь страхует пропущенный по DialEnd,
+// если внутреннее событие потерялось. Прочие драйверы (UnicastRTP и т.п.)
+// абонентами не являются и ветвей не создают.
+func isSubscriberChannel(channel string) bool {
+	return strings.HasPrefix(channel, "PJSIP/") ||
+		strings.HasPrefix(channel, "SIP/") ||
+		strings.HasPrefix(channel, "Local/")
 }
 
 // dialedNumber достаёт номер, на который шёл набор.

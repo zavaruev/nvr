@@ -173,6 +173,220 @@ func TestWatcherSavesAnsweredCallWithoutNotice(t *testing.T) {
 	}
 }
 
+// Голосовой звонок камера↔камера: шлюз создаёт две независимые ARI-ноги
+// (разные LinkedID), на каждой CallerIDNum пуст, а контрпартийный callerId
+// лежит в DestCallerIDNum. В журнале должно быть ровно два зеркальных
+// ответа — 102→101 и 101→102, ни одной записи X→X.
+func TestWatcherSavesARIOriginateLegsAsTwoCalls(t *testing.T) {
+	journal := newStubJournal()
+	directory := stubDirectory{
+		"101": {Number: "101", Name: "Кухня"},
+		"102": {Number: "102", Name: "Балкон"},
+	}
+	watcher := NewIntercomCallWatcher(journal, directory, &stubNotifier{})
+	watcher.now = func() time.Time { return time.Date(2026, 10, 10, 16, 0, 0, 0, time.UTC) }
+	ctx := context.Background()
+
+	// Нога на PJSIP/101: у шлюза нога с caller_id=102, поэтому
+	// DestCallerIDNum=102, а CallerIDNum приходит пустым.
+	leg1begin := mustParseEvent(t, "DialBegin", "PJSIP/101-0000001a", "102", "101", "1791640345.201")
+	leg1end := mustParseEvent(t, "DialEnd", "PJSIP/101-0000001a", "", "101", "1791640345.201")
+	leg1hangup := mustParseEvent(t, "Hangup", "PJSIP/101-0000001a", "", "", "1791640345.201")
+
+	// Нога на PJSIP/102: caller_id=101.
+	leg2begin := mustParseEvent(t, "DialBegin", "PJSIP/102-0000001a", "101", "102", "1791640345.202")
+	leg2end := mustParseEvent(t, "DialEnd", "PJSIP/102-0000001a", "", "102", "1791640345.202")
+	leg2hangup := mustParseEvent(t, "Hangup", "PJSIP/102-0000001a", "", "", "1791640345.202")
+
+	watcher.Handle(ctx, leg1begin)
+	watcher.Handle(ctx, leg2begin)
+	watcher.Handle(ctx, leg1end)
+	watcher.Handle(ctx, leg2end)
+	watcher.Handle(ctx, leg1hangup)
+	watcher.Handle(ctx, leg2hangup)
+
+	if len(journal.calls) != 2 {
+		t.Fatalf("в журнале %d записей, ожидалось 2: %+v", len(journal.calls), journal.calls)
+	}
+	seen := map[string]bool{}
+	for _, call := range journal.calls {
+		seen[call.FromNumber+"->"+call.ToNumber] = true
+		if call.Result != domain.CallAnswered {
+			t.Errorf("результат %q, ожидался answered", call.Result)
+		}
+	}
+	if !seen["102->101"] || !seen["101->102"] {
+		t.Errorf("в журнале нет зеркальной пары 102→101 / 101→102: %+v", journal.calls)
+	}
+}
+
+// Две ARI-ноги с разными LinkedID при объединении в мост: оба Hangup
+// приходят с одинаковым LinkedID (старейшей ноги). Задача фикса — найти
+// ветку по каналу в другом callState и записать обе ноги. Без фикса —
+// вторая нога теряется (1 запись вместо 2).
+func TestWatcherSavesTwoLegsWithSameHangupLinkedID(t *testing.T) {
+	journal := newStubJournal()
+	directory := stubDirectory{
+		"100": {Number: "100", Name: "Кухня"},
+		"102": {Number: "102", Name: "Балкон"},
+	}
+	watcher := NewIntercomCallWatcher(journal, directory, &stubNotifier{})
+	start := time.Date(2026, 10, 10, 17, 0, 0, 0, time.UTC)
+	now := start
+	watcher.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	// Нога A: PJSIP/102, caller=100, LinkedID при DialBegin ".8"
+	legAbegin := mustParseEvent(t, "DialBegin", "PJSIP/102-0000001a", "100", "102", ".8")
+	legAend := mustParseEvent(t, "DialEnd", "PJSIP/102-0000001a", "", "102", ".8")
+	// После вступления в мост оба Hangup приходят с общим LinkedID ".8"
+	legAhangup := mustParseEvent(t, "Hangup", "PJSIP/102-0000001a", "", "", ".8")
+
+	// Нога B: PJSIP/100, caller=102, LinkedID при DialBegin ".9"
+	legBbegin := mustParseEvent(t, "DialBegin", "PJSIP/100-0000001a", "102", "100", ".9")
+	legBend := mustParseEvent(t, "DialEnd", "PJSIP/100-0000001a", "", "100", ".9")
+	legBhangup := mustParseEvent(t, "Hangup", "PJSIP/100-0000001a", "", "", ".8")
+
+	watcher.Handle(ctx, legAbegin)
+	watcher.Handle(ctx, legBbegin)
+	watcher.Handle(ctx, legAend)
+	watcher.Handle(ctx, legBend)
+
+	// Разговор длился 5 секунд, потом обе ноги положили.
+	now = start.Add(5 * time.Second)
+	watcher.Handle(ctx, legAhangup)
+	watcher.Handle(ctx, legBhangup)
+
+	if len(journal.calls) != 2 {
+		t.Fatalf("в журнале %d записей, ожидалось 2: %+v", len(journal.calls), journal.calls)
+	}
+	byPair := map[string]domain.SipCall{}
+	for _, call := range journal.calls {
+		byPair[call.FromNumber+"->"+call.ToNumber] = call
+		if call.Result != domain.CallAnswered {
+			t.Errorf("результат %q, ожидался answered", call.Result)
+		}
+		if call.TalkSeconds != 5 {
+			t.Errorf("длительность %d с у %s→%s, ожидалось 5", call.TalkSeconds, call.FromNumber, call.ToNumber)
+		}
+	}
+	// Зеркальная пара: у каждой ноги call_id — её исходный LinkedID.
+	if call, ok := byPair["100->102"]; !ok {
+		t.Errorf("в журнале нет записи 100→102: %+v", journal.calls)
+	} else if call.CallID != ".8" {
+		t.Errorf("call_id записи 100→102 = %q, ожидался .8", call.CallID)
+	}
+	if call, ok := byPair["102->100"]; !ok {
+		t.Errorf("в журнале нет записи 102→100: %+v", journal.calls)
+	} else if call.CallID != ".9" {
+		t.Errorf("call_id записи 102→100 = %q, ожидался .9 (исходный LinkedID второй ноги)", call.CallID)
+	}
+}
+
+// Служебная нога externalMedia (dummy UnicastRTP, которую шлюз добавляет
+// в мост, чтобы разговор не уходил в native_rtp) не должна попадать в
+// журнал: настоящий получатель у неё — формат кодека, а не абонент.
+// Живая такая нога записалась как 100→c(slin16) answered: DialString
+// после текущего разбора даёт именно "c(slin16)".
+func TestWatcherIgnoresExternalMediaLeg(t *testing.T) {
+	journal := newStubJournal()
+	notifier := &stubNotifier{}
+	directory := stubDirectory{
+		"100": {Number: "100", Name: "Кухня"},
+		"102": {Number: "102", Name: "Балкон"},
+	}
+	watcher := NewIntercomCallWatcher(journal, directory, notifier)
+	start := time.Date(2026, 10, 10, 18, 0, 0, 0, time.UTC)
+	now := start
+	watcher.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	parse := func(block []string) CallEvent {
+		event, ok := parseCallEvent(block, start)
+		if !ok {
+			t.Fatalf("событие не разобрано: %v", block)
+		}
+		return event
+	}
+	begin := parse([]string{
+		"Event: DialBegin",
+		"Channel: PJSIP/100-0000001a",
+		"CallerIDNum: 100",
+		"CallerIDName: Кухня",
+		"DestChannel: UnicastRTP/127.0.0.1:50558;c(slin16)-0000000c",
+		"DestCallerIDNum: 100",
+		"DialString: c(slin16)",
+		"DestLinkedid: 1791640345.212",
+	})
+	end := parse([]string{
+		"Event: DialEnd",
+		"Channel: PJSIP/100-0000001a",
+		"DestChannel: UnicastRTP/127.0.0.1:50558;c(slin16)-0000000c",
+		"DestCallerIDNum: 100",
+		"DialStatus: ANSWER",
+		"DestLinkedid: 1791640345.212",
+	})
+	hangup := parse([]string{
+		"Event: Hangup",
+		"Channel: UnicastRTP/127.0.0.1:50558;c(slin16)-0000000c",
+		"DestLinkedid: 1791640345.212",
+	})
+
+	watcher.Handle(ctx, begin)
+	watcher.Handle(ctx, end)
+
+	// Разговор длился 7 секунд, как в живой записи dummy-ноги.
+	now = start.Add(7 * time.Second)
+	watcher.Handle(ctx, hangup)
+
+	if len(journal.calls) != 0 {
+		t.Fatalf("служебная externalMedia-нога попала в журнал: %+v", journal.calls)
+	}
+	if len(notifier.notices) != 0 {
+		t.Errorf("о служебной externalMedia-ноге отправлено %d уведомлений", len(notifier.notices))
+	}
+}
+
+// mustParseEvent собирает событие AMI через parseCallEvent: у ARI-ноги
+// CallerIDNum пуст, номер звонящего — только в DestCallerIDNum (caller).
+// dialed — кого набираем (нужен для DialBegin/DialEnd); linked — общий
+// идентификатор вызова. Для DialEnd подставляется статус ANSWER.
+func mustParseEvent(t *testing.T, kind, channel, caller, dialed, linked string) CallEvent {
+	t.Helper()
+	var block []string
+	switch kind {
+	case "DialBegin":
+		block = []string{
+			"Event: DialBegin",
+			"Channel: " + channel,
+			"DestChannel: " + channel,
+			"DestCallerIDNum: " + caller,
+			"DialString: " + dialed,
+			"DestLinkedid: " + linked,
+		}
+	case "DialEnd":
+		block = []string{
+			"Event: DialEnd",
+			"DestChannel: " + channel,
+			"DialStatus: ANSWER",
+			"DestLinkedid: " + linked,
+		}
+	case "Hangup":
+		block = []string{
+			"Event: Hangup",
+			"Channel: " + channel,
+			"DestLinkedid: " + linked,
+		}
+	default:
+		t.Fatalf("неизвестный вид события %q", kind)
+	}
+	event, ok := parseCallEvent(block, time.Now())
+	if !ok {
+		t.Fatalf("событие %s не разобрано", kind)
+	}
+	return event
+}
+
 // Звонок незнакомого номера (служебный вызов сервера) не пишем и не
 // сообщаем: оператору это не новость.
 func TestWatcherIgnoresUnknownCaller(t *testing.T) {
